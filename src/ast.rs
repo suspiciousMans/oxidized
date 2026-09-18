@@ -35,10 +35,15 @@ pub enum Expr {
     },
     /// List literal: `[1, 2, 3]`
     List(Vec<Expr>),
-    /// Unary operation, currently just negation: `-expr`
+    /// Unary operation: `-expr` or `!expr`
     Unary {
         op: UnOp,
         expr: Box<Expr>,
+    },
+    /// Indexing: `target[index]`
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
     },
 }
 
@@ -54,11 +59,15 @@ pub enum BinOp {
     Gt,
     Le,
     Ge,
+    And,
+    Or,
+    Mod,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UnOp {
     Neg,
+    Not,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,5 +100,13 @@ pub enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    /// `for var in iterable { body }` — iterates over a list.
+    For {
+        var: String,
+        iterable: Expr,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
     ExprStmt(Expr),
 }

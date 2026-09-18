@@ -9,13 +9,43 @@ pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     current: Option<&'a Token>,
+    /// 1-based (line, col) per token, aligned with `tokens` — only present
+    /// when constructed via `new_with_positions`. When absent, error
+    /// messages are identical to today's (no location suffix).
+    positions: Option<&'a [(usize, usize)]>,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: None };
         p.advance();
         p
+    }
+
+    /// Like `new`, but threads per-token source locations (from
+    /// `lexer::tokenize_with_spans`) into parse-error messages.
+    pub fn new_with_positions(tokens: &'a [Token], positions: &'a [(usize, usize)]) -> Self {
+        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions) };
+        p.advance();
+        p
+    }
+
+    /// `" at line L, col C"` for the token at `idx`, or "" when no position
+    /// info is available — keeping error text unchanged for callers of
+    /// `new`.
+    fn loc_at(&self, idx: usize) -> String {
+        match self.positions {
+            Some(positions) => match positions.get(idx) {
+                Some(&(line, col)) => format!(" at line {line}, col {col}"),
+                None => String::new(),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// `loc_at` for the current (not-yet-bumped) token.
+    fn loc(&self) -> String {
+        self.loc_at(self.pos.saturating_sub(1))
     }
 
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
@@ -49,8 +79,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(())
             }
-            Some(actual) => Err(format!("expected {:?}, found {:?}", want, actual)),
-            None => Err(format!("expected {:?}, found EOF", want)),
+            Some(actual) => Err(format!("expected {:?}, found {:?}{}", want, actual, self.loc())),
+            None => Err(format!("expected {:?}, found EOF{}", want, self.loc())),
         }
     }
 
@@ -61,6 +91,15 @@ impl<'a> Parser<'a> {
             Some(Token::Return) => self.parse_return(),
             Some(Token::If) => self.parse_if(),
             Some(Token::While) => self.parse_while(),
+            Some(Token::For) => self.parse_for(),
+            Some(Token::Break) => {
+                self.bump();
+                Ok(Stmt::Break)
+            }
+            Some(Token::Continue) => {
+                self.bump();
+                Ok(Stmt::Continue)
+            }
             Some(Token::Ident(_)) => {
                 // Could be `let x = ...` (already handled above) or `x = ...` (assignment).
                 // Look ahead: if the next token is `=`, it's an assignment statement.
@@ -73,35 +112,39 @@ impl<'a> Parser<'a> {
             Some(Token::Print)
             | Some(Token::Assert)
             | Some(Token::LParen)
+            | Some(Token::LBracket)
             | Some(Token::Int(_))
             | Some(Token::Float(_))
             | Some(Token::Str(_))
             | Some(Token::True)
             | Some(Token::False)
             | Some(Token::None)
-            | Some(Token::Minus) => self.parse_expr_stmt(),
+            | Some(Token::Minus)
+            | Some(Token::Bang) => self.parse_expr_stmt(),
             Some(Token::Eof) => Err("unexpected EOF".into()),
             Some(Token::Semicolon) => {
                 // Semicolons are optional statement separators — skip and retry.
                 self.bump();
                 self.parse_stmt()
             }
-            Some(other) => Err(format!("unexpected token {:?} in statement position", other)),
+            Some(other) => Err(format!("unexpected token {:?} in statement position{}", other, self.loc())),
             None => Err("unexpected EOF".into()),
         }
     }
 
     fn parse_let(&mut self) -> Result<Stmt, String> {
         self.bump();
+        let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected identifier after `let`, found {:?}", other)),
+            other => return Err(format!("expected identifier after `let`, found {:?}{}", other, self.loc_at(err_idx))),
         };
         let ty = if self.peek() == Some(&Token::Colon) {
             self.bump();
+            let err_idx = self.pos.saturating_sub(1);
             match self.bump() {
                 Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected type name after `:`, found {:?}", other)),
+                other => return Err(format!("expected type name after `:`, found {:?}{}", other, self.loc_at(err_idx))),
             }
         } else {
             None
@@ -113,17 +156,19 @@ impl<'a> Parser<'a> {
 
     fn parse_fn(&mut self) -> Result<Stmt, String> {
         self.bump();
+        let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected function name after `fn`, found {:?}", other)),
+            other => return Err(format!("expected function name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
         };
         self.expect(Token::LParen)?;
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
             self.bump();
+            let err_idx = self.pos.saturating_sub(1);
             match self.bump() {
                 Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected return type after `->`, found {:?}", other)),
+                other => return Err(format!("expected return type after `->`, found {:?}{}", other, self.loc_at(err_idx))),
             }
         } else {
             None
@@ -136,15 +181,17 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         if self.peek() != Some(&Token::RParen) {
             loop {
+                let err_idx = self.pos.saturating_sub(1);
                 let name = match self.bump() {
                     Token::Ident(name) => name.clone(),
-                    other => return Err(format!("expected parameter name, found {:?}", other)),
+                    other => return Err(format!("expected parameter name, found {:?}{}", other, self.loc_at(err_idx))),
                 };
                 let ty = if self.peek() == Some(&Token::Colon) {
                     self.bump();
+                    let err_idx = self.pos.saturating_sub(1);
                     match self.bump() {
                         Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                        other => return Err(format!("expected type name in parameter, found {:?}", other)),
+                        other => return Err(format!("expected type name in parameter, found {:?}{}", other, self.loc_at(err_idx))),
                     }
                 } else {
                     None
@@ -166,7 +213,8 @@ impl<'a> Parser<'a> {
         let expr = if let Some(tok) = self.peek() {
             match tok {
                 Token::RBrace | Token::Eof | Token::Let | Token::Fn
-                | Token::If | Token::While | Token::Return | Token::Else => None,
+                | Token::If | Token::While | Token::Return | Token::Else
+                | Token::For | Token::Break | Token::Continue => None,
                 _ => Some(self.parse_expr()?),
             }
         } else {
@@ -176,9 +224,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign(&mut self) -> Result<Stmt, String> {
+        let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected identifier in assignment, found {:?}", other)),
+            other => return Err(format!("expected identifier in assignment, found {:?}{}", other, self.loc_at(err_idx))),
         };
         self.expect(Token::Assign)?;
         let value = self.parse_expr()?;
@@ -210,6 +259,19 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While { cond, body })
     }
 
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        let err_idx = self.pos.saturating_sub(1);
+        let var = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected identifier after `for`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::In)?;
+        let iterable = self.parse_expr()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::For { var, iterable, body })
+    }
+
     fn parse_expr_stmt(&mut self) -> Result<Stmt, String> {
         let expr = self.parse_expr()?;
         Ok(Stmt::ExprStmt(expr))
@@ -226,7 +288,35 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_comparison()
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some(&Token::PipePipe) {
+            self.bump();
+            let rhs = self.parse_and()?;
+            lhs = Expr::Binary {
+                lhs: Box::new(lhs),
+                op: crate::ast::BinOp::Or,
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_comparison()?;
+        while self.peek() == Some(&Token::AmpAmp) {
+            self.bump();
+            let rhs = self.parse_comparison()?;
+            lhs = Expr::Binary {
+                lhs: Box::new(lhs),
+                op: crate::ast::BinOp::And,
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
@@ -285,6 +375,7 @@ impl<'a> Parser<'a> {
             let op = match self.peek() {
                 Some(Token::Star) => Some(crate::ast::BinOp::Mul),
                 Some(Token::Slash) => Some(crate::ast::BinOp::Div),
+                Some(Token::Percent) => Some(crate::ast::BinOp::Mod),
                 _ => None,
             };
             if op.is_none() {
@@ -310,12 +401,34 @@ impl<'a> Parser<'a> {
                 op: crate::ast::UnOp::Neg,
                 expr: Box::new(expr),
             })
+        } else if self.peek() == Some(&Token::Bang) {
+            self.bump();
+            let expr = self.parse_unary()?;
+            Ok(Expr::Unary {
+                op: crate::ast::UnOp::Not,
+                expr: Box::new(expr),
+            })
         } else {
-            self.parse_primary()
+            self.parse_postfix()
         }
     }
 
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        while self.peek() == Some(&Token::LBracket) {
+            self.bump();
+            let index = self.parse_expr()?;
+            self.expect(Token::RBracket)?;
+            expr = Expr::Index {
+                target: Box::new(expr),
+                index: Box::new(index),
+            };
+        }
+        Ok(expr)
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        let err_idx = self.pos.saturating_sub(1);
         match self.bump() {
             Token::Int(n) => Ok(Expr::Literal(Literal::Int(*n))),
             Token::Float(n) => Ok(Expr::Literal(Literal::Float(*n))),
@@ -414,7 +527,7 @@ impl<'a> Parser<'a> {
                 self.expect(Token::RBracket)?;
                 Ok(Expr::List(items))
             }
-            other => Err(format!("unexpected token {:?} in expression", other)),
+            other => Err(format!("unexpected token {:?} in expression{}", other, self.loc_at(err_idx))),
         }
     }
 }
@@ -520,6 +633,61 @@ mod tests {
     }
 
     #[test]
+    fn parse_for_loop() {
+        let src = "for x in xs {\n    print(x)\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0] {
+            Stmt::For { var, iterable, body } => {
+                assert_eq!(var, "x");
+                assert!(matches!(iterable, Expr::Ident(n) if n == "xs"));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("expected For, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_break_in_nested_loop() {
+        let src = "for x in xs {\n    while true {\n        break\n    }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0] {
+            Stmt::For { body, .. } => match &body[0] {
+                Stmt::While { body: inner, .. } => {
+                    assert!(matches!(inner[0], Stmt::Break));
+                }
+                other => panic!("expected While, got {:?}", other),
+            },
+            other => panic!("expected For, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_continue_inside_if() {
+        let src = "while true {\n    if x {\n        continue\n    }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0] {
+            Stmt::While { body, .. } => match &body[0] {
+                Stmt::If { then_block, .. } => {
+                    assert!(matches!(then_block[0], Stmt::Continue));
+                }
+                other => panic!("expected If, got {:?}", other),
+            },
+            other => panic!("expected While, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_modulo() {
+        let stmts = parse("5 % 2").unwrap();
+        match &stmts[0] {
+            Stmt::ExprStmt(Expr::Binary { op, .. }) => {
+                assert_eq!(op, &crate::ast::BinOp::Mod);
+            }
+            other => panic!("expected Binary Mod, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn parse_expr_stmt_call() {
         let stmts = parse("print(1 + 2)").unwrap();
         match &stmts[0] {
@@ -577,6 +745,78 @@ mod tests {
             },
             other => panic!("expected Let, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_logical_precedence() {
+        // `a || b && c` should group as `a || (b && c)`.
+        let stmts = parse("a || b && c").unwrap();
+        match &stmts[0] {
+            Stmt::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
+                assert_eq!(op, &crate::ast::BinOp::Or);
+                assert!(matches!(lhs.as_ref(), Expr::Ident(n) if n == "a"));
+                match rhs.as_ref() {
+                    Expr::Binary { op: inner_op, .. } => {
+                        assert_eq!(inner_op, &crate::ast::BinOp::And);
+                    }
+                    other => panic!("expected inner And, got {:?}", other),
+                }
+            }
+            other => panic!("expected outer Or, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_not_binds_tighter_than_and() {
+        // `!a && b` should parse as `(!a) && b`, not `!(a && b)`.
+        let stmts = parse("!a && b").unwrap();
+        match &stmts[0] {
+            Stmt::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
+                assert_eq!(op, &crate::ast::BinOp::And);
+                match lhs.as_ref() {
+                    Expr::Unary { op: crate::ast::UnOp::Not, expr } => {
+                        assert!(matches!(expr.as_ref(), Expr::Ident(n) if n == "a"));
+                    }
+                    other => panic!("expected Not, got {:?}", other),
+                }
+                assert!(matches!(rhs.as_ref(), Expr::Ident(n) if n == "b"));
+            }
+            other => panic!("expected And, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_index() {
+        let stmts = parse("let x = xs[0]").unwrap();
+        match &stmts[0] {
+            Stmt::Let { value, .. } => match value {
+                Expr::Index { target, index } => {
+                    assert!(matches!(target.as_ref(), Expr::Ident(n) if n == "xs"));
+                    assert!(matches!(index.as_ref(), Expr::Literal(Literal::Int(0))));
+                }
+                other => panic!("expected Index, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_nested_index() {
+        let stmts = parse("let x = xs[0][1]").unwrap();
+        match &stmts[0] {
+            Stmt::Let { value, .. } => match value {
+                Expr::Index { target, .. } => {
+                    assert!(matches!(target.as_ref(), Expr::Index { .. }));
+                }
+                other => panic!("expected outer Index, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_unterminated_index_errors() {
+        assert!(parse("let x = xs[0").is_err());
     }
 
     #[test]
@@ -665,5 +905,18 @@ mod tests {
     fn parse_error_missing_rbrace() {
         let err = parse("fn f() {").unwrap_err();
         assert!(err.contains('}') || err.contains("EOF"));
+    }
+
+    #[test]
+    fn parse_error_with_positions_includes_location() {
+        // `let` on its own line has no identifier following it — a parse
+        // error on line 2.
+        let spans = crate::lexer::tokenize_with_spans("let x = 1\nlet = 5").unwrap();
+        let tokens: Vec<Token> = spans.iter().map(|(t, ..)| t.clone()).collect();
+        let positions: Vec<(usize, usize)> = spans.iter().map(|(_, l, c)| (*l, *c)).collect();
+        let err = Parser::new_with_positions(&tokens, &positions)
+            .parse_program()
+            .unwrap_err();
+        assert!(err.contains("line 2"), "error was: {err}");
     }
 }

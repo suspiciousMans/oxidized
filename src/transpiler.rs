@@ -3,7 +3,7 @@
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
 
-fn rust_type_for(ann: &TypeAnn) -> String {
+pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
     match ann {
         TypeAnn::Name(name) => match name.as_str() {
             "i32" => "i32".into(),
@@ -73,6 +73,17 @@ impl std::ops::Div for DynamicValue {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a / b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a / b),
             _ => panic!("type error in /"),
+        }
+    }
+}
+
+impl std::ops::Rem for DynamicValue {
+    type Output = DynamicValue;
+    fn rem(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a % b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a % b),
+            _ => panic!("type error in %"),
         }
     }
 }
@@ -160,6 +171,23 @@ impl DynamicValue {
             _ => panic!("type error: expected Str, got {:?}", self),
         }
     }
+
+    pub fn index(&self, i: i64) -> DynamicValue {
+        match self {
+            DynamicValue::List(items) => items
+                .get(i as usize)
+                .cloned()
+                .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
+            other => panic!("type error: cannot index into {:?}", other),
+        }
+    }
+
+    pub fn into_list(self) -> Vec<DynamicValue> {
+        match self {
+            DynamicValue::List(items) => items,
+            other => panic!("type error: expected List, got {:?}", other),
+        }
+    }
 }
 
 pub fn print(val: DynamicValue) {
@@ -168,6 +196,10 @@ pub fn print(val: DynamicValue) {
 
 pub fn assert_expr(cond: bool, msg: String) {
     assert!(cond, "{}", msg);
+}
+
+pub fn range(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    DynamicValue::List((a.as_i64()..b.as_i64()).map(DynamicValue::Int).collect())
 }
 "##.to_string()
 }
@@ -256,6 +288,9 @@ fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut V
             Stmt::While { body, .. } => {
                 collect_assigned(body, seen, assigned);
             }
+            Stmt::For { body, .. } => {
+                collect_assigned(body, seen, assigned);
+            }
             _ => {}
         }
     }
@@ -287,6 +322,10 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                     count_in_expr(i, counts);
                 }
             }
+            Expr::Index { target, index } => {
+                count_in_expr(target, counts);
+                count_in_expr(index, counts);
+            }
         }
     }
 
@@ -311,6 +350,11 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                 count_in_expr(cond, counts);
                 count_uses(body, counts);
             }
+            Stmt::For { iterable, body, .. } => {
+                count_in_expr(iterable, counts);
+                count_uses(body, counts);
+            }
+            Stmt::Break | Stmt::Continue => {}
             Stmt::ExprStmt(e) => count_in_expr(e, counts),
             Stmt::Fn(_) => {}
         }
@@ -516,6 +560,25 @@ fn emit_stmt(
             }
             out.push_str(&format!("{indent}}}\n"));
         }
+        Stmt::For { var, iterable, body } => {
+            let iter_code = emit_expr(iterable, ctx);
+            let is_mut = ctx.assigned.contains(var);
+            let mut_kw = if is_mut { "mut " } else { "" };
+            out.push_str(&format!(
+                "{indent}for {mut_kw}{var} in ({iter_code}).into_list() {{\n"
+            ));
+            ctx.vars.insert(var.clone(), None);
+            for s in body {
+                emit_stmt(s, ctx, out, &format!("{indent}    "));
+            }
+            out.push_str(&format!("{indent}}}\n"));
+        }
+        Stmt::Break => {
+            out.push_str(&format!("{indent}break;\n"));
+        }
+        Stmt::Continue => {
+            out.push_str(&format!("{indent}continue;\n"));
+        }
         Stmt::ExprStmt(e) => {
             out.push_str(&format!(
                 "{indent}{val};\n",
@@ -632,10 +695,20 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             }
         }
         Expr::Unary { op, expr } => {
-            let e = emit_expr(expr, ctx);
             match op {
-                UnOp::Neg => format!("-{e}"),
+                UnOp::Neg => format!("-{}", emit_expr(expr, ctx)),
+                UnOp::Not => format!("!({})", emit_bool_expr(expr, ctx)),
             }
+        }
+        Expr::Binary { lhs, op, rhs } if matches!(op, BinOp::And | BinOp::Or) => {
+            // Short-circuit for real: emit native Rust &&/|| directly over
+            // already-bool-producing operands (comparisons, other And/Or/Not),
+            // or over `.is_truthy()` for anything else (a DynamicValue
+            // operator overload would eagerly evaluate both sides instead).
+            let l = emit_bool_expr(lhs, ctx);
+            let r = emit_bool_expr(rhs, ctx);
+            let op_str = if *op == BinOp::And { "&&" } else { "||" };
+            format!("({l} {op_str} {r})")
         }
         Expr::Binary { lhs, op, rhs } => {
             // When expected is bool, both operands must be DynamicValue so
@@ -658,6 +731,8 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 BinOp::Gt => ">",
                 BinOp::Le => "<=",
                 BinOp::Ge => ">=",
+                BinOp::Mod => "%",
+                BinOp::And | BinOp::Or => unreachable!("handled above"),
             };
             format!("({l} {op_str} {r})")
         }
@@ -734,11 +809,53 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             let items_str: Vec<String> = items.iter().map(|i| emit_expr(i, ctx)).collect();
             format!("DynamicValue::List(vec![{}])", items_str.join(", "))
         }
+        Expr::Index { target, index } => {
+            let t = emit_expr(target, ctx);
+            let i = emit_expr_typed(index, ctx, Some("i64".into()));
+            let code = format!("{t}.index({i})");
+            match expected.as_deref() {
+                None | Some("DynamicValue") => code,
+                Some(et) => unwrap_from_dynamic(&code, et),
+            }
+        }
     }
 }
 
 fn emit_expr(expr: &Expr, ctx: &Ctx) -> String {
     emit_expr_typed(expr, ctx, None)
+}
+
+/// True for expressions whose generated Rust code is already a native
+/// `bool` (comparisons, `&&`/`||`, `!`) rather than a `DynamicValue`.
+fn is_bool_producing(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary {
+            op: BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Gt
+                | BinOp::Le
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or,
+            ..
+        } | Expr::Unary { op: UnOp::Not, .. }
+    )
+}
+
+/// Emits an expression as a native `bool`, for use inside `&&`/`||`/`!`
+/// codegen. Bool-producing expressions are used as-is; anything else is
+/// treated as a `DynamicValue` and unwrapped via `is_truthy()`.
+fn emit_bool_expr(expr: &Expr, ctx: &Ctx) -> String {
+    if is_bool_producing(expr) {
+        emit_expr(expr, ctx)
+    } else {
+        format!(
+            "({}).is_truthy()",
+            emit_expr_typed(expr, ctx, Some("DynamicValue".into()))
+        )
+    }
 }
 
 fn lit_str(lit: &Literal) -> String {
@@ -823,5 +940,62 @@ mod tests {
         let rust = transpile_source("assert(true, \"should pass\")");
         assert!(rust.contains("assert_expr"));
         assert!(rust.contains("\"should pass\""));
+    }
+
+    #[test]
+    fn transpile_logical_and_or_short_circuit() {
+        let rust = transpile_source("print(true && false)");
+        assert!(rust.contains(".is_truthy() && ("));
+        let rust = transpile_source("print(true || false)");
+        assert!(rust.contains(".is_truthy() || ("));
+    }
+
+    #[test]
+    fn transpile_not() {
+        let rust = transpile_source("print(!true)");
+        assert!(rust.contains("!((DynamicValue::Bool(true)).is_truthy())"));
+    }
+
+    #[test]
+    fn transpile_index() {
+        let rust = transpile_source("let xs = [1, 2]\nprint(xs[0])");
+        assert!(rust.contains("xs.index("));
+    }
+
+    #[test]
+    fn transpile_index_unwraps_to_concrete_type() {
+        let rust = transpile_source("let xs = [1, 2]\nlet y: i32 = xs[0]");
+        assert!(rust.contains("xs.index(0i64).as_i64()"));
+    }
+
+    #[test]
+    fn transpile_for_loop_codegen() {
+        let rust = transpile_source("for x in xs {\n    print(x)\n}");
+        assert!(rust.contains("for x in (xs).into_list()"));
+    }
+
+    #[test]
+    fn transpile_for_loop_reassigned_var_is_mut() {
+        let rust = transpile_source("for x in xs {\n    x = x + 1\n}");
+        assert!(rust.contains("for mut x in (xs).into_list()"));
+    }
+
+    #[test]
+    fn transpile_break_and_continue() {
+        let rust = transpile_source("while true {\n    break\n    continue\n}");
+        assert!(rust.contains("break;"));
+        assert!(rust.contains("continue;"));
+    }
+
+    #[test]
+    fn transpile_modulo() {
+        let rust = transpile_source("5 % 2");
+        assert!(rust.contains("% DynamicValue::Int(2)"));
+    }
+
+    #[test]
+    fn transpile_range_call() {
+        let rust = transpile_source("for x in range(0, 10) {\n    print(x)\n}");
+        assert!(rust.contains("range(DynamicValue::Int(0), DynamicValue::Int(10))"));
     }
 }

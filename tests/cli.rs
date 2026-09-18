@@ -1,0 +1,79 @@
+// oxidized/tests/cli.rs — exercises the actual built `oxidized` binary
+// (not just library internals), covering the `run`/`check`/`build`
+// subcommands added on top of the tokenize -> parse -> typecheck ->
+// transpile -> rustc -> execute pipeline in src/pipeline.rs.
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn work_dir() -> PathBuf {
+    let d = std::env::temp_dir().join("ox_cli_tests");
+    fs::create_dir_all(&d).ok();
+    d
+}
+
+fn write_ox(name: &str, src: &str) -> PathBuf {
+    let path = work_dir().join(name);
+    fs::write(&path, src).unwrap();
+    path
+}
+
+fn oxidized() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_oxidized"))
+}
+
+#[test]
+fn cli_run_streams_program_output() {
+    let path = write_ox("cli_run.ox", r#"fn main() { print("hello from run") }"#);
+    let out = oxidized().arg("run").arg(&path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "hello from run"
+    );
+}
+
+#[test]
+fn cli_run_forwards_nonzero_exit_on_assert_failure() {
+    let path = write_ox("cli_run_fail.ox", r#"fn main() { assert(1 == 2) }"#);
+    let out = oxidized().arg("run").arg(&path).output().unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn cli_check_accepts_valid_program_without_writing_rs_or_running_rustc() {
+    let path = write_ox("cli_check_ok.ox", r#"fn main() { print(1 + 1) }"#);
+    let rs_path = path.with_extension("rs");
+    fs::remove_file(&rs_path).ok();
+    let out = oxidized().arg("check").arg(&path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !rs_path.exists(),
+        "`check` should not write a .rs file"
+    );
+}
+
+#[test]
+fn cli_check_rejects_bad_program_without_writing_rs_or_running_rustc() {
+    let path = write_ox("cli_check_bad.ox", r#"fn main() { let x: i32 = "nope" }"#);
+    let rs_path = path.with_extension("rs");
+    fs::remove_file(&rs_path).ok();
+    let out = oxidized().arg("check").arg(&path).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        !rs_path.exists(),
+        "`check` should not write a .rs file even on failure"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("type error"), "stderr was: {stderr}");
+}
+
+#[test]
+fn cli_build_still_works_without_a_subcommand() {
+    let path = write_ox("cli_build.ox", r#"fn main() { print(42) }"#);
+    let rs_path = path.with_extension("rs");
+    fs::remove_file(&rs_path).ok();
+    let out = oxidized().arg(&path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(rs_path.exists(), "implicit build should write a .rs file");
+}

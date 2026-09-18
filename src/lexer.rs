@@ -8,6 +8,10 @@ pub enum Token {
     If,
     Else,
     While,
+    For,
+    In,
+    Break,
+    Continue,
     Return,
     Print,
     Assert,
@@ -23,6 +27,7 @@ pub enum Token {
     Minus,     // -
     Star,      // *
     Slash,     // /
+    Percent,   // %
     Eq,        // ==
     Ne,        // !=
     Lt,        // <
@@ -40,22 +45,51 @@ pub enum Token {
     RBrace,    // }
     LBracket,  // [
     RBracket,  // ]
+    AmpAmp,    // &&
+    PipePipe,  // ||
+    Bang,      // !
     // Special
     Eof,
 }
 
 /// Tokenize the full source. Returns Err with a message on invalid input.
 pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
+    tokenize_with_spans(source).map(|spanned| spanned.into_iter().map(|(t, ..)| t).collect())
+}
+
+/// 1-based (line, column) of `pos` within `chars`.
+fn line_col_at(chars: &[char], pos: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for &c in &chars[..pos.min(chars.len())] {
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Like `tokenize`, but also returns each token's 1-based (line, column),
+/// for diagnostics that need to point at real source locations.
+pub fn tokenize_with_spans(source: &str) -> Result<Vec<(Token, usize, usize)>, String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut pos = 0;
     loop {
         skip_whitespace_and_comments(&chars, &mut pos)?;
+        let (line, col) = line_col_at(&chars, pos);
         if pos >= chars.len() {
-            tokens.push(Token::Eof);
+            tokens.push((Token::Eof, line, col));
             return Ok(tokens);
         }
-        tokens.push(next_token(&chars, &mut pos)?);
+        let tok = next_token(&chars, &mut pos).map_err(|e| {
+            let (err_line, err_col) = line_col_at(&chars, pos);
+            format!("{e} (line {err_line}, col {err_col})")
+        })?;
+        tokens.push((tok, line, col));
     }
 }
 
@@ -98,17 +132,27 @@ fn next_token(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         '-' => one_or_two(chars, pos, '>', '>', Token::RArrow, Token::Minus),
         '*' => { *pos += 1; Ok(Token::Star) }
         '/' => { *pos += 1; Ok(Token::Slash) }
+        '%' => { *pos += 1; Ok(Token::Percent) }
         '=' => one_or_two(chars, pos, '=', '=', Token::Eq, Token::Assign),
-        '!' => {
-            if *pos + 1 < chars.len() && chars[*pos + 1] == '=' {
-                *pos += 2;
-                Ok(Token::Ne)
-            } else {
-                Err(format!("unexpected '!' at position {}", pos))
-            }
-        }
+        '!' => one_or_two(chars, pos, '=', '=', Token::Ne, Token::Bang),
         '<' => one_or_two(chars, pos, '=', '=', Token::Le, Token::Lt),
         '>' => one_or_two(chars, pos, '=', '=', Token::Ge, Token::Gt),
+        '&' => {
+            if *pos + 1 < chars.len() && chars[*pos + 1] == '&' {
+                *pos += 2;
+                Ok(Token::AmpAmp)
+            } else {
+                Err(format!("unexpected character '&' at position {}", *pos))
+            }
+        }
+        '|' => {
+            if *pos + 1 < chars.len() && chars[*pos + 1] == '|' {
+                *pos += 2;
+                Ok(Token::PipePipe)
+            } else {
+                Err(format!("unexpected character '|' at position {}", *pos))
+            }
+        }
         ':' => { *pos += 1; Ok(Token::Colon) }
         ',' => { *pos += 1; Ok(Token::Comma) }
         '(' => { *pos += 1; Ok(Token::LParen) }
@@ -155,6 +199,10 @@ fn read_ident(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         "if" => Token::If,
         "else" => Token::Else,
         "while" => Token::While,
+        "for" => Token::For,
+        "in" => Token::In,
+        "break" => Token::Break,
+        "continue" => Token::Continue,
         "return" => Token::Return,
         "print" => Token::Print,
         "assert" => Token::Assert,
@@ -394,6 +442,66 @@ mod tests {
     fn test_empty_source() {
         let tokens = tokenize("").unwrap();
         assert_eq!(tokens, vec![Token::Eof]);
+    }
+
+    #[test]
+    fn test_logical_operators() {
+        let tokens = tokenize("a && b || !c").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Ident("a".into()),
+                Token::AmpAmp,
+                Token::Ident("b".into()),
+                Token::PipePipe,
+                Token::Bang,
+                Token::Ident("c".into()),
+                Token::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lone_ampersand_or_pipe_is_an_error() {
+        assert!(tokenize("a & b").is_err());
+        assert!(tokenize("a | b").is_err());
+    }
+
+    #[test]
+    fn test_for_break_continue_percent() {
+        let tokens = tokenize("for x in xs { break } continue 5 % 2").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::For,
+                Token::Ident("x".into()),
+                Token::In,
+                Token::Ident("xs".into()),
+                Token::LBrace,
+                Token::Break,
+                Token::RBrace,
+                Token::Continue,
+                Token::Int(5),
+                Token::Percent,
+                Token::Int(2),
+                Token::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_with_spans_tracks_line_and_col() {
+        let spans = tokenize_with_spans("let x\n  = 5").unwrap();
+        // `let` at line 1, col 1; `x` at line 1, col 5; `=` at line 2, col 3.
+        assert_eq!((spans[0].1, spans[0].2), (1, 1));
+        assert_eq!((spans[1].1, spans[1].2), (1, 5));
+        assert_eq!((spans[2].1, spans[2].2), (2, 3));
+    }
+
+    #[test]
+    fn test_tokenize_with_spans_error_includes_location() {
+        let err = tokenize_with_spans("let x =\n  @").unwrap_err();
+        assert!(err.contains("line 2"), "error was: {err}");
     }
 
     #[test]
