@@ -69,6 +69,50 @@ fn cli_check_rejects_bad_program_without_writing_rs_or_running_rustc() {
 }
 
 #[test]
+fn cli_run_resolves_import() {
+    write_ox("math_utils.ox", "fn square(n: Int) -> Int {\n    return n * n\n}");
+    let main_path = write_ox(
+        "uses_import.ox",
+        "import \"math_utils.ox\"\nfn main() { print(square(5)) }",
+    );
+    let out = oxidized().arg("run").arg(&main_path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "25");
+}
+
+#[test]
+fn cli_run_diamond_import_is_not_duplicated() {
+    // shared.ox is imported by both mid_a.ox and mid_b.ox, which are both
+    // imported by the entry file — it must only be spliced in once, or the
+    // duplicate `fn shared_fn` definition would break the generated Rust.
+    write_ox("diamond_shared.ox", "fn shared_fn() -> Int {\n    return 7\n}");
+    write_ox("diamond_mid_a.ox", "import \"diamond_shared.ox\"");
+    write_ox("diamond_mid_b.ox", "import \"diamond_shared.ox\"");
+    let main_path = write_ox(
+        "diamond_main.ox",
+        "import \"diamond_mid_a.ox\"\nimport \"diamond_mid_b.ox\"\nfn main() { print(shared_fn()) }",
+    );
+    let out = oxidized().arg("run").arg(&main_path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+}
+
+#[test]
+fn cli_run_circular_import_terminates() {
+    // cycle_a imports cycle_b and vice versa — the visited-path set must
+    // stop this from recursing forever.
+    write_ox("cycle_a.ox", "import \"cycle_b.ox\"\nfn from_a() -> Int {\n    return 1\n}");
+    write_ox("cycle_b.ox", "import \"cycle_a.ox\"\nfn from_b() -> Int {\n    return 2\n}");
+    let main_path = write_ox(
+        "cycle_main.ox",
+        "import \"cycle_a.ox\"\nfn main() { print(from_a()) }",
+    );
+    let out = oxidized().arg("run").arg(&main_path).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+}
+
+#[test]
 fn cli_build_still_works_without_a_subcommand() {
     let path = write_ox("cli_build.ox", r#"fn main() { print(42) }"#);
     let rs_path = path.with_extension("rs");

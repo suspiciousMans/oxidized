@@ -92,6 +92,8 @@ impl<'a> Parser<'a> {
             Some(Token::If) => self.parse_if(),
             Some(Token::While) => self.parse_while(),
             Some(Token::For) => self.parse_for(),
+            Some(Token::Struct) => self.parse_struct_def(),
+            Some(Token::Import) => self.parse_import(),
             Some(Token::Break) => {
                 self.bump();
                 Ok(Stmt::Break)
@@ -214,7 +216,7 @@ impl<'a> Parser<'a> {
             match tok {
                 Token::RBrace | Token::Eof | Token::Let | Token::Fn
                 | Token::If | Token::While | Token::Return | Token::Else
-                | Token::For | Token::Break | Token::Continue => None,
+                | Token::For | Token::Break | Token::Continue | Token::Struct | Token::Import => None,
                 _ => Some(self.parse_expr()?),
             }
         } else {
@@ -270,6 +272,53 @@ impl<'a> Parser<'a> {
         let iterable = self.parse_expr()?;
         let body = self.parse_block()?;
         Ok(Stmt::For { var, iterable, body })
+    }
+
+    fn parse_struct_def(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected struct name after `struct`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::LBrace)?;
+        let mut fields = Vec::new();
+        if self.peek() != Some(&Token::RBrace) {
+            loop {
+                let err_idx = self.pos.saturating_sub(1);
+                let field_name = match self.bump() {
+                    Token::Ident(name) => name.clone(),
+                    other => return Err(format!("expected field name, found {:?}{}", other, self.loc_at(err_idx))),
+                };
+                let ty = if self.peek() == Some(&Token::Colon) {
+                    self.bump();
+                    let err_idx = self.pos.saturating_sub(1);
+                    match self.bump() {
+                        Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
+                        other => return Err(format!("expected type name for field, found {:?}{}", other, self.loc_at(err_idx))),
+                    }
+                } else {
+                    None
+                };
+                fields.push((field_name, ty));
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RBrace)?;
+        Ok(Stmt::StructDef(crate::ast::StructDef { name, fields }))
+    }
+
+    fn parse_import(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        let err_idx = self.pos.saturating_sub(1);
+        match self.bump() {
+            Token::Str(path) => Ok(Stmt::Import(path.clone())),
+            other => Err(format!("expected a string path after `import`, found {:?}{}", other, self.loc_at(err_idx))),
+        }
     }
 
     fn parse_expr_stmt(&mut self) -> Result<Stmt, String> {
@@ -415,14 +464,29 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
-        while self.peek() == Some(&Token::LBracket) {
-            self.bump();
-            let index = self.parse_expr()?;
-            self.expect(Token::RBracket)?;
-            expr = Expr::Index {
-                target: Box::new(expr),
-                index: Box::new(index),
-            };
+        loop {
+            if self.peek() == Some(&Token::LBracket) {
+                self.bump();
+                let index = self.parse_expr()?;
+                self.expect(Token::RBracket)?;
+                expr = Expr::Index {
+                    target: Box::new(expr),
+                    index: Box::new(index),
+                };
+            } else if self.peek() == Some(&Token::Dot) {
+                self.bump();
+                let err_idx = self.pos.saturating_sub(1);
+                let field = match self.bump() {
+                    Token::Ident(name) => name.clone(),
+                    other => return Err(format!("expected field name after `.`, found {:?}{}", other, self.loc_at(err_idx))),
+                };
+                expr = Expr::FieldAccess {
+                    target: Box::new(expr),
+                    field,
+                };
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -487,22 +551,53 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => {
                 if self.peek() == Some(&Token::LParen) {
                     self.bump();
-                    let mut args = Vec::new();
-                    if self.peek() != Some(&Token::RParen) {
+                    // Disambiguate struct construction `Name(field: expr,
+                    // ...)` from a regular positional call `name(expr, ...)`
+                    // by checking whether the first argument looks like
+                    // `ident :` — oxidized has no named function arguments,
+                    // so this pattern is unambiguous.
+                    let is_struct_init = matches!(self.peek(), Some(Token::Ident(_)))
+                        && self.tokens.get(self.pos) == Some(&Token::Colon);
+                    if is_struct_init {
+                        let mut fields = Vec::new();
                         loop {
-                            args.push(self.parse_expr()?);
+                            let err_idx = self.pos.saturating_sub(1);
+                            let field_name = match self.bump() {
+                                Token::Ident(n) => n.clone(),
+                                other => return Err(format!("expected field name, found {:?}{}", other, self.loc_at(err_idx))),
+                            };
+                            self.expect(Token::Colon)?;
+                            let value = self.parse_expr()?;
+                            fields.push((field_name, value));
                             if self.peek() == Some(&Token::Comma) {
                                 self.bump();
                             } else {
                                 break;
                             }
                         }
+                        self.expect(Token::RParen)?;
+                        Ok(Expr::StructInit {
+                            name: name.clone(),
+                            fields,
+                        })
+                    } else {
+                        let mut args = Vec::new();
+                        if self.peek() != Some(&Token::RParen) {
+                            loop {
+                                args.push(self.parse_expr()?);
+                                if self.peek() == Some(&Token::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect(Token::RParen)?;
+                        Ok(Expr::Call {
+                            callee: Box::new(Expr::Ident(name.clone())),
+                            args,
+                        })
                     }
-                    self.expect(Token::RParen)?;
-                    Ok(Expr::Call {
-                        callee: Box::new(Expr::Ident(name.clone())),
-                        args,
-                    })
                 } else {
                     Ok(Expr::Ident(name.clone()))
                 }
@@ -685,6 +780,92 @@ mod tests {
             }
             other => panic!("expected Binary Mod, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_struct_def() {
+        let stmts = parse("struct Point {\n    x: Int,\n    y: Int\n}").unwrap();
+        match &stmts[0] {
+            Stmt::StructDef(sd) => {
+                assert_eq!(sd.name, "Point");
+                assert_eq!(sd.fields.len(), 2);
+                assert_eq!(sd.fields[0].0, "x");
+                assert_eq!(sd.fields[1].0, "y");
+            }
+            other => panic!("expected StructDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_struct_init() {
+        let stmts = parse("let p = Point(x: 1, y: 2)").unwrap();
+        match &stmts[0] {
+            Stmt::Let { value, .. } => match value {
+                Expr::StructInit { name, fields } => {
+                    assert_eq!(name, "Point");
+                    assert_eq!(fields.len(), 2);
+                    assert_eq!(fields[0].0, "x");
+                    assert!(matches!(fields[0].1, Expr::Literal(Literal::Int(1))));
+                }
+                other => panic!("expected StructInit, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_field_access() {
+        let stmts = parse("let x = p.x").unwrap();
+        match &stmts[0] {
+            Stmt::Let { value, .. } => match value {
+                Expr::FieldAccess { target, field } => {
+                    assert!(matches!(target.as_ref(), Expr::Ident(n) if n == "p"));
+                    assert_eq!(field, "x");
+                }
+                other => panic!("expected FieldAccess, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_chained_field_access() {
+        let stmts = parse("let x = a.b.c").unwrap();
+        match &stmts[0] {
+            Stmt::Let { value, .. } => match value {
+                Expr::FieldAccess { target, field } => {
+                    assert_eq!(field, "c");
+                    assert!(matches!(target.as_ref(), Expr::FieldAccess { field, .. } if field == "b"));
+                }
+                other => panic!("expected FieldAccess, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_plain_call_is_not_confused_with_struct_init() {
+        let stmts = parse("f(1, 2)").unwrap();
+        match &stmts[0] {
+            Stmt::ExprStmt(Expr::Call { args, .. }) => {
+                assert_eq!(args.len(), 2);
+            }
+            other => panic!("expected Call, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_import() {
+        let stmts = parse(r#"import "utils.ox""#).unwrap();
+        match &stmts[0] {
+            Stmt::Import(path) => assert_eq!(path, "utils.ox"),
+            other => panic!("expected Import, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_import_requires_string_path() {
+        assert!(parse("import 5").is_err());
     }
 
     #[test]

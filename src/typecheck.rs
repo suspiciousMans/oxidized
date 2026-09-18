@@ -55,6 +55,8 @@ struct Scope {
     /// name -> (param Rust types, return Rust type), mirroring
     /// `transpiler::Ctx::funcs`.
     funcs: HashMap<String, (Vec<String>, String)>,
+    /// struct name -> its declared field names, in declaration order.
+    structs: HashMap<String, Vec<String>>,
     loop_depth: usize,
 }
 
@@ -63,6 +65,7 @@ impl Scope {
         Scope {
             vars: HashMap::new(),
             funcs: HashMap::new(),
+            structs: HashMap::new(),
             loop_depth: 0,
         }
     }
@@ -88,6 +91,7 @@ pub fn check(program: &[Stmt]) -> Vec<String> {
     let mut errors = Vec::new();
     let mut scope = Scope::new();
     register_fn_signatures(program, &mut scope.funcs);
+    register_struct_defs(program, &mut scope.structs);
     check_stmts(program, &mut scope, &mut errors);
     errors
 }
@@ -114,7 +118,24 @@ fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<Strin
     }
 }
 
-const BUILTIN_FNS: &[&str] = &["print", "assert", "assert_expr", "range"];
+fn register_struct_defs(stmts: &[Stmt], structs: &mut HashMap<String, Vec<String>>) {
+    for stmt in stmts {
+        if let Stmt::StructDef(sd) = stmt {
+            let field_names: Vec<String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
+            structs.insert(sd.name.clone(), field_names);
+        }
+    }
+}
+
+const BUILTIN_FNS: &[&str] = &[
+    "print",
+    "assert",
+    "assert_expr",
+    "range",
+    "len",
+    "push",
+    "slice",
+];
 
 fn check_stmts(stmts: &[Stmt], scope: &mut Scope, errors: &mut Vec<String>) {
     for stmt in stmts {
@@ -147,7 +168,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<String>) {
         Stmt::Fn(fd) => {
             let mut inner = Scope::new();
             inner.funcs = scope.funcs.clone();
+            inner.structs = scope.structs.clone();
             register_fn_signatures(&fd.body, &mut inner.funcs);
+            register_struct_defs(&fd.body, &mut inner.structs);
             for (pname, pty) in &fd.params {
                 inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
             }
@@ -189,13 +212,42 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<String>) {
                 errors.push("`continue` used outside of a loop".to_string());
             }
         }
+        // Already registered up front by `register_struct_defs`.
+        Stmt::StructDef(_) => {}
+        // Imports should already have been resolved (spliced in) by
+        // `pipeline::compile_file` before typecheck runs — reaching here
+        // unresolved means compilation went through a path with no file
+        // context to resolve a relative import against.
+        Stmt::Import(path) => {
+            errors.push(format!(
+                "`import \"{path}\"` requires file-based compilation and cannot be resolved here"
+            ));
+        }
         Stmt::ExprStmt(e) => check_expr(e, scope, errors),
     }
 }
 
 fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
     match expr {
-        Expr::Literal(_) | Expr::Ident(_) => {}
+        Expr::Literal(_) => {}
+        Expr::Ident(name) => {
+            // A bare function name used as a value (not as a direct call —
+            // Expr::Call's arm below never recurses into `callee` through
+            // this generic path) can only be wrapped into a uniform
+            // Vec<DynamicValue> -> DynamicValue runtime closure when every
+            // param and the return are dynamically typed; a statically
+            // typed function's real Rust signature doesn't fit that shape.
+            if let Some((param_types, ret_ty)) = scope.funcs.get(name) {
+                let all_dynamic =
+                    ret_ty == "DynamicValue" && param_types.iter().all(|t| t == "DynamicValue");
+                if !all_dynamic {
+                    errors.push(format!(
+                        "function `{name}` cannot be used as a value because it has static type annotations \
+                         (only functions with no type annotations can be passed around as values)"
+                    ));
+                }
+            }
+        }
         Expr::Unary { expr, .. } => check_expr(expr, scope, errors),
         Expr::Binary { lhs, op, rhs } => {
             check_expr(lhs, scope, errors);
@@ -229,6 +281,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
                 if BUILTIN_FNS.contains(&name.as_str()) {
                     return;
                 }
+                if scope.vars.contains_key(name) {
+                    // Calling a function value held in a variable — arity
+                    // isn't statically known here.
+                    return;
+                }
                 match scope.funcs.get(name) {
                     Some((param_types, _)) => {
                         if param_types.len() != args.len() {
@@ -242,6 +299,39 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
                     None => {
                         errors.push(format!("call to undefined function `{name}`"));
                     }
+                }
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            // Field names aren't tracked through variable types in this
+            // coarse checker, so a bad field name here can only be caught
+            // at runtime (via `DynamicValue::field`'s panic).
+            check_expr(target, scope, errors);
+        }
+        Expr::StructInit { name, fields } => {
+            for (_, v) in fields {
+                check_expr(v, scope, errors);
+            }
+            match scope.structs.get(name) {
+                Some(declared) => {
+                    let given: Vec<&String> = fields.iter().map(|(n, _)| n).collect();
+                    for d in declared {
+                        if !given.iter().any(|g| *g == d) {
+                            errors.push(format!(
+                                "struct `{name}` construction is missing field `{d}`"
+                            ));
+                        }
+                    }
+                    for g in &given {
+                        if !declared.contains(g) {
+                            errors.push(format!(
+                                "struct `{name}` has no field `{g}`"
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    errors.push(format!("construction of undefined struct `{name}`"));
                 }
             }
         }
@@ -332,6 +422,63 @@ let z = x + y"#);
     fn print_and_assert_are_not_undefined() {
         let errors = check_source(r#"print("hi", 1)
 assert(true, "ok")"#);
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn valid_struct_construction_has_no_errors() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\nlet p = Point(x: 1, y: 2)\nprint(p.x)",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_construction_of_undefined_struct() {
+        let errors = check_source("let p = Point(x: 1, y: 2)");
+        assert!(errors.iter().any(|e| e.contains("undefined struct")));
+    }
+
+    #[test]
+    fn catches_missing_field_in_struct_construction() {
+        let errors = check_source("struct Point {\n    x: Int,\n    y: Int\n}\nlet p = Point(x: 1)");
+        assert!(errors.iter().any(|e| e.contains("missing field")));
+    }
+
+    #[test]
+    fn catches_unknown_field_in_struct_construction() {
+        let errors =
+            check_source("struct Point {\n    x: Int,\n    y: Int\n}\nlet p = Point(x: 1, y: 2, z: 3)");
+        assert!(errors.iter().any(|e| e.contains("no field")));
+    }
+
+    #[test]
+    fn catches_unresolved_import() {
+        // `check_source` parses without any file context — an `import`
+        // reaching typecheck unresolved means it couldn't be spliced in.
+        let errors = check_source(r#"import "utils.ox""#);
+        assert!(errors.iter().any(|e| e.contains("file-based compilation")));
+    }
+
+    #[test]
+    fn untyped_function_used_as_value_has_no_errors() {
+        let errors = check_source("fn inc(x) {\n    return x + 1\n}\nlet f = inc\nprint(f(5))");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_typed_function_used_as_value() {
+        let errors = check_source(
+            "fn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\nlet f = add",
+        );
+        assert!(errors.iter().any(|e| e.contains("cannot be used as a value")));
+    }
+
+    #[test]
+    fn calling_a_function_value_is_not_flagged_as_undefined_or_wrong_arity() {
+        let errors = check_source(
+            "fn inc(x) {\n    return x + 1\n}\nfn apply(f, x) {\n    return f(x)\n}\nprint(apply(inc, 5))",
+        );
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 }

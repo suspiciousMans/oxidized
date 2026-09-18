@@ -2,7 +2,6 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
 use std::process;
 
 use oxidized::pipeline;
@@ -63,8 +62,12 @@ fn cmd_build(args: &[String]) {
         (Some(format!("{}.rs", stem)), false)
     };
 
-    let source = read_source(input);
-    let rust_source = pipeline::compile(&source).unwrap_or_else(|e| {
+    let result = if input == "-" {
+        pipeline::compile(&read_source(input))
+    } else {
+        pipeline::compile_file(std::path::Path::new(input))
+    };
+    let rust_source = result.unwrap_or_else(|e| {
         eprintln!(" oxidized: {}", e);
         process::exit(1);
     });
@@ -90,14 +93,13 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     }
     let input = &args[0];
-    let source = read_source(input);
-    let name = PathBuf::from(input)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("program")
-        .to_string();
     let work_dir = env::temp_dir().join("oxidized_run");
-    match pipeline::compile_and_run(&source, &work_dir, &name) {
+    let result = if input == "-" {
+        pipeline::compile_and_run_source(&read_source(input), &work_dir, "program")
+    } else {
+        pipeline::compile_and_run_file(std::path::Path::new(input), &work_dir)
+    };
+    match result {
         Ok(status) => process::exit(status.code().unwrap_or(1)),
         Err(e) => {
             eprintln!(" oxidized: {}", e);
@@ -112,8 +114,12 @@ fn cmd_check(args: &[String]) {
         process::exit(1);
     }
     let input = &args[0];
-    let source = read_source(input);
-    match pipeline::check_only(&source) {
+    let result = if input == "-" {
+        pipeline::check_only(&read_source(input))
+    } else {
+        pipeline::check_file(std::path::Path::new(input))
+    };
+    match result {
         Ok(()) => println!(" oxidized: no errors"),
         Err(e) => {
             eprintln!(" oxidized: {}", e);

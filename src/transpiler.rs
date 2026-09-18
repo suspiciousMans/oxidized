@@ -15,13 +15,52 @@ pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
             "Int" => "i64".into(),
             "Float" => "f64".into(),
             "List" => "Vec<DynamicValue>".into(),
-            _ => name.clone(),
+            // Any other name (e.g. a struct type) isn't a distinct Rust
+            // type at the transpiler level — struct values are just
+            // DynamicValue::Struct at runtime — so treat it as dynamic
+            // rather than emitting a nonexistent Rust type name.
+            _ => "DynamicValue".into(),
         },
     }
 }
 
 pub fn runtime_header() -> String {
     r##"
+// A first-class function value: Rc gives cheap Clone regardless of the
+// underlying closure's own Cloneness (dyn Fn can't derive it), and the
+// manual Debug/PartialEq/PartialOrd impls below let DynamicValue keep
+// deriving all three despite wrapping a trait object that implements none
+// of them itself.
+#[derive(Clone)]
+pub struct OxFn(std::rc::Rc<dyn Fn(Vec<DynamicValue>) -> DynamicValue>);
+
+impl OxFn {
+    pub fn new(f: impl Fn(Vec<DynamicValue>) -> DynamicValue + 'static) -> Self {
+        OxFn(std::rc::Rc::new(f))
+    }
+    pub fn call(&self, args: Vec<DynamicValue>) -> DynamicValue {
+        (self.0)(args)
+    }
+}
+
+impl std::fmt::Debug for OxFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<function>")
+    }
+}
+
+impl PartialEq for OxFn {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+impl PartialOrd for OxFn {
+    fn partial_cmp(&self, _other: &Self) -> Option<std::cmp::Ordering> {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialOrd)]
 pub enum DynamicValue {
     Int(i64),
@@ -29,6 +68,11 @@ pub enum DynamicValue {
     Str(String),
     Bool(bool),
     List(Vec<DynamicValue>),
+    // Vec<(field name, value)>, not a HashMap, so this still derives
+    // PartialOrd (needed for </>/<=/>= between DynamicValues elsewhere)
+    // and preserves declaration order for Debug/to_string output.
+    Struct(String, Vec<(String, DynamicValue)>),
+    Function(OxFn),
     None,
 }
 
@@ -106,6 +150,8 @@ impl PartialEq for DynamicValue {
             (DynamicValue::Float(a), DynamicValue::Float(b)) => (a - b).abs() < 1e-9,
             (DynamicValue::Str(a), DynamicValue::Str(b)) => a == b,
             (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
+            (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
+            (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => an == bn && af == bf,
             (DynamicValue::None, DynamicValue::None) => true,
             _ => false,
         }
@@ -140,6 +186,14 @@ impl DynamicValue {
                 let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
                 format!("[{}]", parts.join(", "))
             }
+            DynamicValue::Struct(name, fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.to_string()))
+                    .collect();
+                format!("{} {{ {} }}", name, parts.join(", "))
+            }
+            DynamicValue::Function(_) => "<function>".into(),
         }
     }
 
@@ -178,6 +232,13 @@ impl DynamicValue {
                 .get(i as usize)
                 .cloned()
                 .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
+            DynamicValue::Str(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                chars
+                    .get(i as usize)
+                    .map(|c| DynamicValue::Str(c.to_string()))
+                    .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, chars.len()))
+            }
             other => panic!("type error: cannot index into {:?}", other),
         }
     }
@@ -186,6 +247,24 @@ impl DynamicValue {
         match self {
             DynamicValue::List(items) => items,
             other => panic!("type error: expected List, got {:?}", other),
+        }
+    }
+
+    pub fn field(&self, name: &str) -> DynamicValue {
+        match self {
+            DynamicValue::Struct(struct_name, fields) => fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no field `{}` on struct `{}`", name, struct_name)),
+            other => panic!("type error: cannot access field `{}` on {:?}", name, other),
+        }
+    }
+
+    pub fn call_fn(&self, args: Vec<DynamicValue>) -> DynamicValue {
+        match self {
+            DynamicValue::Function(f) => f.call(args),
+            other => panic!("type error: expected a function, got {:?}", other),
         }
     }
 }
@@ -200,6 +279,47 @@ pub fn assert_expr(cond: bool, msg: String) {
 
 pub fn range(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     DynamicValue::List((a.as_i64()..b.as_i64()).map(DynamicValue::Int).collect())
+}
+
+pub fn len(val: DynamicValue) -> DynamicValue {
+    match val {
+        DynamicValue::List(items) => DynamicValue::Int(items.len() as i64),
+        DynamicValue::Str(s) => DynamicValue::Int(s.chars().count() as i64),
+        other => panic!("type error: len() expects a List or String, got {:?}", other),
+    }
+}
+
+// Functional-style push: returns a new list with `val` appended, rather
+// than mutating `list` in place — fits the language's existing
+// reassign-via-`let`/`=` idiom (e.g. `xs = push(xs, 4)`) without needing
+// to thread `&mut` references through call codegen for one builtin.
+pub fn push(list: DynamicValue, val: DynamicValue) -> DynamicValue {
+    match list {
+        DynamicValue::List(mut items) => {
+            items.push(val);
+            DynamicValue::List(items)
+        }
+        other => panic!("type error: push() expects a List, got {:?}", other),
+    }
+}
+
+pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> DynamicValue {
+    let s = start.as_i64().max(0) as usize;
+    let e = (end.as_i64().max(0) as usize).max(s);
+    match val {
+        DynamicValue::Str(str_val) => {
+            let chars: Vec<char> = str_val.chars().collect();
+            let e = e.min(chars.len());
+            let s = s.min(e);
+            DynamicValue::Str(chars[s..e].iter().collect())
+        }
+        DynamicValue::List(items) => {
+            let e = e.min(items.len());
+            let s = s.min(e);
+            DynamicValue::List(items[s..e].to_vec())
+        }
+        other => panic!("type error: slice() expects a List or String, got {:?}", other),
+    }
 }
 "##.to_string()
 }
@@ -326,6 +446,12 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                 count_in_expr(target, counts);
                 count_in_expr(index, counts);
             }
+            Expr::FieldAccess { target, .. } => count_in_expr(target, counts),
+            Expr::StructInit { fields, .. } => {
+                for (_, v) in fields {
+                    count_in_expr(v, counts);
+                }
+            }
         }
     }
 
@@ -357,6 +483,10 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             Stmt::Break | Stmt::Continue => {}
             Stmt::ExprStmt(e) => count_in_expr(e, counts),
             Stmt::Fn(_) => {}
+            Stmt::StructDef(_) => {}
+            // Resolved (spliced away) before transpile ever runs — see
+            // `Stmt::Import`'s doc comment in ast.rs.
+            Stmt::Import(_) => {}
         }
     }
 }
@@ -579,6 +709,12 @@ fn emit_stmt(
         Stmt::Continue => {
             out.push_str(&format!("{indent}continue;\n"));
         }
+        // Purely informational — construction expressions name their own
+        // fields, so nothing needs to be emitted for the declaration itself.
+        Stmt::StructDef(_) => {}
+        // Resolved (spliced away) before transpile ever runs — see
+        // `Stmt::Import`'s doc comment in ast.rs.
+        Stmt::Import(_) => {}
         Stmt::ExprStmt(e) => {
             out.push_str(&format!(
                 "{indent}{val};\n",
@@ -685,11 +821,28 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                         "f32" | "f64" => format!("DynamicValue::Float({name} as f64)"),
                         "String" | "string" => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                         "bool" => format!("DynamicValue::Bool({name})"),
+                        // Already a DynamicValue at runtime (e.g. a struct
+                        // value, or a custom type annotation) — no wrapping
+                        // needed, just respect reuse-based cloning.
+                        "DynamicValue" => ident_ref(name, var_ty, ctx),
                         _ => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                     },
                     (Some(et), None) if et != "DynamicValue" => unwrap_from_dynamic(name, et),
                     _ => ident_ref(name, var_ty, ctx),
                 }
+            } else if let Some((param_types, _)) = ctx.funcs.get(name) {
+                // A bare reference to a declared function (not a call) —
+                // turn it into a first-class function value. typecheck
+                // already rejected this for a statically-typed function
+                // (see `typecheck::check_expr`'s `Expr::Ident` arm), so by
+                // the time we get here every param is a plain DynamicValue.
+                let arg_exprs: Vec<String> = (0..param_types.len())
+                    .map(|i| format!("args[{i}].clone()"))
+                    .collect();
+                format!(
+                    "DynamicValue::Function(OxFn::new(move |args: Vec<DynamicValue>| {name}({})))",
+                    arg_exprs.join(", ")
+                )
             } else {
                 name.clone()
             }
@@ -737,7 +890,19 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             format!("({l} {op_str} {r})")
         }
         Expr::Call { callee, args } => {
-            let callee_str = emit_expr(callee, ctx);
+            // For a direct call `f(...)`, resolve `f`'s bare name rather
+            // than running it through the general Ident-emission logic —
+            // that logic would wrap a declared function's plain name into
+            // a first-class DynamicValue::Function value instead of naming
+            // it for a direct Rust call.
+            let callee_name = match callee.as_ref() {
+                Expr::Ident(name) => Some(name.as_str()),
+                _ => None,
+            };
+            let callee_str = match callee_name {
+                Some(name) => name.to_string(),
+                None => emit_expr(callee, ctx),
+            };
             if callee_str == "print" {
                 let args_str: Vec<String> = args
                     .iter()
@@ -766,6 +931,22 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "\"assert\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
+            } else if callee_name.is_some_and(|n| ctx.vars.contains_key(n) && !ctx.funcs.contains_key(n)) {
+                // `callee` names a local variable holding a function value
+                // (not a declared function) — dispatch through
+                // DynamicValue::call_fn instead of a direct Rust call.
+                let name = callee_name.unwrap();
+                let args_str: Vec<String> = args
+                    .iter()
+                    .map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
+                    .collect();
+                let var_ty = ctx.vars.get(name).cloned().flatten();
+                let recv = ident_ref(name, &var_ty, ctx);
+                let call = format!("{recv}.call_fn(vec![{}])", args_str.join(", "));
+                match expected.as_deref() {
+                    None | Some("DynamicValue") => call,
+                    Some(et) => unwrap_from_dynamic(&call, et),
+                }
             } else {
                 let (param_types, ret_ty) = if let Some((ptys, ret)) = ctx.funcs.get(&callee_str) {
                     (ptys.clone(), ret.clone())
@@ -817,6 +998,27 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 None | Some("DynamicValue") => code,
                 Some(et) => unwrap_from_dynamic(&code, et),
             }
+        }
+        Expr::FieldAccess { target, field } => {
+            let t = emit_expr(target, ctx);
+            let code = format!("{t}.field(\"{field}\")");
+            match expected.as_deref() {
+                None | Some("DynamicValue") => code,
+                Some(et) => unwrap_from_dynamic(&code, et),
+            }
+        }
+        Expr::StructInit { name, fields } => {
+            let fields_str: Vec<String> = fields
+                .iter()
+                .map(|(fname, fval)| {
+                    let v = emit_expr_typed(fval, ctx, Some("DynamicValue".into()));
+                    format!("(\"{fname}\".to_string(), {v})")
+                })
+                .collect();
+            format!(
+                "DynamicValue::Struct(\"{name}\".to_string(), vec![{}])",
+                fields_str.join(", ")
+            )
         }
     }
 }
@@ -997,5 +1199,68 @@ mod tests {
     fn transpile_range_call() {
         let rust = transpile_source("for x in range(0, 10) {\n    print(x)\n}");
         assert!(rust.contains("range(DynamicValue::Int(0), DynamicValue::Int(10))"));
+    }
+
+    #[test]
+    fn transpile_len_call() {
+        let rust = transpile_source("let xs = [1, 2]\nprint(len(xs))");
+        assert!(rust.contains("len(xs"));
+    }
+
+    #[test]
+    fn transpile_push_call() {
+        let rust = transpile_source("let xs = [1, 2]\nlet ys = push(xs, 3)");
+        assert!(rust.contains("push(xs"));
+    }
+
+    #[test]
+    fn transpile_slice_call() {
+        let rust = transpile_source("let xs = [1, 2, 3]\nlet ys = slice(xs, 0, 2)");
+        assert!(rust.contains("slice(xs"));
+    }
+
+    #[test]
+    fn transpile_string_index() {
+        let rust = transpile_source(r#"let s = "hello"
+print(s[0])"#);
+        assert!(rust.contains(".index("));
+    }
+
+    #[test]
+    fn transpile_struct_init() {
+        let rust = transpile_source("let p = Point(x: 1, y: 2)");
+        assert!(rust.contains("DynamicValue::Struct(\"Point\".to_string(), vec!["));
+        assert!(rust.contains("(\"x\".to_string(), DynamicValue::Int(1))"));
+        assert!(rust.contains("(\"y\".to_string(), DynamicValue::Int(2))"));
+    }
+
+    #[test]
+    fn transpile_field_access() {
+        let rust = transpile_source("let p = Point(x: 1, y: 2)\nprint(p.x)");
+        assert!(rust.contains("p.field(\"x\")"));
+    }
+
+    #[test]
+    fn transpile_field_access_unwraps_to_concrete_type() {
+        let rust = transpile_source("let p = Point(x: 1, y: 2)\nlet n: i32 = p.x");
+        assert!(rust.contains("p.field(\"x\").as_i64()"));
+    }
+
+    #[test]
+    fn transpile_struct_def_emits_nothing() {
+        let rust = transpile_source("struct Point {\n    x: Int,\n    y: Int\n}\nlet p = Point(x: 1, y: 2)");
+        assert!(!rust.contains("struct Point"));
+    }
+
+    #[test]
+    fn transpile_function_as_value() {
+        let rust = transpile_source("fn inc(x) {\n    return x + 1\n}\nlet f = inc");
+        assert!(rust.contains("DynamicValue::Function(OxFn::new(move |args: Vec<DynamicValue>| inc(args[0].clone())"));
+    }
+
+    #[test]
+    fn transpile_call_via_function_value() {
+        let rust = transpile_source("fn inc(x) {\n    return x + 1\n}\nlet f = inc\nprint(f(5))");
+        assert!(rust.contains("f.call_fn(vec!["));
     }
 }

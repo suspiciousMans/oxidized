@@ -200,6 +200,173 @@ fn e2e_typecheck_rejects_mismatched_program_before_rustc() {
 }
 
 #[test]
+fn e2e_len_of_list_and_string() {
+    let src = r#"fn main() {
+        let xs = [1, 2, 3, 4]
+        print(len(xs))
+        let s = "hello"
+        print(len(s))
+    }"#;
+    let rs = run_oxidized(src, "len.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "4\n5");
+}
+
+#[test]
+fn e2e_push_returns_new_list() {
+    let src = r#"fn main() {
+        let xs = [1, 2]
+        let ys = push(xs, 3)
+        print(len(xs))
+        print(len(ys))
+        print(ys[2])
+    }"#;
+    let rs = run_oxidized(src, "push.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "2\n3\n3");
+}
+
+#[test]
+fn e2e_slice_list_and_string() {
+    let src = r#"fn main() {
+        let xs = [10, 20, 30, 40]
+        let ys = slice(xs, 1, 3)
+        print(len(ys))
+        print(ys[0])
+        print(ys[1])
+        let s = "hello world"
+        print(slice(s, 0, 5))
+    }"#;
+    let rs = run_oxidized(src, "slice.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "2\n20\n30\nhello");
+}
+
+#[test]
+fn e2e_string_indexing() {
+    let src = r#"fn main() {
+        let s = "hello"
+        print(s[0])
+        print(s[4])
+    }"#;
+    let rs = run_oxidized(src, "str_index.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "h\no");
+}
+
+#[test]
+fn e2e_struct_construction_and_field_access() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    fn dist_sq(p: Point) -> Int {
+        return p.x * p.x + p.y * p.y
+    }
+
+    fn main() {
+        let p = Point(x: 3, y: 4)
+        print(p.x)
+        print(p.y)
+        print(dist_sq(p))
+    }"#;
+    let rs = run_oxidized(src, "struct.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3\n4\n25");
+}
+
+#[test]
+fn e2e_struct_field_typecheck_catches_missing_field() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    fn main() {
+        let p = Point(x: 3)
+        print(p.x)
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("missing field"), "error was: {err}");
+}
+
+#[test]
+fn e2e_string_based_compile_rejects_import() {
+    // `pipeline::compile` has no file path to resolve a relative import
+    // against — `import` requires `pipeline::compile_file`.
+    let err = pipeline::compile(r#"import "x.ox""#).unwrap_err();
+    assert!(err.contains("file-based compilation"), "error was: {err}");
+}
+
+#[test]
+fn e2e_compile_file_resolves_import_and_dedupes_diamond() {
+    let dir = work_dir().join("pipeline_import_test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("shared.ox"), "fn shared_val() -> Int {\n    return 9\n}").unwrap();
+    fs::write(dir.join("mid_a.ox"), "import \"shared.ox\"").unwrap();
+    fs::write(dir.join("mid_b.ox"), "import \"shared.ox\"").unwrap();
+    let entry = dir.join("main.ox");
+    fs::write(
+        &entry,
+        "import \"mid_a.ox\"\nimport \"mid_b.ox\"\nfn main() { print(shared_val()) }",
+    )
+    .unwrap();
+
+    let rust = pipeline::compile_file(&entry).unwrap();
+    let rs_path = dir.join("main.rs");
+    fs::write(&rs_path, &rust).unwrap();
+    let bin = rustc(&rs_path);
+    let got = run_bin(&bin);
+    assert_eq!(got, "9");
+}
+
+#[test]
+fn e2e_function_as_first_class_value() {
+    let src = r#"fn inc(x) {
+        return x + 1
+    }
+
+    fn double(x) {
+        return x * 2
+    }
+
+    fn apply(f, x) {
+        return f(x)
+    }
+
+    fn main() {
+        let g = inc
+        print(g(5))
+        print(apply(inc, 10))
+        print(apply(double, 10))
+    }"#;
+    let rs = run_oxidized(src, "fn_value.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6\n11\n20");
+}
+
+#[test]
+fn e2e_typed_function_rejected_as_value() {
+    let src = r#"fn add(a: i32, b: i32) -> i32 {
+        return a + b
+    }
+
+    fn main() {
+        let f = add
+        print(f(1, 2))
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("cannot be used as a value"), "error was: {err}");
+}
+
+#[test]
 fn e2e_multiline_comments_and_hashes() {
     let src = r#"# this is a comment
 fn main() {

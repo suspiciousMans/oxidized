@@ -12,6 +12,8 @@ pub enum Token {
     In,
     Break,
     Continue,
+    Struct,
+    Import,
     Return,
     Print,
     Assert,
@@ -48,6 +50,7 @@ pub enum Token {
     AmpAmp,    // &&
     PipePipe,  // ||
     Bang,      // !
+    Dot,       // .
     // Special
     Eof,
 }
@@ -203,6 +206,8 @@ fn read_ident(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         "in" => Token::In,
         "break" => Token::Break,
         "continue" => Token::Continue,
+        "struct" => Token::Struct,
+        "import" => Token::Import,
         "return" => Token::Return,
         "print" => Token::Print,
         "assert" => Token::Assert,
@@ -241,7 +246,8 @@ fn read_number(chars: &[char], pos: &mut usize) -> Result<Token, String> {
 }
 
 fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, String> {
-    // pos is at '.'; only valid as the start of a float like .5
+    // pos is at '.' — either the start of a float like .5, or a lone `.`
+    // for field access (`expr.field`).
     if *pos + 1 < chars.len() && chars[*pos + 1].is_ascii_digit() {
         let start = *pos;
         *pos += 1; // consume '.'
@@ -252,7 +258,8 @@ fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, Stri
         let f: f64 = s.parse().map_err(|e| format!("bad float '{}': {}", s, e))?;
         Ok(Token::Float(f))
     } else {
-        Err(format!("unexpected '.' at position {}", pos))
+        *pos += 1;
+        Ok(Token::Dot)
     }
 }
 
@@ -432,10 +439,36 @@ mod tests {
     }
 
     #[test]
-    fn test_trailing_dot_is_an_error() {
-        // `5.` with nothing after the dot is invalid.
-        let result = tokenize("5.");
-        assert!(result.is_err());
+    fn test_trailing_dot_is_now_a_dot_token() {
+        // `5.` used to be an error before `.` had any meaning of its own;
+        // now that `.` is the field-access operator, `5.` is just `Int(5)`
+        // followed by `Dot` — whether that's meaningful is a parser
+        // question, not a lexer one.
+        let tokens = tokenize("5.").unwrap();
+        assert_eq!(tokens, vec![Token::Int(5), Token::Dot, Token::Eof]);
+    }
+
+    #[test]
+    fn test_dot_for_field_access() {
+        let tokens = tokenize("p.x").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Ident("p".into()),
+                Token::Dot,
+                Token::Ident("x".into()),
+                Token::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_import_keyword() {
+        let tokens = tokenize(r#"import "utils.ox""#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::Import, Token::Str("utils.ox".into()), Token::Eof]
+        );
     }
 
     #[test]

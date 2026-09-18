@@ -45,6 +45,16 @@ pub enum Expr {
         target: Box<Expr>,
         index: Box<Expr>,
     },
+    /// Field access: `target.field`
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+    },
+    /// Struct construction with named fields: `Point(x: 1, y: 2)`
+    StructInit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +78,16 @@ pub enum BinOp {
 pub enum UnOp {
     Neg,
     Not,
+}
+
+/// `struct Name { field: Type, ... }`. The transpiler doesn't need this to
+/// emit a construction expression (which names its own fields directly),
+/// but `typecheck` uses it to catch a construction with a missing, extra,
+/// or typo'd field name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, Option<TypeAnn>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,5 +128,13 @@ pub enum Stmt {
     },
     Break,
     Continue,
+    StructDef(StructDef),
+    /// `import "path.ox"` — resolved by `pipeline::compile_file` via
+    /// textual inclusion (the imported file's top-level statements are
+    /// spliced in) before typecheck/transpile ever run. A raw `Stmt::Import`
+    /// reaching either of those means it was never resolved — e.g. because
+    /// compilation went through the file-path-less `pipeline::compile`,
+    /// which can't resolve a relative path.
+    Import(String),
     ExprStmt(Expr),
 }
