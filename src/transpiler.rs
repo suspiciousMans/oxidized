@@ -1,7 +1,7 @@
 // oxidized/src/transpiler.rs — AST → Rust text.
 
 use crate::ast::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn rust_type_for(ann: &TypeAnn) -> String {
     match ann {
@@ -20,7 +20,7 @@ fn rust_type_for(ann: &TypeAnn) -> String {
     }
 }
 
-fn runtime_header() -> String {
+pub fn runtime_header() -> String {
     r##"
 #[derive(Clone, Debug, PartialOrd)]
 pub enum DynamicValue {
@@ -121,7 +121,9 @@ impl DynamicValue {
                 }
             }
             DynamicValue::Str(s) => s.clone(),
-            DynamicValue::Bool(b) => if *b { "true".into() } else { "false".into() },
+            DynamicValue::Bool(b) => {
+                if *b { "true".into() } else { "false".into() }
+            }
             DynamicValue::None => "None".into(),
             DynamicValue::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
@@ -129,22 +131,53 @@ impl DynamicValue {
             }
         }
     }
+
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            DynamicValue::Int(n) => *n,
+            _ => panic!("type error: expected Int, got {:?}", self),
+        }
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            DynamicValue::Float(n) => *n,
+            DynamicValue::Int(n) => *n as f64,
+            _ => panic!("type error: expected Float, got {:?}", self),
+        }
+    }
+
+    pub fn as_bool(&self) -> bool {
+        match self {
+            DynamicValue::Bool(b) => *b,
+            _ => panic!("type error: expected Bool, got {:?}", self),
+        }
+    }
+
+    pub fn as_string(&self) -> String {
+        match self {
+            DynamicValue::Str(s) => s.clone(),
+            _ => panic!("type error: expected Str, got {:?}", self),
+        }
+    }
 }
 
-pub fn print(DynamicValue::Str, val: String) {
+pub fn print(val: DynamicValue) {
     println!("{}", val.to_string());
 }
 
 pub fn assert_expr(cond: bool, msg: String) {
     assert!(cond, "{}", msg);
 }
-
- "##
+"##.to_string()
+}
 
 struct Ctx {
     vars: HashMap<String, Option<String>>,
     funcs: HashMap<String, (Vec<String>, String)>,
     return_type: Option<String>,
+    assigned: Vec<String>,
+    use_counts: HashMap<String, usize>,
 }
 
 impl Ctx {
@@ -153,6 +186,8 @@ impl Ctx {
             vars: HashMap::new(),
             funcs: HashMap::new(),
             return_type: None,
+            assigned: Vec::new(),
+            use_counts: HashMap::new(),
         }
     }
 
@@ -183,11 +218,164 @@ impl Ctx {
     }
 }
 
+fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { name, .. } => {
+                if !assigned.contains(name) {
+                    assigned.push(name.clone());
+                }
+            }
+            Stmt::Let { name, .. } => {
+                // A repeated `let` for a name already in scope is emitted as
+                // a reassignment (see emit_stmt), so its original binding
+                // needs `mut`.
+                if seen.contains(name) {
+                    if !assigned.contains(name) {
+                        assigned.push(name.clone());
+                    }
+                } else {
+                    seen.insert(name.clone());
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                // then/else are mutually exclusive scopes at runtime, so a
+                // name declared independently in both isn't a reassignment —
+                // scan each branch against its own copy of `seen`.
+                let mut then_seen = seen.clone();
+                collect_assigned(then_block, &mut then_seen, assigned);
+                if let Some(eb) = else_block {
+                    let mut else_seen = seen.clone();
+                    collect_assigned(eb, &mut else_seen, assigned);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_assigned(body, seen, assigned);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Counts how many times each identifier is read in a function/program body,
+/// so `ident_ref` knows when a non-Copy value needs `.clone()` to avoid a
+/// use-after-move (e.g. a loop variable read in more than one statement).
+fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
+    fn count_in_expr(expr: &Expr, counts: &mut HashMap<String, usize>) {
+        match expr {
+            Expr::Literal(_) => {}
+            Expr::Ident(name) => {
+                *counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            Expr::Unary { expr, .. } => count_in_expr(expr, counts),
+            Expr::Binary { lhs, rhs, .. } => {
+                count_in_expr(lhs, counts);
+                count_in_expr(rhs, counts);
+            }
+            Expr::Call { callee, args } => {
+                count_in_expr(callee, counts);
+                for a in args {
+                    count_in_expr(a, counts);
+                }
+            }
+            Expr::List(items) => {
+                for i in items {
+                    count_in_expr(i, counts);
+                }
+            }
+        }
+    }
+
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { value, .. } => count_in_expr(value, counts),
+            Stmt::Assign { value, .. } => count_in_expr(value, counts),
+            Stmt::Return(Some(e)) => count_in_expr(e, counts),
+            Stmt::Return(None) => {}
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                count_in_expr(cond, counts);
+                count_uses(then_block, counts);
+                if let Some(eb) = else_block {
+                    count_uses(eb, counts);
+                }
+            }
+            Stmt::While { cond, body } => {
+                count_in_expr(cond, counts);
+                count_uses(body, counts);
+            }
+            Stmt::ExprStmt(e) => count_in_expr(e, counts),
+            Stmt::Fn(_) => {}
+        }
+    }
+}
+
+/// Emits a reference to a variable as an owned value. Non-Copy types
+/// (anything but the primitive numeric/bool types) get `.clone()`d when
+/// they're read more than once in scope, since `DynamicValue`/`String`
+/// aren't `Copy` and a bare reference would move the binding.
+fn ident_ref(name: &str, var_ty: &Option<String>, ctx: &Ctx) -> String {
+    let is_copy_primitive = matches!(var_ty.as_deref(), Some("i32" | "i64" | "f32" | "f64" | "bool"));
+    let reused = ctx.use_counts.get(name).copied().unwrap_or(0) > 1;
+    if !is_copy_primitive && reused {
+        format!("{name}.clone()")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Wraps a runtime-dynamic value into the concrete primitive/String Rust
+/// type a static context expects, panicking (via the `as_*` helpers in the
+/// runtime header) if the actual variant doesn't match — e.g. passing a
+/// dynamically-typed variable into a function with a statically-typed
+/// parameter.
+fn unwrap_from_dynamic(code: &str, concrete_ty: &str) -> String {
+    match concrete_ty {
+        "i32" => format!("({code}.as_i64() as i32)"),
+        "i64" => format!("{code}.as_i64()"),
+        "f32" => format!("({code}.as_f64() as f32)"),
+        "f64" => format!("{code}.as_f64()"),
+        "bool" => format!("{code}.as_bool()"),
+        "String" | "string" => format!("{code}.as_string()"),
+        _ => code.to_string(),
+    }
+}
+
+/// Infers a concrete Rust type for an untyped `let`'s value, when one is
+/// statically known — currently: copying an already-typed variable, or
+/// calling a function with a declared (non-DynamicValue) return type.
+/// Without this, `let s = add(2, 3)` where `add(..) -> Int` would track `s`
+/// as dynamically-typed even though `add` actually returns a concrete `i64`.
+fn infer_type(expr: &Expr, ctx: &Ctx) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => ctx.vars.get(name).cloned().flatten(),
+        Expr::Call { callee, .. } => {
+            if let Expr::Ident(callee_name) = callee.as_ref() {
+                if let Some((_, ret)) = ctx.funcs.get(callee_name) {
+                    if !ret.is_empty() && ret != "DynamicValue" {
+                        return Some(ret.clone());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn transpile(program: &[Stmt]) -> String {
     let header = runtime_header();
     let mut ctx = Ctx::new();
     let mut body = String::new();
 
+    // First pass: collect function signatures
     for stmt in program {
         if let Stmt::Fn(fd) = stmt {
             let param_tys: Vec<String> = fd
@@ -212,45 +400,90 @@ pub fn transpile(program: &[Stmt]) -> String {
         }
     }
 
+    let mut seen = HashSet::new();
+    collect_assigned(program, &mut seen, &mut ctx.assigned);
+    count_uses(program, &mut ctx.use_counts);
+
     for stmt in program {
-        emit_stmt(stmt, &mut ctx, &mut body);
+        emit_stmt(stmt, &mut ctx, &mut body, "");
     }
 
     format!("{header}\n{body}\n")
 }
 
-fn emit_stmt(stmt: &Stmt, ctx: &mut Ctx, out: &mut String) {
+fn emit_stmt(
+    stmt: &Stmt,
+    ctx: &mut Ctx,
+    out: &mut String,
+    indent: &str,
+) {
     match stmt {
         Stmt::Let { name, ty, value } => {
-            let rust_ty = ty.as_ref().map(|t| rust_type_for(t));
+            let rust_ty = ty
+                .as_ref()
+                .map(|t| rust_type_for(t))
+                .or_else(|| infer_type(value, ctx));
             let val = emit_expr_typed(value, ctx, rust_ty.clone());
             let already_declared = ctx.vars.contains_key(name);
             if already_declared {
-                out.push_str(&format!("    {name} = {val};\n"));
+                // The variable already has a binding in this function's flat
+                // scope (loops/if-blocks share ctx.vars) — reuse it via
+                // assignment instead of shadowing, so mutations made inside
+                // a loop body are visible to the loop condition.
+                out.push_str(&format!("{indent}{name} = {val};\n"));
                 if let Some(t) = rust_ty {
                     ctx.vars.insert(name.clone(), Some(t));
                 }
-            } else if let Some(t) = rust_ty {
-                out.push_str(&format!("    let {name}: {t} = {val};\n"));
-                ctx.vars.insert(name.clone(), Some(t));
             } else {
-                out.push_str(&format!("    let {name} = {val};\n"));
-                ctx.vars.insert(name.clone(), None);
+                let is_mut = ctx.assigned.contains(name);
+                let prefix = if is_mut { "mut " } else { "" };
+                if let Some(t) = rust_ty {
+                    out.push_str(&format!("{indent}let {prefix}{name}: {t} = {val};\n"));
+                    ctx.vars.insert(name.clone(), Some(t));
+                } else {
+                    out.push_str(&format!("{indent}let {prefix}{name} = {val};\n"));
+                    ctx.vars.insert(name.clone(), None);
+                }
             }
         }
-        Stmt::Fn(fd) => emit_fn(fd, out),
+        Stmt::Fn(fd) => {
+            let param_tys: Vec<String> = fd
+                .params
+                .iter()
+                .map(|(_, ty)| {
+                    ty.as_ref()
+                        .map(|t| rust_type_for(t))
+                        .unwrap_or_else(|| "DynamicValue".into())
+                })
+                .collect();
+            let ret_ty = if fd.name == "main" {
+                "()".into()
+            } else {
+                fd.return_type
+                    .as_ref()
+                    .map(|t| rust_type_for(t))
+                    .unwrap_or_else(|| "DynamicValue".into())
+            };
+            // Register before emitting so sibling statements that call this
+            // function (which may come later in program order) resolve its
+            // real parameter/return types instead of falling back to
+            // DynamicValue for everything.
+            ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
+            emit_fn(fd, out, indent, &ctx.funcs, &ctx.assigned);
+        }
         Stmt::Assign { name, value } => {
-            let val = emit_expr_typed(value, ctx, None);
-            out.push_str(&format!("    {name} = {val};\n"));
+            let expected = ctx.vars.get(name).cloned().flatten();
+            let val = emit_expr_typed(value, ctx, expected);
+            out.push_str(&format!("{indent}{name} = {val};\n"));
         }
         Stmt::Return(expr) => {
             if let Some(e) = expr {
                 out.push_str(&format!(
-                    "    return {};\n",
-                    emit_expr_typed(e, ctx, ctx.return_type.clone())
+                    "{indent}return {val};\n",
+                    val = emit_expr_typed(e, ctx, ctx.return_type.clone())
                 ));
             } else {
-                out.push_str("    return;\n");
+                out.push_str(&format!("{indent}return;\n"));
             }
         }
         Stmt::If {
@@ -258,32 +491,47 @@ fn emit_stmt(stmt: &Stmt, ctx: &mut Ctx, out: &mut String) {
             then_block,
             else_block,
         } => {
-            out.push_str(&format!("    if {} {{\n", emit_expr(cond, ctx)));
+            out.push_str(&format!(
+                "{indent}if {cond} {{\n",
+                cond = emit_expr(cond, ctx)
+            ));
             for s in then_block {
-                emit_stmt(s, ctx, out);
+                emit_stmt(s, ctx, out, &format!("{indent}    "));
             }
-            out.push_str("    } else {\n");
+            out.push_str(&format!("{indent}    }} else {{\n"));
             if let Some(eb) = else_block {
                 for s in eb {
-                    emit_stmt(s, ctx, out);
+                    emit_stmt(s, ctx, out, &format!("{indent}        "));
                 }
             }
-            out.push_str("    }\n");
+            out.push_str(&format!("{indent}    }}\n"));
         }
         Stmt::While { cond, body: wb } => {
-            out.push_str(&format!("    while {} {{\n", emit_expr(cond, ctx)));
+            out.push_str(&format!(
+                "{indent}while {cond} {{\n",
+                cond = emit_expr(cond, ctx)
+            ));
             for s in wb {
-                emit_stmt(s, ctx, out);
+                emit_stmt(s, ctx, out, &format!("{indent}    "));
             }
-            out.push_str("    }\n");
+            out.push_str(&format!("{indent}}}\n"));
         }
         Stmt::ExprStmt(e) => {
-            out.push_str(&format!("    {};\n", emit_expr(e, ctx)));
+            out.push_str(&format!(
+                "{indent}{val};\n",
+                val = emit_expr(e, ctx)
+            ));
         }
     }
 }
 
-fn emit_fn(fd: &FunctionDef, out: &mut String) {
+fn emit_fn(
+    fd: &FunctionDef,
+    out: &mut String,
+    indent: &str,
+    parent_funcs: &HashMap<String, (Vec<String>, String)>,
+    parent_assigned: &[String],
+) {
     let param_types: Vec<String> = fd
         .params
         .iter()
@@ -304,24 +552,36 @@ fn emit_fn(fd: &FunctionDef, out: &mut String) {
     };
 
     out.push_str(&format!(
-        "fn {}({}) -> {return_type} {{\n",
-        fd.name,
-        param_types
+        "{indent}fn {name}({params}) -> {return_type} {{\n",
+        name = fd.name,
+        params = param_types
             .iter()
             .zip(&param_names)
             .map(|(ty, name)| format!("{name}: {ty}"))
             .collect::<Vec<_>>()
             .join(", "),
+        return_type = return_type,
     ));
 
     let mut inner_ctx = Ctx::new();
     inner_ctx.enter_fn(&fd.name, &fd.params, &fd.return_type);
+    // Inherit parent functions and assigned vars so calls from within
+    // functions resolve correctly.
+    for (k, v) in parent_funcs {
+        inner_ctx.funcs.insert(k.clone(), v.clone());
+    }
+    for name in parent_assigned {
+        inner_ctx.assigned.push(name.clone());
+    }
+    let mut seen: HashSet<String> = fd.params.iter().map(|(n, _)| n.clone()).collect();
+    collect_assigned(&fd.body, &mut seen, &mut inner_ctx.assigned);
+    count_uses(&fd.body, &mut inner_ctx.use_counts);
 
     for s in &fd.body {
-        emit_stmt(s, &mut inner_ctx, out);
+        emit_stmt(s, &mut inner_ctx, out, &format!("{indent}    "));
     }
 
-    out.push_str("}\n");
+    out.push_str(&format!("{indent}}}\n"));
 }
 
 fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
@@ -344,9 +604,9 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 Some("f64") => format!("{n}f64"),
                 _ => format!("DynamicValue::Float({n})"),
             },
-            Literal::Str(s) => match expected.as_deref() {
-                Some("String") | Some("string") => lit_str(lit),
-                _ => format!("DynamicValue::Str({})", lit_str(lit)),
+            Literal::Str(_) => match expected.as_deref() {
+                Some("String") | Some("string") => format!("\"{}\".to_string()", lit_str(lit)),
+                _ => format!("DynamicValue::Str(\"{}\".to_string())", lit_str(lit)),
             },
             Literal::Bool(b) => match expected.as_deref() {
                 Some("bool") => b.to_string(),
@@ -358,16 +618,14 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             if let Some(var_ty) = ctx.vars.get(name) {
                 match (expected.as_deref(), var_ty) {
                     (None | Some("DynamicValue"), Some(ty)) => match ty.as_str() {
-                        "i32" | "i64" => format!("DynamicValue::Int({} as i64)", name),
-                        "f32" | "f64" => format!("DynamicValue::Float({} as f64)", name),
-                        "String" | "string" => format!("DynamicValue::Str({}.clone())", name),
-                        "bool" => format!("DynamicValue::Bool({})", name),
-                        _ => format!("DynamicValue::Str({}.clone())", name),
+                        "i32" | "i64" => format!("DynamicValue::Int({name} as i64)"),
+                        "f32" | "f64" => format!("DynamicValue::Float({name} as f64)"),
+                        "String" | "string" => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
+                        "bool" => format!("DynamicValue::Bool({name})"),
+                        _ => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                     },
-                    (Some(et), Some(vt)) if et == vt => name.clone(),
-                    (Some(_), None) => name.clone(),
-                    (None | Some("DynamicValue"), None) => name.clone(),
-                    (Some(_), Some(_)) => name.clone(),
+                    (Some(et), None) if et != "DynamicValue" => unwrap_from_dynamic(name, et),
+                    _ => ident_ref(name, var_ty, ctx),
                 }
             } else {
                 name.clone()
@@ -380,8 +638,15 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             }
         }
         Expr::Binary { lhs, op, rhs } => {
-            let l = emit_expr_typed(lhs, ctx, expected.clone());
-            let r = emit_expr_typed(rhs, ctx, expected.clone());
+            // When expected is bool, both operands must be DynamicValue so
+            // that PartialEq for DynamicValue is used.
+            let expected_for_binop = if expected.as_deref() == Some("bool") {
+                Some("DynamicValue".into())
+            } else {
+                expected.clone()
+            };
+            let l = emit_expr_typed(lhs, ctx, expected_for_binop.clone());
+            let r = emit_expr_typed(rhs, ctx, expected_for_binop);
             let op_str = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
@@ -399,42 +664,35 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
         Expr::Call { callee, args } => {
             let callee_str = emit_expr(callee, ctx);
             if callee_str == "print" {
-                let args_str: Vec<String> =
-                    args.iter().map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
+                let args_str: Vec<String> = args
+                    .iter()
+                    .map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
                     .collect();
+                // Multi-arg print: format! each arg to String, then join with space
                 if args_str.len() == 1 {
-                    format!("print(&{})", args_str[0])
+                    format!("print({})", args_str[0])
                 } else {
-                    let parts: Vec<String> = args_str
+                    let placeholders = vec!["{}"; args_str.len()].join(" ");
+                    let to_strings: Vec<String> = args_str
                         .iter()
-                        .map(|a| {
-                            if a.starts_with("DynamicValue::Str(") {
-                                a.trim_start_matches("DynamicValue::Str(")
-                                    .trim_end_matches(")")
-                                    .to_string()
-                            } else {
-                                format!("{}.to_string()", a)
-                            }
-                        })
+                        .map(|a| format!("({a}).to_string()"))
                         .collect();
-                    if parts.len() == 1 {
-                        format!("print(DynamicValue::Str({}))", parts[0])
-                    } else {
-                        let joined = parts.join(" + \"\" + ");
-                        format!("print(DynamicValue::Str({joined}))")
-                    }
+                    format!(
+                        "print(DynamicValue::Str(format!(\"{placeholders}\", {})))",
+                        to_strings.join(", ")
+                    )
                 }
             } else if callee_str == "assert_expr" || callee_str == "assert" {
                 let arg = emit_expr_typed(&args[0], ctx, Some("bool".into()));
                 let msg = if args.len() > 1 {
                     let m = emit_expr_typed(&args[1], ctx, Some("String".into()));
-                    format!("{{\"{m}\"}})")
+                    m
                 } else {
-                    "(\"assert\".to_string())".into()
+                    "\"assert\".to_string()".into()
                 };
-                format!("assert_expr({arg}, {msg}")
+                format!("assert_expr({arg}, {msg})")
             } else {
-                let fn_sig = if let Some((ptys, ret)) = ctx.funcs.get(&callee_str) {
+                let (param_types, ret_ty) = if let Some((ptys, ret)) = ctx.funcs.get(&callee_str) {
                     (ptys.clone(), ret.clone())
                 } else {
                     (
@@ -442,13 +700,34 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                         "DynamicValue".into(),
                     )
                 };
-                let param_types = fn_sig.0;
                 let args_str: Vec<String> = args
                     .iter()
                     .zip(param_types.iter())
                     .map(|(a, pt)| emit_expr_typed(a, ctx, Some(pt.clone())))
                     .collect();
-                format!("{}({})", callee_str, args_str.join(", "))
+                let call = format!("{}({})", callee_str, args_str.join(", "));
+                // The call's real Rust type is `ret_ty` regardless of what
+                // the caller expects — convert between it and DynamicValue
+                // in whichever direction the surrounding context needs.
+                let wants_dynamic = matches!(expected.as_deref(), None | Some("DynamicValue"));
+                let returns_dynamic = ret_ty.is_empty() || ret_ty == "DynamicValue";
+                if wants_dynamic && !returns_dynamic {
+                    match ret_ty.as_str() {
+                        "i32" | "i64" => format!("DynamicValue::Int({call} as i64)"),
+                        "f32" | "f64" => format!("DynamicValue::Float({call} as f64)"),
+                        "String" | "string" => format!("DynamicValue::Str({call})"),
+                        "bool" => format!("DynamicValue::Bool({call})"),
+                        _ => call,
+                    }
+                } else if let Some(et) = expected.as_deref() {
+                    if returns_dynamic && et != "DynamicValue" {
+                        unwrap_from_dynamic(&format!("({call})"), et)
+                    } else {
+                        call
+                    }
+                } else {
+                    call
+                }
             }
         }
         Expr::List(items) => {
@@ -493,7 +772,7 @@ mod tests {
     fn transpile_let_int() {
         let rust = transpile_source("let x = 5");
         assert!(rust.contains("DynamicValue::Int(5)"));
-        assert!(rust.contains("let x = "));
+        assert!(rust.contains("let x ="));
     }
 
     #[test]
@@ -522,5 +801,27 @@ mod tests {
         assert!(
             rust.contains("DynamicValue::List(vec![DynamicValue::Int(1), DynamicValue::Int(2)]")
         );
+    }
+
+    #[test]
+    fn transpile_type_annotations() {
+        let rust =
+            transpile_source("fn add(a: Int, b: Int) -> Int { return a + b }");
+        assert!(rust.contains("fn add(a: i64, b: i64) -> i64"));
+        assert!(rust.contains("return (a + b)"));
+    }
+
+    #[test]
+    fn transpile_assert() {
+        let rust = transpile_source("let x = true assert(x)");
+        assert!(rust.contains("assert_expr"));
+        assert!(rust.contains("DynamicValue::Bool(true)"));
+    }
+
+    #[test]
+    fn transpile_assert_with_msg() {
+        let rust = transpile_source("assert(true, \"should pass\")");
+        assert!(rust.contains("assert_expr"));
+        assert!(rust.contains("\"should pass\""));
     }
 }

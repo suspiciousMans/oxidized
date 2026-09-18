@@ -5,7 +5,7 @@ use std::process::Command;
 
 use oxidized::lexer::tokenize;
 use oxidized::parser::Parser;
-use oxidized::transpiler::transpile;
+use oxidized::transpiler::{transpile, runtime_header};
 
 fn work_dir() -> PathBuf {
     let d = std::env::temp_dir().join("ox_integration");
@@ -28,7 +28,8 @@ fn run_oxidized(src: &str, name: &str) -> PathBuf {
 }
 
 fn rustc(rs: &PathBuf) -> PathBuf {
-    let bin = rs.with_file_name("_ox_bin");
+    let stem = rs.file_stem().unwrap().to_str().unwrap();
+    let bin = rs.with_file_name(format!("_ox_bin_{stem}"));
     let status = Command::new("rustc")
         .arg(rs)
         .arg("-o")
@@ -80,8 +81,6 @@ fn e2e_assert_fails_on_wrong_value() {
     let src = r#"fn main() { let x: i32 = 3; assert(x == 4) }"#;
     let rs = run_oxidized(src, "assert.ox");
     let bin = rustc(&rs);
-    let out = bin.extension().unwrap().to_str().unwrap().to_string();
-    assert!(out == "bin", "assert test should compile");
     let status = Command::new(&bin).status().unwrap();
     assert!(!status.success(), "assert(3 == 4) should panic");
 }
