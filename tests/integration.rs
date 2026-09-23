@@ -1261,3 +1261,30 @@ fn e2e_typed_string_concat_compiles() {
     let got = run_bin(&bin);
     assert_eq!(got, "[mid]\nfoobar");
 }
+
+// A `List` type annotation maps to a native `Vec<DynamicValue>`, but list
+// literals always emitted `DynamicValue::List(..)` and a `List`-typed
+// variable passed back into a dynamic context was wrapped as
+// `DynamicValue::Str(..)` — so any `List` annotation failed to compile.
+#[test]
+fn e2e_list_type_annotation_compiles() {
+    let src = r#"fn first(xs: List) -> Int {
+        return xs[0]
+    }
+    fn make() -> List {
+        return [7, 8]
+    }
+    fn main() {
+        let xs: List = [1, 2, 3]
+        print(len(xs))
+        for x in xs {
+            print(x)
+        }
+        print(first(xs))
+        print(len(make()))
+    }"#;
+    let rs = run_oxidized(src, "list_typed.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3\n1\n2\n3\n1\n2");
+}

@@ -105,7 +105,8 @@ fn cmd_build(args: &[String]) {
 
     // --wasm: rustc needs a real .rs file on disk to compile from, so stage
     // one in a scratch dir regardless of where the final .wasm module goes.
-    let work_dir = env::temp_dir().join("oxidized_build_wasm");
+    // Per-process, so concurrent builds can't clobber each other's files.
+    let work_dir = env::temp_dir().join(format!("oxidized_build_wasm_{}", process::id()));
     fs::create_dir_all(&work_dir).unwrap_or_else(|e| {
         eprintln!(" oxidized: cannot create scratch dir: {}", e);
         process::exit(1);
@@ -131,6 +132,7 @@ fn cmd_build(args: &[String]) {
         process::exit(1);
     }
     let bytes = fs::read(&wasm_scratch_path).expect("reading compiled wasm module");
+    fs::remove_dir_all(&work_dir).ok();
 
     if stdout {
         io::stdout().write_all(&bytes).expect("writing stdout");

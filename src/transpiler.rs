@@ -939,6 +939,7 @@ fn unwrap_from_dynamic(code: &str, concrete_ty: &str) -> String {
         "f64" => format!("{code}.as_f64()"),
         "bool" => format!("{code}.as_bool()"),
         "String" | "string" => format!("{code}.as_string()"),
+        "Vec<DynamicValue>" => format!("({code}).into_list()"),
         _ => code.to_string(),
     }
 }
@@ -1174,6 +1175,7 @@ fn convert_call_result(call: &str, ret_ty: &str, expected: Option<&str>) -> Stri
             "f32" | "f64" => format!("DynamicValue::Float({call} as f64)"),
             "String" | "string" => format!("DynamicValue::Str({call})"),
             "bool" => format!("DynamicValue::Bool({call})"),
+            "Vec<DynamicValue>" => format!("DynamicValue::List({call})"),
             _ => call.to_string(),
         }
     } else if let Some(et) = expected {
@@ -1892,7 +1894,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
         }
         Expr::List(items) => {
             let items_str: Vec<String> = items.iter().map(|i| emit_expr(i, ctx)).collect();
-            format!("DynamicValue::List(vec![{}])", items_str.join(", "))
+            if expected.as_deref() == Some("Vec<DynamicValue>") {
+                format!("vec![{}]", items_str.join(", "))
+            } else {
+                format!("DynamicValue::List(vec![{}])", items_str.join(", "))
+            }
         }
         Expr::Index { target, index } => {
             let t = emit_expr(target, ctx);
