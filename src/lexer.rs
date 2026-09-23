@@ -254,16 +254,21 @@ fn read_number(chars: &[char], pos: &mut usize) -> Result<Token, String> {
     while *pos < chars.len() && chars[*pos].is_ascii_digit() {
         *pos += 1;
     }
+    let mut is_float = false;
     // If followed by '.' and another digit, it's a float.
     if *pos < chars.len()
         && chars[*pos] == '.'
         && *pos + 1 < chars.len()
         && chars[*pos + 1].is_ascii_digit()
     {
+        is_float = true;
         *pos += 1; // consume '.'
         while *pos < chars.len() && chars[*pos].is_ascii_digit() {
             *pos += 1;
         }
+    }
+    is_float |= read_exponent(chars, pos);
+    if is_float {
         let s: String = chars[start..*pos].iter().collect();
         let f: f64 = s.parse().map_err(|e| format!("bad float '{}': {}", s, e))?;
         Ok(Token::Float(f))
@@ -283,6 +288,7 @@ fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, Stri
         while *pos < chars.len() && chars[*pos].is_ascii_digit() {
             *pos += 1;
         }
+        read_exponent(chars, pos);
         let s: String = chars[start..*pos].iter().collect();
         let f: f64 = s.parse().map_err(|e| format!("bad float '{}': {}", s, e))?;
         Ok(Token::Float(f))
@@ -290,6 +296,27 @@ fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, Stri
         *pos += 1;
         Ok(Token::Dot)
     }
+}
+
+/// Consumes a scientific-notation exponent (`e10`, `E-3`, `e+5`) at `pos`
+/// if one is there, returning whether it did. An `e` not followed by a
+/// digit (optionally after a sign) is left alone.
+fn read_exponent(chars: &[char], pos: &mut usize) -> bool {
+    if *pos >= chars.len() || !matches!(chars[*pos], 'e' | 'E') {
+        return false;
+    }
+    let mut digits_at = *pos + 1;
+    if digits_at < chars.len() && matches!(chars[digits_at], '+' | '-') {
+        digits_at += 1;
+    }
+    if digits_at >= chars.len() || !chars[digits_at].is_ascii_digit() {
+        return false;
+    }
+    *pos = digits_at;
+    while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    true
 }
 
 fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {

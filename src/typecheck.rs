@@ -10,7 +10,7 @@
 // statically-known information is reported.
 
 use crate::ast::{Expr, Literal, Pattern, Span, Stmt, StmtKind, TypeAnn};
-use crate::transpiler::rust_type_for;
+use crate::transpiler::{always_returns, rust_type_for};
 use std::collections::HashMap;
 
 /// Coarse type category used for conflict checks — deliberately coarser
@@ -142,6 +142,7 @@ impl Scope {
                 .and_then(|t| t.as_deref())
                 .map(category_from_type_name)
                 .unwrap_or(Ty::Unknown),
+            Expr::Cast { ty, .. } => category_from_type_name(&rust_type_for(ty)),
             _ => Ty::Unknown,
         }
     }
@@ -187,8 +188,69 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     register_enum_defs(program, &mut scope.enums);
     register_generic_funcs(program, &mut scope.generic_funcs);
     register_generic_structs(program, &mut scope.generic_structs);
+    check_duplicate_defs(program, &mut errors);
     check_stmts(program, &mut scope, &mut errors);
     errors
+}
+
+/// Two functions, structs, or enums with the same name in one scope —
+/// otherwise only caught by `rustc`, on the generated code.
+fn check_duplicate_defs(stmts: &[Stmt], errors: &mut Vec<Diagnostic>) {
+    let mut seen = std::collections::HashSet::new();
+    for stmt in stmts {
+        let name = match &stmt.kind {
+            StmtKind::Fn(fd) => &fd.name,
+            StmtKind::StructDef(sd) => &sd.name,
+            StmtKind::EnumDef { name, .. } => name,
+            _ => continue,
+        };
+        if !seen.insert(name.clone()) {
+            push_diag(errors, stmt.span, format!("duplicate definition of `{name}`"));
+        }
+    }
+}
+
+/// Reports each argument whose statically-known type conflicts with its
+/// parameter's declared type, returning whether any did. An integer passed
+/// for a float parameter is fine (it's widened); the reverse would lose
+/// the fraction, so it needs an explicit `as`.
+fn check_arg_types(
+    what: &str,
+    param_types: &[String],
+    args: &[Expr],
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) -> bool {
+    let mut any = false;
+    for (i, (pt, arg)) in param_types.iter().zip(args).enumerate() {
+        let expected = category_from_type_name(pt);
+        let actual = scope.category_of(arg);
+        let widening = actual == Ty::Int && expected == Ty::Float;
+        if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual && !widening {
+            push_diag(errors, span, format!(
+                "argument {} of {what} expects `{pt}` but was given a {actual:?} value",
+                i + 1
+            ));
+            any = true;
+        }
+    }
+    any
+}
+
+/// A function declared to return a concrete type (`-> Int`, `-> String`,
+/// ...) whose body can fall off its end without returning one. Untyped and
+/// struct-typed functions return `None` in that case instead.
+fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>, span: Span) {
+    let Some(ann) = &fd.return_type else { return };
+    let ty = rust_type_for(ann);
+    if fd.name != "main" && ty != "DynamicValue" && !always_returns(&fd.body) {
+        push_diag(errors, span, format!(
+            "function `{}` is declared to return `{}` but not every path through it returns a value",
+            fd.name,
+            match ann { TypeAnn::Name(n) => n },
+        ));
+    }
 }
 
 fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<String>, String)>) {
@@ -448,9 +510,34 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     inner.track_named_type(pname, t);
                 }
             }
+            check_duplicate_defs(&fd.body, errors);
+            check_return_paths(fd, errors, span);
             check_stmts(&fd.body, &mut inner, errors);
         }
         StmtKind::EnumDef { .. } => {}
+        StmtKind::FieldAssign { target, field, value } => {
+            check_expr(value, scope, errors, span);
+            let Expr::Ident(name) = target.as_ref() else {
+                push_diag(errors, span, format!(
+                    "cannot assign to field `{field}` here — only a variable's own field can be assigned (`x.{field} = ...`)"
+                ));
+                return;
+            };
+            match scope.vars.get(name) {
+                None => push_diag(errors, span, format!("assignment to a field of undeclared variable `{name}`")),
+                Some(Some(t)) if t != "DynamicValue" => push_diag(errors, span, format!(
+                    "cannot assign to field `{field}` of `{name}`: it's typed `{t}`, not a struct"
+                )),
+                _ => {
+                    if let Some(sname) = scope.var_struct_types.get(name)
+                        && let Some(fields) = scope.structs.get(sname)
+                        && !fields.contains(field)
+                    {
+                        push_diag(errors, span, format!("struct `{sname}` has no field `{field}`"));
+                    }
+                }
+            }
+        }
         StmtKind::ImplBlock { struct_name, methods } => {
             for fd in methods {
                 let mut inner = Scope::new();
@@ -474,6 +561,8 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                         inner.track_named_type(pname, t);
                     }
                 }
+                check_duplicate_defs(&fd.body, errors);
+                check_return_paths(fd, errors, span);
                 check_stmts(&fd.body, &mut inner, errors);
             }
         }
@@ -533,6 +622,12 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
 fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
     match expr {
         Expr::Literal(_) => {}
+        Expr::Ident(name) if !scope.vars.contains_key(name)
+            && !scope.funcs.contains_key(name)
+            && !BUILTIN_FNS.contains(&name.as_str()) =>
+        {
+            push_diag(errors, span, format!("undefined variable `{name}`"));
+        }
         Expr::Ident(name) => {
             // A bare function name used as a value (not as a direct call —
             // Expr::Call's arm below never recurses into `callee` through
@@ -575,6 +670,13 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Index { target, index } => {
             check_expr(target, scope, errors, span);
             check_expr(index, scope, errors, span);
+        }
+        Expr::Cast { value, ty } => {
+            check_expr(value, scope, errors, span);
+            let TypeAnn::Name(n) = ty;
+            if rust_type_for(ty) == "DynamicValue" && !scope.structs.contains_key(n) && !scope.enums.contains_key(n) {
+                push_diag(errors, span, format!("cannot cast to unknown type `{n}`"));
+            }
         }
         Expr::Call { callee, args } => {
             for a in args {
@@ -625,20 +727,22 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                                 args.len(),
                                 param_types.len()
                             ));
-                        } else if let Some((type_params, raw_param_types)) = scope.generic_funcs.get(name) {
-                            let positions: Vec<(Option<String>, &Expr)> = raw_param_types
-                                .iter()
-                                .cloned()
-                                .zip(args.iter())
-                                .collect();
-                            check_generic_consistency(
-                                type_params,
-                                &positions,
-                                scope,
-                                errors,
-                                span,
-                                &format!("call to `{name}`"),
-                            );
+                        } else if !check_arg_types(&format!("`{name}`"), param_types, args, scope, errors, span) {
+                            if let Some((type_params, raw_param_types)) = scope.generic_funcs.get(name) {
+                                let positions: Vec<(Option<String>, &Expr)> = raw_param_types
+                                    .iter()
+                                    .cloned()
+                                    .zip(args.iter())
+                                    .collect();
+                                check_generic_consistency(
+                                    type_params,
+                                    &positions,
+                                    scope,
+                                    errors,
+                                    span,
+                                    &format!("call to `{name}`"),
+                                );
+                            }
                         }
                     }
                     None => {
@@ -715,6 +819,15 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                                 args.len(),
                                 expected_args
                             ));
+                        } else {
+                            check_arg_types(
+                                &format!("method `{struct_name}.{method}`"),
+                                &param_types[1..],
+                                args,
+                                scope,
+                                errors,
+                                span,
+                            );
                         }
                     }
                     None => {
@@ -1020,7 +1133,7 @@ let z = x + y"#);
 
     #[test]
     fn break_inside_for_loop_is_fine() {
-        let errors = check_source("for x in xs { continue }");
+        let errors = check_source("let xs = [1, 2]\nfor x in xs { continue }");
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 

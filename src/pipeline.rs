@@ -23,6 +23,24 @@ fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
 }
 
 fn check_program(program: &[Stmt]) -> Result<(), String> {
+    // Only declarations can live at the top level of a program; anything
+    // else would otherwise surface as a `rustc` "expected item" error.
+    for stmt in program {
+        if !matches!(
+            stmt.kind,
+            StmtKind::Fn(_)
+                | StmtKind::StructDef(_)
+                | StmtKind::EnumDef { .. }
+                | StmtKind::ImplBlock { .. }
+                | StmtKind::Import { .. }
+        ) {
+            return Err(format!(
+                "type error: statements aren't allowed at the top level — only fn/struct/enum/impl/import \
+                 declarations are; put code inside `fn main() {{ ... }}` at line {}, col {}",
+                stmt.span.line, stmt.span.col
+            ));
+        }
+    }
     let errors = typecheck::check(program);
     if !errors.is_empty() {
         return Err(errors
@@ -143,11 +161,15 @@ fn parse_file_with_imports(
         }
         if let Some(name) = top_level_name(&stmt) {
             if let Some(origin) = seen_names.get(name) {
-                return Err(format!(
-                    "duplicate top-level name `{name}` defined in both {} and {}",
-                    origin.display(),
-                    path.display()
-                ));
+                return Err(if origin == path {
+                    format!("duplicate top-level name `{name}` defined twice in {}", path.display())
+                } else {
+                    format!(
+                        "duplicate top-level name `{name}` defined in both {} and {}",
+                        origin.display(),
+                        path.display()
+                    )
+                });
             }
             seen_names.insert(name.to_string(), path.to_path_buf());
         }
@@ -240,6 +262,7 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
                 qualify_expr(a, alias, names);
             }
         }
+        Expr::Cast { value, .. } => qualify_expr(value, alias, names),
         Expr::Match { scrutinee, arms } => {
             qualify_expr(scrutinee, alias, names);
             for (_, body) in arms {
@@ -298,6 +321,9 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
             for fd in methods {
                 qualify_fn(fd, alias, names);
             }
+        }
+        StmtKind::FieldAssign { value, .. } => {
+            qualify_expr(value, alias, names);
         }
         StmtKind::Import { .. } => {}
         StmtKind::ExprStmt(e) => qualify_expr(e, alias, names),

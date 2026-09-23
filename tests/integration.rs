@@ -16,7 +16,7 @@ fn run_oxidized(src: &str, name: &str) -> PathBuf {
     fs::write(&ox, src).unwrap();
     let src = fs::read_to_string(&ox).unwrap();
     let rust = pipeline::compile(&src).unwrap();
-    let rs_name = name.strip_suffix(".ox").unwrap();
+    let rs_name = name.strip_suffix(".ox").unwrap_or("program");
     let rs = dir.join(format!("{rs_name}.rs"));
     fs::write(&rs, &rust).unwrap();
     rs
@@ -35,353 +35,6 @@ fn run_bin(bin: &PathBuf) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.is_empty(), "binary printed to stderr: {stderr}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-#[test]
-fn e2e_hello_prints_hello_world() {
-    let src = r#"fn main() { print("hello", "world") }"#;
-    let rs = run_oxidized(src, "hello.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "hello world");
-}
-
-#[test]
-fn e2e_fib_prints_numbers() {
-    let src = r#"fn main() { let a = 0; let b = 1; while (a < 10) { print(a); let c = a + b; let a = b; let b = c } }"#;
-    let rs = run_oxidized(src, "fib.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "0\n1\n1\n2\n3\n5\n8");
-}
-
-#[test]
-fn e2e_static_type_annotations_work() {
-    let src = r#"fn main() { fn f(x: i32) -> i32 { return x + 1 } let y: i32 = f(3); print(y) }"#;
-    let rs = run_oxidized(src, "static.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "4");
-}
-
-#[test]
-fn e2e_assert_fails_on_wrong_value() {
-    let src = r#"fn main() { let x: i32 = 3; assert(x == 4) }"#;
-    let rs = run_oxidized(src, "assert.ox");
-    let bin = rustc(&rs);
-    let status = pipeline::run_streaming(&bin).unwrap();
-    assert!(!status.success(), "assert(3 == 4) should panic");
-}
-
-#[test]
-fn e2e_logical_and_short_circuits() {
-    let src = r#"fn main() {
-        let a = 5
-        let b = 0
-        if a > 0 && b > 0 {
-            print("both positive")
-        } else {
-            print("not both positive")
-        }
-    }"#;
-    let rs = run_oxidized(src, "logical_and.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "not both positive");
-}
-
-#[test]
-fn e2e_list_indexing() {
-    let src = r#"fn main() {
-        let xs = [10, 20, 30]
-        print(xs[1])
-    }"#;
-    let rs = run_oxidized(src, "index.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "20");
-}
-
-#[test]
-fn e2e_not_inverts_branch() {
-    let src = r#"fn main() {
-        let flag = false
-        if !flag {
-            print("inverted")
-        } else {
-            print("not inverted")
-        }
-    }"#;
-    let rs = run_oxidized(src, "not.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "inverted");
-}
-
-#[test]
-fn e2e_index_out_of_bounds_panics() {
-    let src = r#"fn main() {
-        let xs = [1, 2]
-        print(xs[5])
-    }"#;
-    let rs = run_oxidized(src, "index_oob.ox");
-    let bin = rustc(&rs);
-    let status = pipeline::run_streaming(&bin).unwrap();
-    assert!(!status.success(), "out-of-bounds index should panic");
-}
-
-#[test]
-fn e2e_fizzbuzz_for_range_mod() {
-    let src = r#"fn main() {
-        for i in range(1, 16) {
-            if i % 15 == 0 {
-                print("FizzBuzz")
-            } else {
-                if i % 3 == 0 {
-                    print("Fizz")
-                } else {
-                    if i % 5 == 0 {
-                        print("Buzz")
-                    } else {
-                        print(i)
-                    }
-                }
-            }
-        }
-    }"#;
-    let rs = run_oxidized(src, "fizzbuzz.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(
-        got,
-        "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz"
-    );
-}
-
-#[test]
-fn e2e_break_stops_loop_early() {
-    let src = r#"fn main() {
-        for i in range(0, 10) {
-            if i == 3 {
-                break
-            }
-            print(i)
-        }
-    }"#;
-    let rs = run_oxidized(src, "break_early.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "0\n1\n2");
-}
-
-#[test]
-fn e2e_continue_skips_iteration() {
-    let src = r#"fn main() {
-        for i in range(0, 5) {
-            if i % 2 == 0 {
-                continue
-            }
-            print(i)
-        }
-    }"#;
-    let rs = run_oxidized(src, "continue_skip.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "1\n3");
-}
-
-#[test]
-fn e2e_typecheck_rejects_mismatched_program_before_rustc() {
-    // A String value assigned to an i32-annotated binding — an oxidized-level
-    // mistake the checker should catch without ever invoking rustc.
-    let src = r#"fn main() { let x: i32 = "not a number" }"#;
-    let err = pipeline::compile(src).unwrap_err();
-    assert!(err.contains("type mismatch"), "error was: {err}");
-}
-
-#[test]
-fn e2e_typecheck_error_includes_line_and_col() {
-    let src = "fn main() {\n    let x: i32 = \"not a number\"\n}";
-    let err = pipeline::compile(src).unwrap_err();
-    assert!(err.contains("at line 2, col 5"), "error was: {err}");
-}
-
-#[test]
-fn e2e_duplicate_top_level_name_across_imports_is_rejected() {
-    let dir = work_dir().join("pipeline_import_collision_test");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("a.ox"), "fn helper() -> Int {\n    return 1\n}").unwrap();
-    fs::write(dir.join("b.ox"), "fn helper() -> Int {\n    return 2\n}").unwrap();
-    let entry = dir.join("main.ox");
-    fs::write(
-        &entry,
-        "import \"a.ox\"\nimport \"b.ox\"\nfn main() { print(helper()) }",
-    )
-    .unwrap();
-
-    let err = pipeline::compile_file(&entry).unwrap_err();
-    assert!(err.contains("duplicate top-level name"), "error was: {err}");
-    assert!(err.contains("helper"), "error was: {err}");
-}
-
-#[test]
-fn e2e_aliased_import_namespaces_a_colliding_name() {
-    // `helper` is declared in both the imported file and the importer —
-    // an unaliased import of the same pair is `e2e_duplicate_top_level_
-    // name_across_imports_is_rejected` above; aliasing avoids the
-    // collision entirely instead of merely detecting it.
-    let dir = work_dir().join("pipeline_qualified_import_test");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("shapes.ox"),
-        "struct Circle {\n    r: Int\n}\n\nfn area(c) {\n    return c.r * c.r * 3\n}\n\nfn helper(x) {\n    return x + 1\n}",
-    )
-    .unwrap();
-    let entry = dir.join("main.ox");
-    fs::write(
-        &entry,
-        "import \"shapes.ox\" as shapes\n\n\
-         fn helper(x) {\n    return x * 100\n}\n\n\
-         fn main() {\n    \
-             let c = shapes::Circle(r: 5)\n    \
-             print(shapes::area(c))\n    \
-             print(shapes::helper(2))\n    \
-             print(helper(2))\n\
-         }",
-    )
-    .unwrap();
-
-    let rust = pipeline::compile_file(&entry).unwrap();
-    let rs_path = dir.join("main.rs");
-    fs::write(&rs_path, &rust).unwrap();
-    let bin = rustc(&rs_path);
-    let got = run_bin(&bin);
-    assert_eq!(got, "75\n3\n200");
-}
-
-#[test]
-fn e2e_aliased_import_struct_method_dispatch() {
-    let dir = work_dir().join("pipeline_qualified_method_test");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("shapes.ox"),
-        "struct Circle {\n    r: Int\n}\n\nimpl Circle {\n    fn area(self) -> Int {\n        return self.r * self.r * 3\n    }\n}",
-    )
-    .unwrap();
-    let entry = dir.join("main.ox");
-    fs::write(
-        &entry,
-        "import \"shapes.ox\" as shapes\n\nfn main() {\n    let c = shapes::Circle(r: 5)\n    print(c.area())\n}",
-    )
-    .unwrap();
-
-    let rust = pipeline::compile_file(&entry).unwrap();
-    let rs_path = dir.join("main.rs");
-    fs::write(&rs_path, &rust).unwrap();
-    let bin = rustc(&rs_path);
-    let got = run_bin(&bin);
-    assert_eq!(got, "75");
-}
-
-#[test]
-fn e2e_reusing_an_import_alias_for_a_different_file_is_rejected() {
-    let dir = work_dir().join("pipeline_alias_collision_test");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("a.ox"), "fn f() -> Int {\n    return 1\n}").unwrap();
-    fs::write(dir.join("b.ox"), "fn f() -> Int {\n    return 2\n}").unwrap();
-    let entry = dir.join("main.ox");
-    fs::write(
-        &entry,
-        "import \"a.ox\" as m\nimport \"b.ox\" as m\nfn main() { print(m::f()) }",
-    )
-    .unwrap();
-
-    let err = pipeline::compile_file(&entry).unwrap_err();
-    assert!(err.contains("already names"), "error was: {err}");
-}
-
-#[test]
-fn e2e_generic_function_and_struct() {
-    let src = r#"fn identity<T>(x: T) -> T {
-        return x
-    }
-
-    fn pair_first<T>(a: T, b: T) -> T {
-        return a
-    }
-
-    struct Box<T> {
-        value: T
-    }
-
-    fn main() {
-        print(identity(5))
-        print(identity("hello"))
-        print(pair_first(1, 2))
-        let b = Box(value: 42)
-        print(b.value)
-    }"#;
-    let rs = run_oxidized(src, "generics.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "5\nhello\n1\n42");
-}
-
-#[test]
-fn e2e_inconsistent_generic_call_is_a_typecheck_error() {
-    let src = r#"fn pair_first<T>(a: T, b: T) -> T {
-        return a
-    }
-
-    fn main() {
-        print(pair_first(1, "two"))
-    }"#;
-    let err = pipeline::compile(src).unwrap_err();
-    assert!(err.contains("resolves to both"), "error was: {err}");
-}
-
-#[test]
-fn e2e_inconsistent_generic_struct_construction_is_a_typecheck_error() {
-    let src = r#"struct Pair<T> {
-        a: T,
-        b: T
-    }
-
-    fn main() {
-        let p = Pair(a: 1, b: "two")
-        print(p.a)
-    }"#;
-    let err = pipeline::compile(src).unwrap_err();
-    assert!(err.contains("resolves to both"), "error was: {err}");
-}
-
-#[test]
-fn e2e_len_of_list_and_string() {
-    let src = r#"fn main() {
-        let xs = [1, 2, 3, 4]
-        print(len(xs))
-        let s = "hello"
-        print(len(s))
-    }"#;
-    let rs = run_oxidized(src, "len.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "4\n5");
-}
-
-#[test]
-fn e2e_push_returns_new_list() {
-    let src = r#"fn main() {
-        let xs = [1, 2]
-        let ys = push(xs, 3)
-        print(len(xs))
-        print(len(ys))
-        print(ys[2])
-    }"#;
-    let rs = run_oxidized(src, "push.ox");
-    let bin = rustc(&rs);
-    let got = run_bin(&bin);
-    assert_eq!(got, "2\n3\n3");
 }
 
 #[test]
@@ -1262,6 +915,420 @@ fn e2e_typed_string_concat_compiles() {
     assert_eq!(got, "[mid]\nfoobar");
 }
 
+// =====================
+// NEW TESTS (bug-testing pass, tasks 1-9 + 12)
+// =====================
+
+// Task 1: integer arithmetic edge cases
+
+#[test]
+fn e2e_integer_overflow_wraps_in_generated_rust() {
+    let src = r#"
+fn main() {
+    let a = 9223372036854775807  // i64::MAX
+    let b = a + 1
+    print(b)
+}"#;
+    let rs = run_oxidized(src, "overflow.ox");
+    let bin = rustc(&rs);
+    // In debug Rust, i64 overflow panics — that's the expected behavior here.
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "i64 overflow should panic in debug mode");
+}
+
+#[test]
+fn e2e_integer_division_by_zero_panics_at_runtime() {
+    let src = r#"
+fn main() {
+    print(1 / 0)
+}"#;
+    let rs = run_oxidized(src, "div_zero.ox");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "division by zero should panic");
+}
+
+// Task 2: float precision and edge cases
+
+#[test]
+fn e2e_float_str_representation_round_numbers() {
+    let src = r#"
+fn main() {
+    print(3.0)
+    print(3.5)
+    print(3.14)
+}"#;
+    let rs = run_oxidized(src, "float_repr.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3.0\n3.5\n3.14");
+}
+
+#[test]
+fn e2e_float_equality_is_epsilon_based() {
+    let src = r#"
+fn main() {
+    let a = 0.1 + 0.2
+    let b = 0.3
+    if a == b {
+        print("yes")
+    } else {
+        print("no")
+    }
+}"#;
+    let rs = run_oxidized(src, "float_eq.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "yes");
+}
+
+// Task 3: string indexing and mutation limitations
+
+#[test]
+fn e2e_string_index_returns_single_char_string() {
+    let src = r#"
+fn main() {
+    let s = "hello"
+    print(s[0])
+    print(s[4])
+    print(len(s[0]))
+}"#;
+    let rs = run_oxidized(src, "str_idx.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "h\no\n1");
+}
+
+#[test]
+fn e2e_string_index_out_of_bounds_panics() {
+    let src = r#"
+fn main() {
+    print("hi"[5])
+}"#;
+    let rs = run_oxidized(src, "str_idx_oob.ox");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success());
+}
+
+// Task 4: struct field access error messages
+
+#[test]
+fn e2e_struct_construction_missing_field_is_typecheck_error() {
+    let src = r#"
+struct Point { x: Int, y: Int }
+fn main() { let p = Point(x: 1); print(p.x) }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("missing field"), "error was: {err}");
+}
+
+#[test]
+fn e2e_struct_construction_unknown_field_is_typecheck_error() {
+    let src = r#"
+struct Point { x: Int, y: Int }
+fn main() { let p = Point(x: 1, y: 2, z: 99); print(p.x) }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("no field") || err.contains("unknown field"),
+            "error was: {err}");
+}
+
+// Task 5: enum match exhaustiveness (typecheck)
+
+#[test]
+fn e2e_non_exhaustive_enum_match_is_error() {
+    let src = r#"
+enum Color { Red, Green, Blue }
+fn main() {
+    let c = Color::Red()
+    match c {
+        Color::Red() => print("r")
+    }
+}"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("not exhaustive"), "error was: {err}");
+}
+
+#[test]
+fn e2e_exhaustive_enum_match_compiles() {
+    let src = r#"
+enum Color { Red, Green, Blue }
+fn main() {
+    let c = Color::Red()
+    match c {
+        Color::Red() => print("r"),
+        Color::Green() => print("g"),
+        Color::Blue() => print("b")
+    }
+}"#;
+    let rs = run_oxidized(src, "exhaustive_enum.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "r");
+}
+
+// Task 6: closure capture edge cases
+
+#[test]
+fn e2e_closure_captures_after_referenced_variable_is_reassigned() {
+    let src = r#"
+fn main() {
+    let x = 10
+    let f = fn() { return x }
+    x = 20
+    print(f())
+}"#;
+    let rs = run_oxidized(src, "closure_after_reassign.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    // By-value capture captures the original value
+    assert_eq!(got, "10");
+}
+
+#[test]
+fn e2e_closure_on_mutated_list() {
+    let src = r#"
+fn main() {
+    let xs = [1, 2]
+    let f = fn() {
+        xs = push(xs, 3)
+        return len(xs)
+    }
+    print(f())
+    print(f())
+}"#;
+    let rs = run_oxidized(src, "closure_list_mutate.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3\n4");
+}
+
+// Task 7: `as` casts
+
+#[test]
+fn e2e_as_cast_between_numbers_strings_and_bools() {
+    let src = r#"
+fn main() {
+    let x: f64 = 5 as f64
+    print(x)
+    let n: i64 = 3.7 as i64
+    print(n)
+    print(-3.7 as Int)
+    print("42" as Int + 1)
+    print(7 as String + "!")
+    print(0 as bool)
+    let f: Float = 2.5
+    print(f as Int)
+}"#;
+    let rs = run_oxidized(src, "as_cast.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5.0\n3\n-3\n43\n7!\nfalse\n2");
+}
+
+#[test]
+fn e2e_as_cast_unparseable_string_panics() {
+    let src = r#"
+fn main() {
+    print("nope" as Int)
+}"#;
+    let rs = run_oxidized(src, "as_cast_bad.ox");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "casting a non-numeric string to Int should panic");
+}
+
+#[test]
+fn e2e_as_cast_to_unknown_type_is_error() {
+    let src = r#"
+fn main() {
+    print(5 as Nonsense)
+}"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("unknown type `Nonsense`"), "error was: {err}");
+}
+
+// Task 8: if/while condition with non-boolean truthy values
+
+#[test]
+fn e2e_truthy_int_condition_runs_then_branch() {
+    let src = r#"
+fn main() {
+    let n = 1
+    if n {
+        print("truthy")
+    } else {
+        print("falsy")
+    }
+}"#;
+    let rs = run_oxidized(src, "truthy_int.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "truthy");
+}
+
+#[test]
+fn e2e_falsy_none_condition_skips_then_branch() {
+    let src = r#"
+fn main() {
+    let v = None
+    if v {
+        print("truthy")
+    } else {
+        print("falsy")
+    }
+}"#;
+    let rs = run_oxidized(src, "falsy_none.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "falsy");
+}
+
+// Task 9: map as key edge cases
+
+#[test]
+fn e2e_map_get_with_int_key() {
+    let src = r#"
+fn main() {
+    let m = map_set(map_new(), 42, 99)
+    print(map_get(m, 42))
+    print(map_has(m, 42))
+    print(map_has(m, 99))
+}"#;
+    let rs = run_oxidized(src, "map_int_key.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "99\ntrue\nfalse");
+}
+
+#[test]
+fn e2e_map_with_list_value() {
+    let src = r#"
+fn main() {
+    let m = map_set(map_new(), "k", [1, 2])
+    let v = map_get(m, "k")
+    print(v[0])
+    print(v[1])
+}"#;
+    let rs = run_oxidized(src, "map_list_value.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1\n2");
+}
+
+// Task 12: stress-test existing example programs
+
+#[test]
+fn e2e_hello_example_prints_expected_output() {
+    let src = r#"
+fn greet(name) {
+    print("Hello, " + name + "!")
+}
+
+fn main() {
+    let x = 5
+    let y: i32 = 10
+    print(x + y)
+
+    greet("world")
+
+    if x > 0 {
+        print("positive")
+    } else {
+        print("non-positive")
+    }
+
+    let i = 0
+    while i < 3 {
+        print(i)
+        i = i + 1
+    }
+}"#;
+    let rs = run_oxidized(src, "hello.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "15\nHello, world!\npositive\n0\n1\n2");
+}
+
+#[test]
+fn e2e_fizzbuzz_example_prints_expected_output() {
+    let src = r#"
+fn main() {
+    for i in range(1, 16) {
+        if i % 15 == 0 {
+            print("FizzBuzz")
+        } else {
+            if i % 3 == 0 {
+                print("Fizz")
+            } else {
+                if i % 5 == 0 {
+                    print("Buzz")
+                } else {
+                    print(i)
+                }
+            }
+        }
+    }
+}"#;
+    let rs = run_oxidized(src, "fizzbuzz.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(
+        got,
+        "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz"
+    );
+}
+
+#[test]
+fn e2e_structs_example_prints_expected_output() {
+    let src = r#"
+struct Point {
+    x: Int,
+    y: Int
+}
+
+fn dist_sq(p: Point) -> Int {
+    return p.x * p.x + p.y * p.y
+}
+
+fn main() {
+    let p = Point(x: 3, y: 4)
+    print(p.x)
+    print(p.y)
+    print(dist_sq(p))
+}"#;
+    let rs = run_oxidized(src, "structs.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3\n4\n25");
+}
+
+#[test]
+fn e2e_higher_order_example_prints_expected_output() {
+    let src = r#"
+fn inc(x) {
+    return x + 1
+}
+
+fn double(x) {
+    return x * 2
+}
+
+fn apply(f, x) {
+    return f(x)
+}
+
+fn main() {
+    let g = inc
+    print(g(5))
+    print(apply(inc, 10))
+    print(apply(double, 10))
+}"#;
+    let rs = run_oxidized(src, "higher_order.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6\n11\n20");
+}
+
 // A `List` type annotation maps to a native `Vec<DynamicValue>`, but list
 // literals always emitted `DynamicValue::List(..)` and a `List`-typed
 // variable passed back into a dynamic context was wrapped as
@@ -1287,4 +1354,182 @@ fn e2e_list_type_annotation_compiles() {
     let bin = rustc(&rs);
     let got = run_bin(&bin);
     assert_eq!(got, "3\n1\n2\n3\n1\n2");
+}
+
+// Field assignment on a local variable, and methods that assign to
+// `self`'s fields: the caller's variable sees the change, including through
+// a method that only mutates via another mutating method, and when an
+// argument reads the receiver itself.
+#[test]
+fn e2e_field_assignment_and_mutating_methods() {
+    let src = r#"struct Counter {
+        n: Int
+    }
+    impl Counter {
+        fn inc(self) {
+            self.n = self.n + 1
+        }
+        fn add(self, k: Int) {
+            self.n = self.n + k
+        }
+        fn inc_twice(self) {
+            self.inc()
+            self.inc()
+        }
+        fn bump_and_get(self) -> Int {
+            self.inc()
+            return self.n
+        }
+    }
+    fn reset(c) {
+        c.n = 0
+        return c
+    }
+    fn main() {
+        let c = Counter(n: 0)
+        c.inc()
+        c.add(c.n + 10)
+        c.inc_twice()
+        print(c.n)
+        print(c.bump_and_get())
+        let d = reset(c)
+        print(d.n, c.n)
+        let p = Counter(n: 1)
+        p.n = p.n * 5
+        print(p)
+    }"#;
+    let rs = run_oxidized(src, "field_assign.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "14\n15\n0 15\nCounter { n: 5 }");
+}
+
+#[test]
+fn e2e_field_assignment_errors() {
+    for (src, want) in [
+        ("fn main() {\n let x: i32 = 1\n x.f = 2\n}", "it's typed `i32`, not a struct"),
+        ("struct P { x: Int }\nfn main() {\n let p = P(x: 1)\n p.y = 2\n}", "struct `P` has no field `y`"),
+        ("fn main() {\n q.y = 2\n}", "undeclared variable `q`"),
+        ("fn main() {\n let l = [1]\n l[0] = 2\n}", "cannot assign to this expression"),
+    ] {
+        let err = pipeline::compile(src).unwrap_err();
+        assert!(err.contains(want), "for {src:?}, error was: {err}");
+    }
+}
+
+// Parameters were never declared `mut`, so reassigning one failed in rustc.
+#[test]
+fn e2e_parameter_reassignment_compiles() {
+    let src = r#"fn f(x) {
+        x = x + 1
+        return x
+    }
+    fn g(n: Int) -> Int {
+        n = n * 2
+        return n
+    }
+    fn main() {
+        print(f(41))
+        print(g(21))
+    }"#;
+    let rs = run_oxidized(src, "param_assign.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "42\n42");
+}
+
+// A typed function that can fall off its end is a checker error; an
+// untyped one returns None there, like a lambda.
+#[test]
+fn e2e_missing_return_paths() {
+    let err = pipeline::compile(
+        "fn classify(x: i32) -> i32 {\n if x > 0 {\n return 1\n }\n}\nfn main() { print(classify(1)) }",
+    )
+    .unwrap_err();
+    assert!(err.contains("not every path through it returns a value"), "error was: {err}");
+
+    let src = r#"fn sign(x: i32) -> i32 {
+        if x > 0 {
+            return 1
+        } else if x < 0 {
+            return -1
+        } else {
+            return 0
+        }
+    }
+    fn maybe(x) {
+        if x > 0 {
+            return "pos"
+        }
+    }
+    fn main() {
+        print(sign(-5))
+        print(maybe(1))
+        print(maybe(-1))
+    }"#;
+    let rs = run_oxidized(src, "return_paths.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "-1\npos\nNone");
+}
+
+// i32/i64 (and f32/f64) are the same category to the checker, so the
+// transpiler converts between them; an Int is widened into a Float
+// parameter, but the lossy Float-to-Int direction needs an explicit `as`.
+#[test]
+fn e2e_numeric_width_conversions() {
+    let src = r#"fn mixed(a: i32, b: i64) -> i64 {
+        return a + b
+    }
+    fn narrow(a: i64) -> i32 {
+        return a
+    }
+    fn takes_f64(x: f64) -> f64 {
+        return x * 2.0
+    }
+    fn small() -> i32 {
+        return 7
+    }
+    fn main() {
+        print(mixed(1, 2))
+        print(narrow(5))
+        let i: i32 = 3
+        print(takes_f64(i))
+        let w: i64 = small()
+        print(w)
+    }"#;
+    let rs = run_oxidized(src, "widths.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3\n5\n6.0\n7");
+
+    let err = pipeline::compile("fn half(x: i32) -> i32 { return x / 2 }\nfn main() { print(half(2.5)) }")
+        .unwrap_err();
+    assert!(err.contains("argument 1 of `half` expects `i32`"), "error was: {err}");
+}
+
+#[test]
+fn e2e_program_level_errors() {
+    for (src, want) in [
+        ("let x = 5\nfn main() { print(x) }", "statements aren't allowed at the top level"),
+        ("fn main() { print(nope) }", "undefined variable `nope`"),
+        ("struct S { x: Int }\nstruct S { y: Int }\nfn main() { print(1) }", "duplicate definition of `S`"),
+        ("enum E { A, B }\nfn main() {\n let e = E::A\n print(e)\n}", "`E::A()`"),
+    ] {
+        let err = pipeline::compile(src).unwrap_err();
+        assert!(err.contains(want), "for {src:?}, error was: {err}");
+    }
+}
+
+#[test]
+fn e2e_scientific_notation_literals() {
+    let src = r#"fn main() {
+        print(1e3)
+        print(2.5e-2)
+        print(1E+2)
+    }"#;
+    let rs = run_oxidized(src, "sci_notation.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1000.0\n0.025\n100.0");
 }

@@ -65,6 +65,12 @@ pub enum Expr {
         target: Box<Expr>,
         field: String,
     },
+    /// Cast expression: `value as TypeName` — coerces a value to a
+    /// statically-known type at runtime (e.g. `5 as f64`, `"3" as i32`).
+    Cast {
+        value: Box<Expr>,
+        ty: TypeAnn,
+    },
     /// Struct construction with named fields: `Point(x: 1, y: 2)`
     StructInit {
         name: String,
@@ -197,6 +203,15 @@ pub enum StmtKind {
     },
     Assign {
         name: String,
+        value: Expr,
+    },
+    /// `variable.field = value` — updates one field of the struct held in a
+    /// variable (including `self` inside a method, which makes that method
+    /// update its caller's receiver). The checker only accepts a plain
+    /// variable as `target`.
+    FieldAssign {
+        target: Box<Expr>,
+        field: String,
         value: Expr,
     },
     Fn(FunctionDef),

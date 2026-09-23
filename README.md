@@ -95,7 +95,37 @@ fn greet(name) {              # untyped params/return default to dynamic
 ```
 
 Functions can be nested inside other functions. `main` is the entry point
-and its return type is always treated as `()`.
+and its return type is always treated as `()`. Only declarations
+(`fn`/`struct`/`enum`/`impl`/`import`) can appear at the top level of a
+file — everything else goes inside a function.
+
+A function with a declared return type must `return` a value on every
+path (an `if` only counts when it has an `else` and both branches return);
+the checker rejects one that can fall off its end. An untyped function that
+falls off its end returns `None`, the same as a lambda. Parameters can be
+reassigned like any other variable.
+
+`i32`/`i64` (and `f32`/`f64`) are interchangeable — a value of one is
+converted when passed where the other is expected, and an integer is
+widened when passed to a `Float` parameter. Going the other way (float to
+integer) loses the fraction, so it needs an explicit cast.
+
+#### Casts
+
+```
+let n: Int = 3.7 as Int       # 3 — truncates toward zero
+let f = 5 as Float            # 5.0
+let parsed = "42" as Int      # 42 — panics if the string isn't a number
+let s = 7 as String           # "7"
+let b = 0 as bool             # false — nonzero numbers and "true" are true
+```
+
+`expr as Type` converts between `Int`/`i32`/`i64`, `Float`/`f32`/`f64`,
+`String`, and `bool`, and binds tighter than any operator (`x as Float + y`
+casts only `x`). A cast that can't succeed (a non-numeric string to `Int`,
+a list to `Float`) panics at runtime. Casting to a struct type is accepted
+and leaves the value unchanged; casting to a name that isn't a type is a
+checker error.
 
 ### Control flow
 
@@ -165,6 +195,20 @@ declaration (missing or unrecognized fields are caught before `rustc` runs),
 but there's no per-file namespacing — struct (and function) names share one
 flat global scope.
 
+A variable's fields can be reassigned in place:
+
+```
+let p = Point(x: 3, y: 4)
+p.x = p.x + 1
+print(p)          # Point { x: 4, y: 4 }
+```
+
+Only a variable's own field can be assigned (`p.x = ...`, not
+`p.inner.x = ...` or `list[0].x = ...`), and the checker rejects a field the
+struct doesn't declare. Struct values are still copied when passed to a
+function or stored elsewhere, so assigning to a field only changes that one
+variable.
+
 #### Methods
 
 ```
@@ -194,6 +238,28 @@ method on, say, a struct returned from a function with no declared return
 type is a checker error today, not a runtime dispatch. There's no dynamic
 dispatch, no trait-like interface, and no method that isn't declared inside
 some `impl StructName { ... }` block.
+
+A method can update its receiver by assigning to `self`'s fields — the
+caller's variable sees the change:
+
+```
+impl Counter {
+    fn inc(self) {
+        self.n = self.n + 1
+    }
+}
+
+fn main() {
+    let c = Counter(n: 0)
+    c.inc()
+    c.inc()
+    print(c.n)    # 2
+}
+```
+
+That includes a method that only calls another such method on `self`.
+Called on something that isn't a variable (`make_counter().inc()`), the
+update has nowhere to go and is discarded.
 
 #### Generics
 
@@ -545,6 +611,12 @@ callers `match` on it.
 ### Comments
 
 Both `#` and `//` start a line comment; there's no block-comment syntax.
+
+### Numbers
+
+Float literals can use scientific notation (`1e20`, `2.5e-3`, `1E+6`).
+Integer overflow and division by zero both panic rather than wrapping or
+returning a sentinel.
 
 ## Examples
 

@@ -315,6 +315,55 @@ impl DynamicValue {
         }
     }
 
+    pub fn set_field(&mut self, name: &str, value: DynamicValue) {
+        match self {
+            DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => entry.1 = value,
+                None => panic!("no field `{}` on struct `{}`", name, struct_name),
+            },
+            other => panic!("type error: cannot set field `{}` on {:?}", name, other),
+        }
+    }
+
+    /// Runtime side of `expr as Type`. `ty` is a Rust type string as
+    /// produced by `rust_type_for`; anything that isn't a primitive or
+    /// `List` (a struct or generic type param) passes through unchanged.
+    pub fn cast_to(&self, ty: &str) -> DynamicValue {
+        fn fail<T>(v: &DynamicValue, ty: &str) -> T {
+            panic!("cannot cast {} to {}", v.to_string(), ty)
+        }
+        match ty {
+            "i32" | "i64" => DynamicValue::Int(match self {
+                DynamicValue::Int(n) => *n,
+                DynamicValue::Float(f) => *f as i64,
+                DynamicValue::Bool(b) => *b as i64,
+                DynamicValue::Str(s) => s.trim().parse().unwrap_or_else(|_| fail(self, ty)),
+                _ => fail(self, ty),
+            }),
+            "f32" | "f64" => DynamicValue::Float(match self {
+                DynamicValue::Int(n) => *n as f64,
+                DynamicValue::Float(f) => *f,
+                DynamicValue::Bool(b) => *b as i64 as f64,
+                DynamicValue::Str(s) => s.trim().parse().unwrap_or_else(|_| fail(self, ty)),
+                _ => fail(self, ty),
+            }),
+            "String" => DynamicValue::Str(self.to_string()),
+            "bool" => DynamicValue::Bool(match self {
+                DynamicValue::Bool(b) => *b,
+                DynamicValue::Int(n) => *n != 0,
+                DynamicValue::Float(f) => *f != 0.0,
+                DynamicValue::Str(s) if s == "true" => true,
+                DynamicValue::Str(s) if s == "false" => false,
+                _ => fail(self, ty),
+            }),
+            "Vec<DynamicValue>" => match self {
+                DynamicValue::List(_) => self.clone(),
+                _ => fail(self, ty),
+            },
+            _ => self.clone(),
+        }
+    }
+
     pub fn call_fn(&self, args: Vec<DynamicValue>) -> DynamicValue {
         match self {
             DynamicValue::Function(f) => f.call(args),
@@ -663,6 +712,12 @@ struct Ctx {
     return_type: Option<String>,
     assigned: Vec<String>,
     use_counts: HashMap<String, usize>,
+    /// struct name -> its methods that mutate their receiver (see
+    /// `mutating_methods_of`), which take it as `&mut DynamicValue`.
+    mutating_methods: HashMap<String, HashSet<String>>,
+    /// True inside one of those methods, where `self_val` is a
+    /// `&mut DynamicValue` rather than an owned value.
+    self_is_ref: bool,
 }
 
 impl Ctx {
@@ -683,6 +738,8 @@ impl Ctx {
             return_type: None,
             assigned: Vec::new(),
             use_counts: HashMap::new(),
+            mutating_methods: HashMap::new(),
+            self_is_ref: false,
         }
     }
 
@@ -759,6 +816,13 @@ fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut V
             StmtKind::For { body, .. } => {
                 collect_assigned(body, seen, assigned);
             }
+            StmtKind::FieldAssign { target, .. } => {
+                if let Expr::Ident(name) = target.as_ref()
+                    && !assigned.contains(name)
+                {
+                    assigned.push(name.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -794,6 +858,7 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                 count_in_expr(target, counts);
                 count_in_expr(index, counts);
             }
+            Expr::Cast { value, .. } => count_in_expr(value, counts),
             Expr::FieldAccess { target, .. } => count_in_expr(target, counts),
             Expr::StructInit { fields, .. } => {
                 for (_, v) in fields {
@@ -866,6 +931,10 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             // `count_uses` pass over its body) when the impl block itself is
             // emitted — see `emit_stmt`'s `ImplBlock` arm.
             StmtKind::ImplBlock { .. } => {}
+            StmtKind::FieldAssign { target, value, .. } => {
+                count_in_expr(target, counts);
+                count_in_expr(value, counts);
+            }
             // Resolved (spliced away) before transpile ever runs — see
             // `StmtKind::Import`'s doc comment in ast.rs.
             StmtKind::Import { .. } => {}
@@ -901,6 +970,8 @@ fn scalar_ref(name: &str, ctx: &Ctx) -> String {
 fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
     if ctx.mutable_captures.contains(name) {
         format!("{indent}let __ox_tmp = {val};\n{indent}*{name}.borrow_mut() = __ox_tmp;\n")
+    } else if name == "self_val" && ctx.self_is_ref {
+        format!("{indent}*self_val = {val};\n")
     } else {
         format!("{indent}{name} = {val};\n")
     }
@@ -1027,6 +1098,7 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                 walk_expr(target, out);
                 walk_expr(index, out);
             }
+            Expr::Cast { value, .. } => walk_expr(value, out),
             Expr::FieldAccess { target, .. } => walk_expr(target, out),
             Expr::StructInit { fields, .. } => {
                 for (_, v) in fields {
@@ -1091,6 +1163,10 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
             }
             StmtKind::Break | StmtKind::Continue => {}
             StmtKind::ExprStmt(e) => walk_expr(e, out),
+            StmtKind::FieldAssign { target, value, .. } => {
+                walk_expr(target, out);
+                walk_expr(value, out);
+            }
             StmtKind::Fn(_)
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
@@ -1166,6 +1242,215 @@ fn struct_type_of(expr: &Expr, ctx: &Ctx) -> Option<String> {
 /// (`ret_ty`) to whatever the surrounding expression context (`expected`)
 /// needs — shared by `Expr::Call` and `Expr::MethodCall`, whose codegen is
 /// otherwise identical past the point the call itself is built.
+/// Emits a call to method `method` of struct `struct_name`. A method that
+/// mutates its receiver (see `mutating_methods_of`) takes it as
+/// `&mut DynamicValue`, so the caller's variable sees the change; its other
+/// arguments are evaluated into temporaries first so reading the receiver
+/// in them can't conflict with that mutable borrow.
+fn emit_method_call(
+    struct_name: &str,
+    method: &str,
+    receiver: &Expr,
+    args: &[Expr],
+    ctx: &Ctx,
+    expected: Option<&str>,
+) -> String {
+    let mangled = rust_ident(&format!("{struct_name}_{method}"));
+    let (param_types, ret_ty) = ctx
+        .methods
+        .get(struct_name)
+        .and_then(|m| m.get(method))
+        .cloned()
+        .unwrap_or_else(|| (vec!["DynamicValue".to_string(); args.len() + 1], "DynamicValue".to_string()));
+    // param_types[0] is `self`, which is always DynamicValue at runtime
+    // (there's no static Rust type for a struct value).
+    let arg_codes: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| emit_expr_typed(a, ctx, param_types.get(i + 1).cloned()))
+        .collect();
+    let mutating = ctx.mutating_methods.get(struct_name).is_some_and(|m| m.contains(method));
+    let call = if mutating {
+        let recv = match receiver {
+            Expr::Ident(n) if n == "self_val" && ctx.self_is_ref => "&mut *self_val".to_string(),
+            Expr::Ident(n) if ctx.mutable_captures.contains(n) => format!("&mut *{n}.borrow_mut()"),
+            Expr::Ident(n) => format!("&mut {n}"),
+            // A temporary receiver: the mutation has nowhere to go, but
+            // the call itself is still valid.
+            other => format!("&mut {}", emit_expr_typed(other, ctx, Some("DynamicValue".into()))),
+        };
+        let temps: String = arg_codes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("let __ox_arg{i} = {c}; "))
+            .collect();
+        let mut call_args = vec![recv];
+        call_args.extend((0..arg_codes.len()).map(|i| format!("__ox_arg{i}")));
+        format!("{{ {temps}{mangled}({}) }}", call_args.join(", "))
+    } else {
+        let mut call_args = vec![emit_expr_typed(receiver, ctx, Some("DynamicValue".into()))];
+        call_args.extend(arg_codes);
+        format!("{mangled}({})", call_args.join(", "))
+    };
+    convert_call_result(&call, &ret_ty, expected)
+}
+
+/// Whether every path through `stmts` ends in a `return` — conservatively,
+/// the same way `rustc` sees it (a loop never counts, even `while true`).
+pub(crate) fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If { then_block, else_block: Some(eb), .. } => always_returns(then_block) && always_returns(eb),
+        _ => false,
+    })
+}
+
+/// Calls `f` on every expression and sub-expression in `stmts` that belongs
+/// to the same function body — nested `fn`s, `impl` methods, and lambda
+/// bodies are separate functions and aren't entered.
+fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+        f(e);
+        match e {
+            Expr::Literal(_) | Expr::Ident(_) | Expr::Lambda { .. } => {}
+            Expr::Unary { expr: inner, .. }
+            | Expr::Cast { value: inner, .. }
+            | Expr::FieldAccess { target: inner, .. } => walk(inner, f),
+            Expr::Binary { lhs, rhs, .. } => {
+                walk(lhs, f);
+                walk(rhs, f);
+            }
+            Expr::Call { callee, args } => {
+                walk(callee, f);
+                args.iter().for_each(|a| walk(a, f));
+            }
+            Expr::List(items) => items.iter().for_each(|i| walk(i, f)),
+            Expr::Index { target, index } => {
+                walk(target, f);
+                walk(index, f);
+            }
+            Expr::StructInit { fields, .. } => fields.iter().for_each(|(_, v)| walk(v, f)),
+            Expr::MethodCall { receiver, args, .. } => {
+                walk(receiver, f);
+                args.iter().for_each(|a| walk(a, f));
+            }
+            Expr::EnumInit { args, .. } => args.iter().for_each(|a| walk(a, f)),
+            Expr::Match { scrutinee, arms } => {
+                walk(scrutinee, f);
+                arms.iter().for_each(|(_, b)| walk(b, f));
+            }
+        }
+    }
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let { value, .. }
+            | StmtKind::Assign { value, .. }
+            | StmtKind::ExprStmt(value)
+            | StmtKind::Return(Some(value)) => walk(value, f),
+            StmtKind::FieldAssign { target, value, .. } => {
+                walk(target, f);
+                walk(value, f);
+            }
+            StmtKind::If { cond, then_block, else_block } => {
+                walk(cond, f);
+                visit_exprs(then_block, f);
+                if let Some(eb) = else_block {
+                    visit_exprs(eb, f);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                walk(cond, f);
+                visit_exprs(body, f);
+            }
+            StmtKind::For { iterable, body, .. } => {
+                walk(iterable, f);
+                visit_exprs(body, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `stmts` assign to a field of variable `name` (`name.f = ...`).
+fn assigns_field_of(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::FieldAssign { target, .. } => matches!(target.as_ref(), Expr::Ident(n) if n == name),
+        StmtKind::If { then_block, else_block, .. } => {
+            assigns_field_of(then_block, name) || else_block.as_ref().is_some_and(|eb| assigns_field_of(eb, name))
+        }
+        StmtKind::While { body, .. } | StmtKind::For { body, .. } => assigns_field_of(body, name),
+        _ => false,
+    })
+}
+
+/// The methods (by unmangled name) in one `impl` block that mutate their
+/// receiver: those assigning to a field of `self`, plus — to a fixpoint —
+/// those calling such a method on `self`.
+fn mutating_methods_of(methods: &[FunctionDef]) -> HashSet<String> {
+    let mut mutating = HashSet::new();
+    loop {
+        let before = mutating.len();
+        for fd in methods {
+            let Some((self_name, _)) = fd.params.first() else { continue };
+            if mutating.contains(&fd.name) {
+                continue;
+            }
+            let mut hit = assigns_field_of(&fd.body, self_name);
+            visit_exprs(&fd.body, &mut |e| {
+                if let Expr::MethodCall { receiver, method, .. } = e
+                    && matches!(receiver.as_ref(), Expr::Ident(n) if n == self_name)
+                    && mutating.contains(method)
+                {
+                    hit = true;
+                }
+            });
+            if hit {
+                mutating.insert(fd.name.clone());
+            }
+        }
+        if mutating.len() == before {
+            return mutating;
+        }
+    }
+}
+
+/// Adds to `assigned` every variable used as the receiver of a
+/// receiver-mutating method call (matched by method name alone, which can
+/// only over-approximate — an extra `mut` is harmless), since passing it
+/// as `&mut` needs a mutable binding.
+fn collect_mut_receivers(stmts: &[Stmt], mutating: &HashMap<String, HashSet<String>>, assigned: &mut Vec<String>) {
+    visit_exprs(stmts, &mut |e| {
+        let receiver = match e {
+            Expr::MethodCall { receiver, method, .. } if mutating.values().any(|m| m.contains(method)) => receiver.as_ref(),
+            Expr::Call { callee, args } => match (callee.as_ref(), args.first()) {
+                (Expr::Ident(name), Some(first)) if mutating.values().any(|m| m.contains(name)) => first,
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Expr::Ident(n) = receiver
+            && !assigned.contains(n)
+        {
+            assigned.push(n.clone());
+        }
+    });
+}
+
+/// `code` (a native `from`-typed value) converted with `as` to the native
+/// numeric type `to`, when both are numeric and differ. Covers width
+/// changes within ints/floats and int-to-float widening; float-to-int is
+/// lossy, so it's left to an explicit `as` in the source (the checker
+/// rejects the implicit form).
+fn numeric_conversion(code: &str, from: &str, to: &str) -> Option<String> {
+    let is_int = |t: &str| matches!(t, "i32" | "i64");
+    let is_float = |t: &str| matches!(t, "f32" | "f64");
+    if from != to && (is_int(to) || is_float(to)) && (is_int(from) || is_float(from)) && !(is_float(from) && is_int(to)) {
+        Some(format!("({code} as {to})"))
+    } else {
+        None
+    }
+}
+
 fn convert_call_result(call: &str, ret_ty: &str, expected: Option<&str>) -> String {
     let wants_dynamic = matches!(expected, None | Some("DynamicValue"));
     let returns_dynamic = ret_ty.is_empty() || ret_ty == "DynamicValue";
@@ -1181,6 +1466,8 @@ fn convert_call_result(call: &str, ret_ty: &str, expected: Option<&str>) -> Stri
     } else if let Some(et) = expected {
         if returns_dynamic && et != "DynamicValue" {
             unwrap_from_dynamic(&format!("({call})"), et)
+        } else if let Some(conv) = numeric_conversion(call, ret_ty, et) {
+            conv
         } else {
             call.to_string()
         }
@@ -1222,6 +1509,7 @@ fn rename_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
             rename_ident_in_expr(index, from, to);
         }
         Expr::FieldAccess { target, .. } => rename_ident_in_expr(target, from, to),
+        Expr::Cast { value, .. } => rename_ident_in_expr(value, from, to),
         Expr::StructInit { fields, .. } => {
             for (_, v) in fields {
                 rename_ident_in_expr(v, from, to);
@@ -1287,6 +1575,10 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
             }
             StmtKind::Break | StmtKind::Continue => {}
             StmtKind::ExprStmt(e) => rename_ident_in_expr(e, from, to),
+            StmtKind::FieldAssign { target, value, .. } => {
+                rename_ident_in_expr(target, from, to);
+                rename_ident_in_expr(value, from, to);
+            }
             // A method can't itself contain a nested fn/struct/enum/impl/
             // import whose body would reference the outer method's `self`.
             StmtKind::Fn(_)
@@ -1328,6 +1620,10 @@ pub fn transpile(program: &[Stmt]) -> String {
                 ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
             }
             StmtKind::ImplBlock { struct_name, methods } => {
+                ctx.mutating_methods
+                    .entry(struct_name.clone())
+                    .or_default()
+                    .extend(mutating_methods_of(methods));
                 let entry = ctx.methods.entry(struct_name.clone()).or_default();
                 for fd in methods {
                     let param_tys: Vec<String> = fd
@@ -1351,6 +1647,7 @@ pub fn transpile(program: &[Stmt]) -> String {
 
     let mut seen = HashSet::new();
     collect_assigned(program, &mut seen, &mut ctx.assigned);
+    collect_mut_receivers(program, &ctx.mutating_methods, &mut ctx.assigned);
     count_uses(program, &mut ctx.use_counts);
 
     for stmt in program {
@@ -1418,7 +1715,7 @@ fn emit_stmt(
             // real parameter/return types instead of falling back to
             // DynamicValue for everything.
             ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
-            emit_fn(fd, out, indent, &ctx.funcs, &ctx.methods, &ctx.enums, &ctx.assigned, None);
+            emit_fn(fd, out, indent, ctx, None);
         }
         StmtKind::Assign { name, value } => {
             let expected = ctx.vars.get(name).cloned().flatten();
@@ -1489,6 +1786,10 @@ fn emit_stmt(
         StmtKind::StructDef(_) => {}
         StmtKind::EnumDef { .. } => {}
         StmtKind::ImplBlock { struct_name, methods } => {
+            ctx.mutating_methods
+                .entry(struct_name.clone())
+                .or_default()
+                .extend(mutating_methods_of(methods));
             for fd in methods {
                 let mut method_fd = fd.clone();
                 method_fd.name = format!("{struct_name}_{}", fd.name);
@@ -1500,7 +1801,7 @@ fn emit_stmt(
                     rename_ident_in_stmts(&mut method_fd.body, &self_name, "self_val");
                     method_fd.params[0].0 = "self_val".to_string();
                 }
-                emit_fn(&method_fd, out, indent, &ctx.funcs, &ctx.methods, &ctx.enums, &ctx.assigned, Some(struct_name));
+                emit_fn(&method_fd, out, indent, ctx, Some(struct_name));
             }
         }
         // Resolved (spliced away) before transpile ever runs — see
@@ -1510,6 +1811,23 @@ fn emit_stmt(
             out.push_str(&format!(
                 "{indent}{val};\n",
                 val = emit_expr(e, ctx)
+            ));
+        }
+        StmtKind::FieldAssign { target, field, value } => {
+            // typecheck guarantees the target is a plain variable. The value
+            // is staged through a temporary so it can read the variable
+            // itself (`p.x = p.x + 1`) before the mutable borrow starts.
+            let Expr::Ident(name) = target.as_ref() else {
+                unreachable!("typecheck only allows `variable.field = ...`")
+            };
+            let val = emit_expr_typed(value, ctx, Some("DynamicValue".into()));
+            let recv = if ctx.mutable_captures.contains(name) {
+                format!("{name}.borrow_mut()")
+            } else {
+                name.clone()
+            };
+            out.push_str(&format!(
+                "{indent}let __ox_tmp = {val};\n{indent}{recv}.set_field(\"{field}\", __ox_tmp);\n"
             ));
         }
     }
@@ -1560,10 +1878,7 @@ fn emit_fn(
     fd: &FunctionDef,
     out: &mut String,
     indent: &str,
-    parent_funcs: &HashMap<String, (Vec<String>, String)>,
-    parent_methods: &HashMap<String, HashMap<String, (Vec<String>, String)>>,
-    parent_enums: &HashSet<String>,
-    parent_assigned: &[String],
+    parent: &Ctx,
     // `Some(struct_name)` when `fd` is a method (already renamed to
     // `self_val`/`{StructName}_{method}` by the caller) — seeds the
     // receiver's struct type so a `self.other_method()` call inside the
@@ -1579,19 +1894,38 @@ fn emit_fn(
                 .unwrap_or_else(|| "DynamicValue".into())
         })
         .collect();
-    let param_names: Vec<String> = fd.params.iter().map(|(n, _)| n.clone()).collect();
     let return_type = fn_return_type(fd);
+    let self_is_ref = self_struct.is_some_and(|sn| {
+        let method = fd.name.strip_prefix(&format!("{sn}_")).unwrap_or(&fd.name);
+        parent.mutating_methods.get(sn).is_some_and(|m| m.contains(method))
+    });
 
+    // Names this body reassigns, re-`let`s, field-assigns, or passes as a
+    // mutating method's receiver — a parameter among them needs `mut`.
+    let mut local_assigned = Vec::new();
+    let mut seen: HashSet<String> = fd.params.iter().map(|(n, _)| n.clone()).collect();
+    collect_assigned(&fd.body, &mut seen, &mut local_assigned);
+    collect_mut_receivers(&fd.body, &parent.mutating_methods, &mut local_assigned);
+
+    let params: Vec<String> = fd
+        .params
+        .iter()
+        .zip(&param_types)
+        .enumerate()
+        .map(|(i, ((name, _), ty))| {
+            if i == 0 && self_is_ref {
+                "self_val: &mut DynamicValue".to_string()
+            } else if local_assigned.contains(name) {
+                format!("mut {name}: {ty}")
+            } else {
+                format!("{name}: {ty}")
+            }
+        })
+        .collect();
     out.push_str(&format!(
         "{indent}fn {name}({params}) -> {return_type} {{\n",
         name = rust_ident(&fd.name),
-        params = param_types
-            .iter()
-            .zip(&param_names)
-            .map(|(ty, name)| format!("{name}: {ty}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-        return_type = return_type,
+        params = params.join(", "),
     ));
 
     let mut inner_ctx = Ctx::new();
@@ -1601,22 +1935,34 @@ fn emit_fn(
     }
     // Inherit parent functions/methods and assigned vars so calls from
     // within functions resolve correctly.
-    for (k, v) in parent_funcs {
+    for (k, v) in &parent.funcs {
         inner_ctx.funcs.insert(k.clone(), v.clone());
     }
-    for (k, v) in parent_methods {
+    for (k, v) in &parent.methods {
         inner_ctx.methods.insert(k.clone(), v.clone());
     }
-    inner_ctx.enums = parent_enums.clone();
-    for name in parent_assigned {
-        inner_ctx.assigned.push(name.clone());
+    inner_ctx.enums = parent.enums.clone();
+    inner_ctx.mutating_methods = parent.mutating_methods.clone();
+    inner_ctx.self_is_ref = self_is_ref;
+    inner_ctx.assigned = parent.assigned.clone();
+    for name in local_assigned {
+        if !inner_ctx.assigned.contains(&name) {
+            inner_ctx.assigned.push(name);
+        }
     }
-    let mut seen: HashSet<String> = fd.params.iter().map(|(n, _)| n.clone()).collect();
-    collect_assigned(&fd.body, &mut seen, &mut inner_ctx.assigned);
     count_uses(&fd.body, &mut inner_ctx.use_counts);
+    if self_is_ref {
+        // A `&mut` receiver can never be moved out of — every read clones.
+        inner_ctx.use_counts.insert("self_val".to_string(), 2);
+    }
 
     for s in &fd.body {
         emit_stmt(s, &mut inner_ctx, out, &format!("{indent}    "));
+    }
+    // A dynamically-typed function falling off its end returns None, the
+    // same as a lambda does (see `emit_lambda`).
+    if return_type == "DynamicValue" && !always_returns(&fd.body) {
+        out.push_str(&format!("{indent}    DynamicValue::None\n"));
     }
 
     out.push_str(&format!("{indent}}}\n"));
@@ -1658,6 +2004,14 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             },
             Literal::None => "DynamicValue::None".into(),
         },
+        Expr::Cast { value, ty } => {
+            let val = emit_expr_typed(value, ctx, Some("DynamicValue".into()));
+            let cast = format!("({val}).cast_to(\"{}\")", rust_type_for(ty));
+            match expected.as_deref() {
+                None | Some("DynamicValue") => cast,
+                Some(et) => unwrap_from_dynamic(&cast, et),
+            }
+        }
         Expr::Ident(name) => {
             if let Some(var_ty) = ctx.vars.get(name) {
                 match (expected.as_deref(), var_ty) {
@@ -1675,6 +2029,9 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                         }
                         _ => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                     },
+                    (Some(et), Some(ty)) if numeric_conversion(name, ty, et).is_some() => {
+                        numeric_conversion(&scalar_ref(name, ctx), ty, et).unwrap()
+                    }
                     (Some(et), None) if et != "DynamicValue" => {
                         // `unwrap_from_dynamic`'s methods (`as_i64`, ...) take
                         // `&self` — no clone needed even when reused, just a
@@ -1795,19 +2152,12 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             } else {
                 None
             };
-            if let Some((struct_name, (param_types, ret_ty))) = collection_struct_method {
+            if let Some((struct_name, _)) = collection_struct_method {
                 // `push(x, v)`/etc. called as a plain function, where `x` is
                 // a struct that defines its own same-named method — see
                 // `typecheck::check_expr`'s `Expr::Call` arm, which this
                 // mirrors, and `Expr::MethodCall` just below.
-                let mangled = rust_ident(&format!("{struct_name}_{callee_str}"));
-                let args_str: Vec<String> = args
-                    .iter()
-                    .zip(param_types.iter())
-                    .map(|(a, pt)| emit_expr_typed(a, ctx, Some(pt.clone())))
-                    .collect();
-                let call = format!("{mangled}({})", args_str.join(", "));
-                convert_call_result(&call, &ret_ty, expected.as_deref())
+                emit_method_call(&struct_name, &callee_str, &args[0], &args[1..], ctx, expected.as_deref())
             } else if callee_str == "print" {
                 let args_str: Vec<String> = args
                     .iter()
@@ -1876,21 +2226,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             // `typecheck::struct_type_of`.
             let struct_name = struct_type_of(receiver, ctx)
                 .expect("typecheck guarantees a resolvable struct receiver for a MethodCall");
-            let mangled = rust_ident(&format!("{struct_name}_{method}"));
-            let (param_types, ret_ty) = ctx
-                .methods
-                .get(&struct_name)
-                .and_then(|m| m.get(method))
-                .cloned()
-                .unwrap_or_else(|| (vec!["DynamicValue".to_string(); args.len() + 1], "DynamicValue".to_string()));
-            // param_types[0] is `self`, which is always DynamicValue at
-            // runtime (there's no static Rust type for a struct value).
-            let mut arg_codes = vec![emit_expr_typed(receiver, ctx, Some("DynamicValue".into()))];
-            for (i, a) in args.iter().enumerate() {
-                arg_codes.push(emit_expr_typed(a, ctx, param_types.get(i + 1).cloned()));
-            }
-            let call = format!("{mangled}({})", arg_codes.join(", "));
-            convert_call_result(&call, &ret_ty, expected.as_deref())
+            emit_method_call(&struct_name, method, receiver, args, ctx, expected.as_deref())
         }
         Expr::List(items) => {
             let items_str: Vec<String> = items.iter().map(|i| emit_expr(i, ctx)).collect();
@@ -1992,12 +2328,14 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     let mut seen: HashSet<String> = free.iter().cloned().chain(params.iter().cloned()).collect();
     let mut assigned_here = Vec::new();
     collect_assigned(body, &mut seen, &mut assigned_here);
+    collect_mut_receivers(body, &ctx.mutating_methods, &mut assigned_here);
     let newly_mutated: HashSet<&String> = free.iter().filter(|n| assigned_here.contains(n)).collect();
 
     let mut inner_ctx = Ctx::new();
     inner_ctx.funcs = ctx.funcs.clone();
     inner_ctx.methods = ctx.methods.clone();
     inner_ctx.enums = ctx.enums.clone();
+    inner_ctx.mutating_methods = ctx.mutating_methods.clone();
     for name in &free {
         if let Some(ty) = ctx.vars.get(name) {
             inner_ctx.vars.insert(name.clone(), ty.clone());
@@ -2014,6 +2352,7 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     }
     let mut seen: HashSet<String> = params.iter().cloned().collect();
     collect_assigned(body, &mut seen, &mut inner_ctx.assigned);
+    collect_mut_receivers(body, &ctx.mutating_methods, &mut inner_ctx.assigned);
     count_uses(body, &mut inner_ctx.use_counts);
     // `ident_ref`'s "only clone when read more than once" heuristic assumes
     // a fresh binding per call, which holds for `params` (rebound from

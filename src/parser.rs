@@ -467,6 +467,21 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_stmt(&mut self) -> Result<StmtKind, String> {
         let expr = self.parse_expr()?;
+        if self.peek() == Some(&Token::Assign) {
+            let err_idx = self.pos;
+            return match expr {
+                Expr::FieldAccess { target, field } => {
+                    self.bump();
+                    let value = self.parse_expr()?;
+                    Ok(StmtKind::FieldAssign { target, field, value })
+                }
+                _ => Err(format!(
+                    "cannot assign to this expression — only a variable (`x = ...`) or a struct \
+                     field (`x.field = ...`) can be assigned to{}",
+                    self.loc_at(err_idx)
+                )),
+            };
+        }
         Ok(StmtKind::ExprStmt(expr))
     }
 
@@ -638,6 +653,23 @@ impl<'a> Parser<'a> {
                         field,
                     };
                 }
+            } else if self.peek() == Some(&Token::As) {
+                // `expr as TypeName` — type cast suffix, binds tighter than
+                // binary ops (same precedence tier as `.` field access).
+                self.bump();
+                let err_idx = self.pos.saturating_sub(1);
+                let ty = match self.bump() {
+                    Token::Ident(name) => TypeAnn::Name(name.clone()),
+                    other => return Err(format!(
+                        "expected type name after `as`, found {:?}{}",
+                        other,
+                        self.loc_at(err_idx)
+                    )),
+                };
+                expr = Expr::Cast {
+                    value: Box::new(expr),
+                    ty,
+                };
             } else {
                 break;
             }
@@ -868,7 +900,14 @@ impl<'a> Parser<'a> {
                         Token::Ident(v) => v.clone(),
                         other => return Err(format!("expected a name after `::`, found {:?}{}", other, self.loc_at(err_idx))),
                     };
-                    self.expect(Token::LParen)?;
+                    if self.peek() != Some(&Token::LParen) {
+                        return Err(format!(
+                            "`{name}::{member}` must be followed by `(` — enum variants are always \
+                             constructed with parentheses, even with no payload (`{name}::{member}()`){}",
+                            self.loc_at(self.pos.saturating_sub(2))
+                        ));
+                    }
+                    self.bump();
                     // A qualified path is ambiguous at parse time between
                     // an enum-variant construction and a reference into an
                     // `import ... as {name}`-aliased module (a qualified
