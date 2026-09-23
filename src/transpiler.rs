@@ -690,7 +690,7 @@ impl Ctx {
         &mut self,
         name: &str,
         params: &[(String, Option<TypeAnn>)],
-        ret: &Option<TypeAnn>,
+        ret_ty: String,
     ) {
         let param_tys: Vec<String> = params
             .iter()
@@ -700,10 +700,6 @@ impl Ctx {
                     .unwrap_or_else(|| "DynamicValue".into())
             })
             .collect();
-        let ret_ty = ret
-            .as_ref()
-            .map(|t| rust_type_for(t))
-            .unwrap_or_else(|| "DynamicValue".into());
         self.funcs.insert(name.into(), (param_tys, ret_ty.clone()));
         self.return_type = Some(ret_ty);
         for (name, ty) in params {
@@ -1341,12 +1337,7 @@ pub fn transpile(program: &[Stmt]) -> String {
                                 .unwrap_or_else(|| "DynamicValue".into())
                         })
                         .collect();
-                    let ret_ty = fd
-                        .return_type
-                        .as_ref()
-                        .map(|t| rust_type_for(t))
-                        .unwrap_or_else(|| "DynamicValue".into());
-                    entry.insert(fd.name.clone(), (param_tys, ret_ty));
+                    entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
                 }
             }
             StmtKind::EnumDef { name, .. } => {
@@ -1419,14 +1410,7 @@ fn emit_stmt(
                         .unwrap_or_else(|| "DynamicValue".into())
                 })
                 .collect();
-            let ret_ty = if fd.name == "main" {
-                "()".into()
-            } else {
-                fd.return_type
-                    .as_ref()
-                    .map(|t| rust_type_for(t))
-                    .unwrap_or_else(|| "DynamicValue".into())
-            };
+            let ret_ty = fn_return_type(fd);
             // Register before emitting so sibling statements that call this
             // function (which may come later in program order) resolve its
             // real parameter/return types instead of falling back to
@@ -1456,7 +1440,7 @@ fn emit_stmt(
         } => {
             out.push_str(&format!(
                 "{indent}if {cond} {{\n",
-                cond = emit_expr(cond, ctx)
+                cond = emit_bool_expr(cond, ctx)
             ));
             for s in then_block {
                 emit_stmt(s, ctx, out, &format!("{indent}    "));
@@ -1472,7 +1456,7 @@ fn emit_stmt(
         StmtKind::While { cond, body: wb } => {
             out.push_str(&format!(
                 "{indent}while {cond} {{\n",
-                cond = emit_expr(cond, ctx)
+                cond = emit_bool_expr(cond, ctx)
             ));
             for s in wb {
                 emit_stmt(s, ctx, out, &format!("{indent}    "));
@@ -1529,6 +1513,47 @@ fn emit_stmt(
     }
 }
 
+/// Whether `stmts` can produce a value via `return <expr>` on some
+/// reachable path — recurses into `if`/`while`/`for` bodies (control flow
+/// that stays inside the same function) but not into a nested `fn` or a
+/// lambda body, since those are separate functions with returns of their
+/// own. Used by `fn_return_type` to tell an untyped void-ish function
+/// (only ever called for side effects, e.g. `fn log(msg) { print(msg) }`)
+/// apart from an untyped function that actually returns a `DynamicValue`.
+fn body_returns_value(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(Some(_)) => true,
+        StmtKind::If { then_block, else_block, .. } => {
+            body_returns_value(then_block)
+                || else_block.as_ref().is_some_and(|eb| body_returns_value(eb))
+        }
+        StmtKind::While { body, .. } | StmtKind::For { body, .. } => body_returns_value(body),
+        _ => false,
+    })
+}
+
+/// The Rust return type to declare for `fd`: always `()` for `main`
+/// (unconditionally treated as returning nothing, regardless of what its
+/// body does); the annotated type, if `fd` declared one; otherwise
+/// `DynamicValue` if the body ever returns a value and `()` if it doesn't.
+/// That last case matters because emitting `-> DynamicValue` unconditionally
+/// (the old default for every untyped function) left a body with no
+/// value-returning path emitting no tail expression either — a Rust
+/// function whose block ends in a `;`-terminated statement implicitly
+/// returns `()`, which then fails to typecheck against a `DynamicValue`
+/// declared return type.
+fn fn_return_type(fd: &FunctionDef) -> String {
+    if fd.name == "main" {
+        "()".into()
+    } else if let Some(t) = fd.return_type.as_ref() {
+        rust_type_for(t)
+    } else if body_returns_value(&fd.body) {
+        "DynamicValue".into()
+    } else {
+        "()".into()
+    }
+}
+
 fn emit_fn(
     fd: &FunctionDef,
     out: &mut String,
@@ -1553,14 +1578,7 @@ fn emit_fn(
         })
         .collect();
     let param_names: Vec<String> = fd.params.iter().map(|(n, _)| n.clone()).collect();
-    let return_type = if fd.name == "main" {
-        "()".into()
-    } else {
-        fd.return_type
-            .as_ref()
-            .map(|t| rust_type_for(t))
-            .unwrap_or_else(|| "DynamicValue".into())
-    };
+    let return_type = fn_return_type(fd);
 
     out.push_str(&format!(
         "{indent}fn {name}({params}) -> {return_type} {{\n",
@@ -1575,7 +1593,7 @@ fn emit_fn(
     ));
 
     let mut inner_ctx = Ctx::new();
-    inner_ctx.enter_fn(&fd.name, &fd.params, &fd.return_type);
+    inner_ctx.enter_fn(&fd.name, &fd.params, return_type.clone());
     if let Some(struct_name) = self_struct {
         inner_ctx.var_struct_types.insert("self_val".to_string(), struct_name.to_string());
     }
@@ -1650,6 +1668,9 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                         // value, or a custom type annotation) — no wrapping
                         // needed, just respect reuse-based cloning.
                         "DynamicValue" => ident_ref(name, var_ty, ctx),
+                        "Vec<DynamicValue>" => {
+                            format!("DynamicValue::List({})", ident_ref(name, var_ty, ctx))
+                        }
                         _ => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                     },
                     (Some(et), None) if et != "DynamicValue" => {
@@ -1685,7 +1706,18 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
         }
         Expr::Unary { op, expr } => {
             match op {
-                UnOp::Neg => format!("-{}", emit_expr(expr, ctx)),
+                // A concrete numeric `expected` (e.g. `return -x` inside an
+                // `-> i32` function) needs `expr` emitted as that same
+                // native type so the negation stays native too — otherwise
+                // this always fell back to negating a `DynamicValue` (valid
+                // since `Neg` is implemented for it, but not the `i32`/... a
+                // typed caller actually expects).
+                UnOp::Neg => match expected.as_deref() {
+                    Some(et @ ("i32" | "i64" | "f32" | "f64")) => {
+                        format!("-{}", emit_expr_typed(expr, ctx, Some(et.into())))
+                    }
+                    _ => format!("-{}", emit_expr(expr, ctx)),
+                },
                 UnOp::Not => format!("!({})", emit_bool_expr(expr, ctx)),
             }
         }
@@ -1698,6 +1730,17 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             let r = emit_bool_expr(rhs, ctx);
             let op_str = if *op == BinOp::And { "&&" } else { "||" };
             format!("({l} {op_str} {r})")
+        }
+        // `String + String` doesn't compile in Rust — only `String + &str`
+        // does (`impl Add<&str> for String`) — so a native `String`-typed
+        // concatenation needs its RHS borrowed. Native `String`s always
+        // coerce to `&str` here regardless of whether `r` itself came from
+        // a variable or a literal, so this borrows unconditionally rather
+        // than only for one of those.
+        Expr::Binary { lhs, op: BinOp::Add, rhs } if matches!(expected.as_deref(), Some("String" | "string")) => {
+            let l = emit_expr_typed(lhs, ctx, expected.clone());
+            let r = emit_expr_typed(rhs, ctx, expected.clone());
+            format!("({l} + &{r})")
         }
         Expr::Binary { lhs, op, rhs } => {
             // When expected is bool, both operands must be DynamicValue so

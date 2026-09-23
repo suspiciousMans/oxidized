@@ -28,6 +28,18 @@ fn print_usage() {
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
     eprintln!("  oxidized run <file.ox>                      compile and execute");
     eprintln!("  oxidized check <file.ox>                    typecheck only");
+    eprintln!();
+    eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
+    eprintln!("             instead of Rust source; with `run`: compile to WASM and");
+    eprintln!("             execute it under Node's WASI host instead of natively.");
+}
+
+/// Pulls `--wasm` out of `args` wherever it appears, returning the flag and
+/// the remaining args in their original relative order.
+fn take_wasm_flag(args: &[String]) -> (bool, Vec<String>) {
+    let wasm = args.iter().any(|a| a == "--wasm");
+    let rest = args.iter().filter(|a| *a != "--wasm").cloned().collect();
+    (wasm, rest)
 }
 
 fn read_source(input: &str) -> String {
@@ -44,11 +56,13 @@ fn read_source(input: &str) -> String {
 }
 
 fn cmd_build(args: &[String]) {
+    let (wasm, args) = take_wasm_flag(args);
     if args.is_empty() {
         print_usage();
         process::exit(1);
     }
     let input = &args[0];
+    let default_ext = if wasm { "wasm" } else { "rs" };
     let (output_path, stdout) = if args.len() >= 2 && args[1] == "-o" {
         if args.len() < 3 {
             eprintln!(" oxidized: -o requires an output path");
@@ -59,7 +73,7 @@ fn cmd_build(args: &[String]) {
         (None, true)
     } else {
         let stem = input.rsplit_once('.').map(|(s, _)| s).unwrap_or(input);
-        (Some(format!("{}.rs", stem)), false)
+        (Some(format!("{}.{}", stem, default_ext)), false)
     };
 
     let result = if input == "-" {
@@ -72,12 +86,57 @@ fn cmd_build(args: &[String]) {
         process::exit(1);
     });
 
+    if !wasm {
+        if stdout {
+            io::stdout()
+                .write_all(rust_source.as_bytes())
+                .expect("writing stdout");
+        } else if let Some(ref path) = output_path {
+            match fs::write(path, &rust_source) {
+                Ok(_) => println!(" oxidized: wrote {}", path),
+                Err(e) => {
+                    eprintln!(" oxidized: cannot write '{}': {}", path, e);
+                    process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
+    // --wasm: rustc needs a real .rs file on disk to compile from, so stage
+    // one in a scratch dir regardless of where the final .wasm module goes.
+    let work_dir = env::temp_dir().join("oxidized_build_wasm");
+    fs::create_dir_all(&work_dir).unwrap_or_else(|e| {
+        eprintln!(" oxidized: cannot create scratch dir: {}", e);
+        process::exit(1);
+    });
+    let rs_path = work_dir.join("build.rs");
+    fs::write(&rs_path, &rust_source).unwrap_or_else(|e| {
+        eprintln!(" oxidized: cannot write scratch file: {}", e);
+        process::exit(1);
+    });
+
+    // Always compile to a scratch path, never straight to `output_path` —
+    // rustc treats a literal "-o -" as "write to stdout" itself, which
+    // would race with (and corrupt around) our own status message below;
+    // routing the bytes ourselves keeps "-" a literal filename for `-o`,
+    // matching the non-wasm branch above.
+    let wasm_scratch_path = work_dir.join("build.wasm");
+    let status = pipeline::rustc_compile_wasm(&rs_path, &wasm_scratch_path).unwrap_or_else(|e| {
+        eprintln!(" oxidized: failed to run rustc: {}", e);
+        process::exit(1);
+    });
+    if !status.success() {
+        eprintln!(" oxidized: rustc failed compiling to wasm32-wasip1 (is it installed? `rustup target add wasm32-wasip1`)");
+        process::exit(1);
+    }
+    let bytes = fs::read(&wasm_scratch_path).expect("reading compiled wasm module");
+
     if stdout {
-        io::stdout()
-            .write_all(rust_source.as_bytes())
-            .expect("writing stdout");
-    } else if let Some(ref path) = output_path {
-        match fs::write(path, &rust_source) {
+        io::stdout().write_all(&bytes).expect("writing stdout");
+    } else {
+        let path = output_path.unwrap();
+        match fs::write(&path, &bytes) {
             Ok(_) => println!(" oxidized: wrote {}", path),
             Err(e) => {
                 eprintln!(" oxidized: cannot write '{}': {}", path, e);
@@ -88,16 +147,18 @@ fn cmd_build(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
+    let (wasm, args) = take_wasm_flag(args);
     if args.is_empty() {
         print_usage();
         process::exit(1);
     }
     let input = &args[0];
-    let work_dir = env::temp_dir().join("oxidized_run");
-    let result = if input == "-" {
-        pipeline::compile_and_run_source(&read_source(input), &work_dir, "program")
-    } else {
-        pipeline::compile_and_run_file(std::path::Path::new(input), &work_dir)
+    let work_dir = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
+    let result = match (input.as_str(), wasm) {
+        ("-", false) => pipeline::compile_and_run_source(&read_source(input), &work_dir, "program"),
+        ("-", true) => pipeline::compile_and_run_source_wasm(&read_source(input), &work_dir, "program"),
+        (_, false) => pipeline::compile_and_run_file(std::path::Path::new(input), &work_dir),
+        (_, true) => pipeline::compile_and_run_file_wasm(std::path::Path::new(input), &work_dir),
     };
     match result {
         Ok(status) => process::exit(status.code().unwrap_or(1)),

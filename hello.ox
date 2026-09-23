@@ -3,20 +3,22 @@ fn greet(name) {
     print("Hello, " + name + "!")
 }
 
-let x = 5
-let y: i32 = 10
-print(x + y)
+fn main() {
+    let x = 5
+    let y: i32 = 10
+    print(x + y)
 
-greet("world")
+    greet("world")
 
-if x > 0 {
-    print("positive")
-} else {
-    print("non-positive")
-}
+    if x > 0 {
+        print("positive")
+    } else {
+        print("non-positive")
+    }
 
-let i = 0
-while i < 3 {
-    print(i)
-    i = i + 1
+    let i = 0
+    while i < 3 {
+        print(i)
+        i = i + 1
+    }
 }

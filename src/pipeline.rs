@@ -331,6 +331,47 @@ pub fn rustc_compile(rs_path: &Path, bin_path: &Path) -> io::Result<ExitStatus> 
     Command::new("rustc").arg(rs_path).arg("-o").arg(bin_path).status()
 }
 
+/// The `rustc` target used for WASM output. WASI (rather than
+/// wasm32-unknown-unknown) so the generated code's `println!`/exit-code
+/// usage keeps working without a custom JS host filling in missing
+/// imports — `wasi_runner.mjs` below just needs to supply WASI preview1.
+const WASM_TARGET: &str = "wasm32-wasip1";
+
+/// Compiles `rs_path` with `rustc --target wasm32-wasip1`, writing the
+/// module to `wasm_path`. Requires `rustup target add wasm32-wasip1`.
+pub fn rustc_compile_wasm(rs_path: &Path, wasm_path: &Path) -> io::Result<ExitStatus> {
+    Command::new("rustc")
+        .arg(rs_path)
+        .arg("--target")
+        .arg(WASM_TARGET)
+        .arg("-o")
+        .arg(wasm_path)
+        .status()
+}
+
+/// The WASI host script run alongside a compiled `.wasm` module — Node has
+/// no CLI flag to execute a WASI module directly, so this is embedded at
+/// build time and written out next to the module at run time.
+const WASI_RUNNER: &str = include_str!("wasi_runner.mjs");
+
+/// Runs a compiled `.wasm` module under Node's WASI implementation, with
+/// inherited stdio so output streams live, forwarding the module's exit
+/// code. Writes `wasi_runner.mjs` into `wasm_path`'s parent directory to
+/// use as the host script. Requires `node` (with `node:wasi` support) on
+/// `PATH`.
+pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
+    let runner_path = wasm_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("wasi_runner.mjs");
+    std::fs::write(&runner_path, WASI_RUNNER)?;
+    Command::new("node")
+        .env("NODE_NO_WARNINGS", "1")
+        .arg(&runner_path)
+        .arg(wasm_path)
+        .status()
+}
+
 /// Runs `bin_path` with inherited stdio, so a real user sees the program's
 /// output live, and forwards its exit status. The primary way to execute a
 /// compiled program — used by `oxidized run`.
@@ -375,4 +416,38 @@ pub fn compile_and_run_file(path: &Path, work_dir: &Path) -> Result<ExitStatus, 
         .unwrap_or("program");
     let rust_source = compile_file(path)?;
     write_compile_and_run(&rust_source, work_dir, name)
+}
+
+/// Like `write_compile_and_run`, but compiles to a WASM module and runs it
+/// under Node's WASI host instead of running a native binary directly.
+fn write_compile_and_run_wasm(rust_source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+    let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
+    std::fs::write(&rs_path, rust_source).map_err(|e| e.to_string())?;
+    let wasm_path = work_dir.join(format!("_ox_bin_{name}.wasm"));
+    let status = rustc_compile_wasm(&rs_path, &wasm_path).map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "rustc failed compiling the generated code for '{name}' (target {WASM_TARGET} — is it installed? `rustup target add {WASM_TARGET}`)"
+        ));
+    }
+    run_wasm_streaming(&wasm_path).map_err(|e| e.to_string())
+}
+
+/// The full WASM `run` pipeline for a source string with no file context
+/// — see `compile_and_run_source`.
+pub fn compile_and_run_source_wasm(source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
+    let rust_source = compile(source)?;
+    write_compile_and_run_wasm(&rust_source, work_dir, name)
+}
+
+/// The full WASM `run` pipeline for a real file on disk, supporting
+/// `import` — see `compile_and_run_file`.
+pub fn compile_and_run_file_wasm(path: &Path, work_dir: &Path) -> Result<ExitStatus, String> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("program");
+    let rust_source = compile_file(path)?;
+    write_compile_and_run_wasm(&rust_source, work_dir, name)
 }

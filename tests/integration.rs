@@ -1124,3 +1124,140 @@ fn main() {
     let got = run_bin(&bin);
     assert_eq!(got, "10");
 }
+
+// An untyped function with no `return <value>` anywhere in its body (a
+// void "procedure", only ever called for side effects) used to always get
+// `-> DynamicValue` emitted regardless of what its body actually produced,
+// which mismatched a body whose last statement was `;`-terminated (so Rust
+// implicitly returned `()`). See `fn_return_type` in src/transpiler.rs.
+#[test]
+fn e2e_void_function_with_no_explicit_return_compiles() {
+    let src = r#"fn log(msg) {
+        if len(msg) > 0 {
+            print(msg)
+        } else {
+            print("empty")
+        }
+    }
+
+    fn main() {
+        log("hello")
+        log("")
+    }"#;
+    let rs = run_oxidized(src, "void_fn.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "hello\nempty");
+}
+
+// Same bug, but for a struct method instead of a free function — methods
+// share `emit_fn` but had their own (unfixed) pre-registration pass.
+#[test]
+fn e2e_void_method_with_no_explicit_return_compiles() {
+    let src = r#"struct Counter {
+        n: Int
+    }
+
+    impl Counter {
+        fn announce(self) {
+            print("count is", self.n)
+        }
+    }
+
+    fn main() {
+        let c = Counter(n: 5)
+        c.announce()
+    }"#;
+    let rs = run_oxidized(src, "void_method.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "count is 5");
+}
+
+// A bare `return` (no value) inside `main` used to mismatch, because the
+// function body's inner type-checking context defaulted to `DynamicValue`
+// for `return`'s expected type even though `main`'s declared Rust return
+// type is unconditionally `()`.
+#[test]
+fn e2e_bare_return_inside_main_compiles() {
+    let src = r#"fn main() {
+        if true {
+            return
+        }
+        print("unreachable")
+    }"#;
+    let rs = run_oxidized(src, "bare_return_main.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "");
+}
+
+// A boolean literal (or any non-comparison expression) used directly as an
+// `if`/`while` condition used to transpile the condition to a bare
+// `DynamicValue::Bool(true)`, which isn't a valid Rust `if`/`while`
+// condition (only comparisons like `x > 0` happened to work, since Rust's
+// `PartialOrd` impl for `DynamicValue` naturally yields a real `bool`).
+// See the `emit_bool_expr` calls in `StmtKind::If`/`StmtKind::While`.
+#[test]
+fn e2e_bool_literal_condition_compiles() {
+    let src = r#"fn main() {
+        if true {
+            print("yes")
+        }
+        let mut_flag = true
+        while mut_flag {
+            print("loop")
+            mut_flag = false
+        }
+    }"#;
+    let rs = run_oxidized(src, "bool_literal_cond.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "yes\nloop");
+}
+
+// Negating a typed numeric expression in a context that expects that same
+// native type (e.g. `return -x` inside an `-> i32` function) used to
+// always negate a `DynamicValue` instead, regardless of `expected` — valid
+// when the caller wants a `DynamicValue` back, but not when it wants an
+// `i32`/`f64`/etc. See the `UnOp::Neg` arm in `emit_expr_typed`.
+#[test]
+fn e2e_typed_negation_compiles() {
+    let src = r#"fn negate(x: i32) -> i32 {
+        return -x
+    }
+    fn negf(x: f64) -> f64 {
+        return -x
+    }
+    fn main() {
+        print(negate(5))
+        print(negf(2.5))
+    }"#;
+    let rs = run_oxidized(src, "typed_neg.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "-5\n-2.5");
+}
+
+// `String + String` doesn't compile in Rust (only `String + &str` does),
+// so a native-`String`-typed concatenation (a function returning `string`,
+// or a `let x: string = ...`) needs its RHS borrowed — the untyped/dynamic
+// path (`DynamicValue::Str + DynamicValue::Str`, via operator overloading)
+// already worked and isn't what this covers. See the dedicated
+// `Expr::Binary { op: BinOp::Add, .. }` arm (guarded on a `String`
+// `expected`) in `emit_expr_typed`.
+#[test]
+fn e2e_typed_string_concat_compiles() {
+    let src = r#"fn wrap(s: string) -> string {
+        return "[" + s + "]"
+    }
+    fn main() {
+        print(wrap("mid"))
+        let x: string = "foo" + "bar"
+        print(x)
+    }"#;
+    let rs = run_oxidized(src, "typed_str_concat.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "[mid]\nfoobar");
+}

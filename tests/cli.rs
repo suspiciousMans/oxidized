@@ -121,3 +121,37 @@ fn cli_build_still_works_without_a_subcommand() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(rs_path.exists(), "implicit build should write a .rs file");
 }
+
+// --wasm: build to wasm32-wasip1 and, for `run`, execute the module under
+// Node's WASI host (src/wasi_runner.mjs) instead of running a native
+// binary. Requires `rustup target add wasm32-wasip1` and `node` on PATH,
+// same as the native tests above require a working `rustc`.
+
+#[test]
+fn cli_build_wasm_writes_a_wasm_module() {
+    let path = write_ox("cli_build_wasm.ox", r#"fn main() { print(42) }"#);
+    let wasm_path = path.with_extension("wasm");
+    fs::remove_file(&wasm_path).ok();
+    let out = oxidized().arg("build").arg(&path).arg("--wasm").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let bytes = fs::read(&wasm_path).expect("--wasm build should write a .wasm file");
+    assert_eq!(&bytes[..4], b"\0asm", "output should start with the wasm magic number");
+}
+
+#[test]
+fn cli_run_wasm_streams_program_output() {
+    let path = write_ox("cli_run_wasm.ox", r#"fn main() { print("hello from wasm run") }"#);
+    let out = oxidized().arg("run").arg(&path).arg("--wasm").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "hello from wasm run"
+    );
+}
+
+#[test]
+fn cli_run_wasm_forwards_nonzero_exit_on_assert_failure() {
+    let path = write_ox("cli_run_wasm_fail.ox", r#"fn main() { assert(1 == 2) }"#);
+    let out = oxidized().arg("run").arg(&path).arg("--wasm").output().unwrap();
+    assert!(!out.status.success());
+}

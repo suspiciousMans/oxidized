@@ -38,6 +38,32 @@ support `import` since there's no file to resolve relative paths against).
 "unnecessary parentheses") about the *generated* Rust — the transpiler isn't
 trying to produce idiomatic output, just correct output.
 
+### WebAssembly
+
+Pass `--wasm` to `build` or `run` to target WebAssembly instead of a native
+binary:
+
+```sh
+oxidized build <file.ox> --wasm [-o <output.wasm>]  # compile to a .wasm module
+oxidized run <file.ox> --wasm                       # compile and execute under Node's WASI
+```
+
+The generated Rust doesn't change — the same `rustc` invocation just gets a
+different `--target`. Concretely:
+
+- `build --wasm` compiles with `rustc --target wasm32-wasip1`, so it needs
+  that target installed: `rustup target add wasm32-wasip1`. The default
+  output path is `<file>.wasm`.
+- `run --wasm` does the same, then executes the module with `node`, using
+  `node:wasi` to supply WASI preview1 (stdio, args, env) — output streams
+  live and the process's exit code is forwarded, just like a native `run`.
+  Needs a `node` on `PATH` with `node:wasi` support.
+
+wasm32-wasip1 (not wasm32-unknown-unknown) is the target because the
+generated Rust uses `println!`/`std::process::exit` like any other oxidized
+program, and WASI is what gives those a host to call into without a custom
+JS shim reimplementing libc.
+
 ## Language tour
 
 ### Variables
