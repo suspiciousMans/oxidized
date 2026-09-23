@@ -264,15 +264,56 @@ transitively capturing whatever it needs from an outer one (`make_adder`
 above). A lambda parameter shadows an outer variable of the same name
 rather than capturing it.
 
-Because oxidized's closures capture by value rather than by shared mutable
-reference, a lambda can **read** a captured variable but can never
-**assign** to one — `y = y + 1` inside a lambda body, where `y` comes from
-the enclosing scope, is a typecheck error, not a runtime bug: capturing by
-value gives the closure its own independent copy with no way to write back
-to (or even see) an original that lives across multiple calls to the same
-closure. Reassigning a lambda's *own* parameter or a variable it declares
-itself with `let` is unaffected by this — only assigning to something it
-captured from outside is rejected.
+A lambda can also **assign** to a captured variable, giving it persistent
+state across calls to that same closure instance:
+
+```
+fn make_counter() {
+    let n = 0
+    let inc = fn() {
+        n = n + 1
+        return n
+    }
+    return inc
+}
+
+fn main() {
+    let c1 = make_counter()
+    print(c1())    # 1
+    print(c1())    # 2
+
+    let c2 = make_counter()
+    print(c2())    # 1 — a separate call to make_counter captured a separate n
+    print(c1())    # 3 — c1's own state is untouched by c2
+}
+```
+
+This still fits "capture by value": each *call* to `make_counter` clones
+`n`'s value at that moment into a fresh, independent cell that only `inc`
+(and anything `inc` itself creates) can see or mutate — there's no shared
+mutable reference back to the `n` in `make_counter`'s own scope, so mutating
+inside the closure never affects the original, and two closures created
+from separate calls never share state. Within *one* closure's own lifetime,
+though, its mutations persist and accumulate across every call to it, and a
+nested lambda that also touches the same captured variable shares that same
+persistent cell with the lambda it's nested in, rather than getting its own
+independent copy:
+
+```
+fn main() {
+    let n = 0
+    let outer = fn() {
+        n = n + 1               # outer's own mutation persists across calls to outer
+        let inner = fn() {
+            n = n + 10           # inner shares outer's n, not an independent copy
+            return n
+        }
+        return inner()
+    }
+    print(outer())    # 11
+    print(outer())    # 22
+}
+```
 
 ### Enums and pattern matching
 
@@ -397,6 +438,84 @@ statically and it declares one — this is the only "collection protocol"
 oxidized has; there's no separate trait/interface mechanism, just a struct
 opting in by naming a method `len`, `push`, or `slice`.
 
+### Maps
+
+```
+fn main() {
+    let m = map_set(map_set(map_new(), "a", 1), "b", 2)
+    print(len(m))            # 2
+    print(map_get(m, "a"))    # 1
+    print(map_has(m, "c"))    # false
+    print(map_keys(m))        # [a, b]
+    print(m)                  # {a: 1, b: 2}
+}
+```
+
+`map_new()` makes an empty map; `map_set(m, key, val)`, like `push`, is
+functional — it returns a *new* map rather than mutating `m` in place
+(`m = map_set(m, key, val)` to grow one in place, matching the
+`push`/reassign idiom). `map_get(m, key)` panics if `key` isn't present —
+check first with `map_has(m, key)`. `map_remove(m, key)` (also functional)
+and `map_keys`/`map_values` (both return a `List`) round it out. A key can
+be any value; equality between keys uses the same rules as `==` elsewhere
+(so two floats within `1e-9` of each other count as the same key). Backed
+by a plain association list rather than a real hash table — lookups are
+O(n), not O(1) — so this is fine for small maps, not a performance-minded
+dictionary.
+
+### Math and string builtins
+
+Math: `abs(x)`, `min(a, b)`, `max(a, b)` (all preserve `Int`-vs-`Float`,
+promoting to `Float` when either argument is one), `sqrt(x)`, `pow(base,
+exp)` (both always `Float`), `floor(x)`, `ceil(x)`, `round(x)` (all three
+always `Int`).
+
+String: `upper(s)`, `lower(s)`, `trim(s)`, `split(s, sep)` (returns a
+`List` of `String`s), `join(list, sep)` (space-of-any-values — like
+`print`, each element is stringified before joining), `contains(x, val)`
+(works on a `String`, substring — or a `List`, membership), `starts_with(s,
+prefix)`, `ends_with(s, suffix)`, `replace(s, old, new)`.
+
+### Error handling
+
+```
+fn safe_average(total, count) {
+    return match checked_div(total, count) {
+        Result::Ok(avg) => avg,
+        Result::Err(msg) => 0
+    }
+}
+
+fn main() {
+    print(safe_average(10, 2))    # 5
+    print(safe_average(10, 0))    # 0 — division by zero, handled instead of panicking
+
+    let n = parse_int("42")
+    print(unwrap(n))              # 42
+    print(unwrap_or(parse_int("nope"), -1))    # -1
+}
+```
+
+`Result` is a built-in enum (`Ok(value)` / `Err(message)`) — no declaration
+needed, just `Result::Ok(...)`/`Result::Err(...)` and ordinary `match`
+against it, exhaustiveness-checked the same as any other enum. A handful of
+stdlib functions that can genuinely fail return one instead of panicking:
+`parse_int(s)`/`parse_float(s)` (bad input), `checked_div(a, b)` (division
+by zero), `map_try_get(m, key)` (missing key, the non-panicking
+counterpart to `map_get`). `is_ok(r)`/`is_err(r)` check which variant a
+`Result` is without a full `match`; `unwrap(r)` returns the `Ok` payload or
+panics with the `Err` message; `unwrap_or(r, default)` returns the `Ok`
+payload or `default`.
+
+This is deliberately scoped: it doesn't extend to the rest of the
+language — indexing out of bounds, `as_i64()` on the wrong variant, an
+undefined map key via `map_get`, and so on all still panic exactly as
+before. Only the specific functions listed above are fallible; there's no
+general mechanism (like a `?` operator) for propagating a `Result` out of
+an ordinary function, and no way to make your own operations fallible this
+way short of returning `Result::Ok`/`Result::Err` yourself and having
+callers `match` on it.
+
 ### Comments
 
 Both `#` and `//` start a line comment; there's no block-comment syntax.
@@ -421,9 +540,11 @@ a failed run left stale generated files behind.
 
 ## Known limitations
 
-- Closures (see "Closures" above) capture by value only and can never
-  mutate a captured variable — only their own params/local `let`s.
-  There's no immediately-invoked lambda syntax (`(fn(x) {...})(5)`) either.
+- Closures (see "Closures" above) capture by value at each call to the
+  enclosing function — mutating a captured variable persists only within
+  that one closure's own lifetime (and anything nested inside it), never
+  back to the original or across separately-constructed closures. There's
+  no immediately-invoked lambda syntax (`(fn(x) {...})(5)`) either.
 - Struct methods use static dispatch only, and only work when the
   receiver's struct type is statically known (see "Methods" above).
 - Enums (see "Enums and pattern matching" above) support only tuple-style
@@ -441,3 +562,11 @@ a failed run left stale generated files behind.
   (`len`/`push`/`slice`) special-cased to also check for a same-named
   struct method — there's no way for a struct to opt into any other
   builtin or operator this way.
+- `Map` (see "Maps" above) is a linear association list, not a hash table —
+  fine for small maps, not for anything performance-sensitive.
+- Error handling (see "Error handling" above) is a built-in `Result` enum
+  plus a handful of fallible stdlib functions, not a language-wide
+  mechanism — every other panic point (indexing, `map_get`, a type
+  mismatch, ...) still panics, there's no `?`-style propagation operator,
+  and user code can't make its own operations "fallible" beyond returning
+  `Result::Ok`/`Result::Err` and asking callers to `match` on it.

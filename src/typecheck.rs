@@ -90,6 +90,22 @@ struct Scope {
 
 impl Scope {
     fn new() -> Self {
+        let mut enums = HashMap::new();
+        // A built-in enum, available without declaration — see
+        // `transpiler::runtime_header`'s `parse_int`/`parse_float`/
+        // `checked_div`/`map_try_get` for the fallible stdlib functions
+        // that construct it, and `is_ok`/`is_err`/`unwrap`/`unwrap_or` for
+        // ergonomic helpers alongside plain `match`. Every nested scope
+        // either starts fresh via this constructor or clones `enums` from
+        // an ancestor scope that already has it, so registering it here
+        // once covers every scope uniformly.
+        enums.insert(
+            "Result".to_string(),
+            vec![
+                ("Ok".to_string(), vec![TypeAnn::Name("DynamicValue".to_string())]),
+                ("Err".to_string(), vec![TypeAnn::Name("String".to_string())]),
+            ],
+        );
         Scope {
             vars: HashMap::new(),
             var_struct_types: HashMap::new(),
@@ -97,7 +113,7 @@ impl Scope {
             funcs: HashMap::new(),
             structs: HashMap::new(),
             methods: HashMap::new(),
-            enums: HashMap::new(),
+            enums,
             generic_funcs: HashMap::new(),
             generic_structs: HashMap::new(),
             loop_depth: 0,
@@ -336,6 +352,38 @@ const BUILTIN_FNS: &[&str] = &[
     "len",
     "push",
     "slice",
+    "map_new",
+    "map_set",
+    "map_get",
+    "map_has",
+    "map_remove",
+    "map_keys",
+    "map_values",
+    "abs",
+    "min",
+    "max",
+    "sqrt",
+    "pow",
+    "floor",
+    "ceil",
+    "round",
+    "upper",
+    "lower",
+    "trim",
+    "split",
+    "join",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "replace",
+    "parse_int",
+    "parse_float",
+    "checked_div",
+    "map_try_get",
+    "is_ok",
+    "is_err",
+    "unwrap",
+    "unwrap_or",
 ];
 
 /// The collection builtins that generalize to a user struct's own
@@ -711,10 +759,6 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 inner.var_enum_types.remove(p);
             }
             check_stmts(body, &mut inner, errors);
-
-            let mut locally_bound = locally_bound_names(body);
-            locally_bound.extend(params.iter().cloned());
-            check_no_captured_mutation(body, &locally_bound, scope, errors);
         }
         Expr::EnumInit { enum_name, variant, args } => {
             for a in args {
@@ -868,73 +912,6 @@ fn enum_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
             Some(enum_name.clone())
         }
         _ => None,
-    }
-}
-
-/// Names directly `let`-bound (or `for`-bound) within `stmts`' own flat
-/// scope — mirrors `transpiler::collect_bound_names`; used by
-/// `check_no_captured_mutation` to tell a lambda's own local bindings apart
-/// from a captured outer variable.
-fn locally_bound_names(stmts: &[Stmt]) -> std::collections::HashSet<String> {
-    fn walk(stmts: &[Stmt], bound: &mut std::collections::HashSet<String>) {
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::Let { name, .. } => {
-                    bound.insert(name.clone());
-                }
-                StmtKind::If { then_block, else_block, .. } => {
-                    walk(then_block, bound);
-                    if let Some(eb) = else_block {
-                        walk(eb, bound);
-                    }
-                }
-                StmtKind::While { body, .. } => walk(body, bound),
-                StmtKind::For { var, body, .. } => {
-                    bound.insert(var.clone());
-                    walk(body, bound);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut bound = std::collections::HashSet::new();
-    walk(stmts, &mut bound);
-    bound
-}
-
-/// Flags `name = ...` inside a lambda body where `name` is a genuinely
-/// captured outer variable (declared in `outer_scope`, not one of the
-/// lambda's own params or internal `let`s). `OxFn` requires a plain `Fn`
-/// closure (a lambda value might be called more than once), and Rust's
-/// `Fn` closures can never mutate their own by-value-captured environment —
-/// so this can never compile, and is flagged here as a documented v1
-/// limitation instead of surfacing as a confusing generated-Rust error.
-fn check_no_captured_mutation(
-    body: &[Stmt],
-    locally_bound: &std::collections::HashSet<String>,
-    outer_scope: &Scope,
-    errors: &mut Vec<Diagnostic>,
-) {
-    for stmt in body {
-        match &stmt.kind {
-            StmtKind::Assign { name, .. }
-                if !locally_bound.contains(name) && outer_scope.vars.contains_key(name) =>
-            {
-                push_diag(errors, stmt.span, format!(
-                    "cannot assign to `{name}` inside a lambda — it's captured by value from \
-                     the enclosing scope, and closures can't mutate their own captured environment"
-                ));
-            }
-            StmtKind::If { then_block, else_block, .. } => {
-                check_no_captured_mutation(then_block, locally_bound, outer_scope, errors);
-                if let Some(eb) = else_block {
-                    check_no_captured_mutation(eb, locally_bound, outer_scope, errors);
-                }
-            }
-            StmtKind::While { body, .. } => check_no_captured_mutation(body, locally_bound, outer_scope, errors),
-            StmtKind::For { body, .. } => check_no_captured_mutation(body, locally_bound, outer_scope, errors),
-            _ => {}
-        }
     }
 }
 
@@ -1174,11 +1151,13 @@ assert(true, "ok")"#);
     }
 
     #[test]
-    fn catches_assignment_to_captured_variable_inside_lambda() {
+    fn assignment_to_captured_variable_inside_lambda_is_allowed() {
+        // A stateful closure — see `transpiler::emit_lambda`'s
+        // `Rc<RefCell<_>>` handling for a mutated capture.
         let errors = check_source(
             "let count = 0\nlet inc = fn() {\n    count = count + 1\n    return count\n}\nprint(inc())",
         );
-        assert!(errors.iter().any(|e| e.contains("captured by value")));
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 
     #[test]
@@ -1313,6 +1292,65 @@ assert(true, "ok")"#);
     #[test]
     fn collection_builtin_on_plain_list_is_unaffected() {
         let errors = check_source("let xs = [1, 2]\nprint(push(xs, 3))");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn map_builtins_have_no_errors() {
+        let errors = check_source(
+            "let m = map_set(map_new(), \"a\", 1)\n\
+             print(map_get(m, \"a\"))\nprint(map_has(m, \"a\"))\n\
+             print(map_remove(m, \"a\"))\nprint(map_keys(m))\nprint(map_values(m))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn math_builtins_have_no_errors() {
+        let errors = check_source(
+            "print(abs(-5))\nprint(min(1, 2))\nprint(max(1, 2))\n\
+             print(sqrt(4))\nprint(pow(2, 3))\nprint(floor(1.5))\n\
+             print(ceil(1.5))\nprint(round(1.5))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn string_builtins_have_no_errors() {
+        let errors = check_source(
+            "print(upper(\"a\"))\nprint(lower(\"A\"))\nprint(trim(\" a \"))\n\
+             print(split(\"a,b\", \",\"))\nprint(join([\"a\", \"b\"], \",\"))\n\
+             print(contains(\"ab\", \"a\"))\nprint(starts_with(\"ab\", \"a\"))\n\
+             print(ends_with(\"ab\", \"b\"))\nprint(replace(\"ab\", \"a\", \"x\"))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn result_construction_and_match_has_no_errors() {
+        let errors = check_source(
+            "let r = Result::Ok(5)\n\
+             let a = match r {\n    Result::Ok(v) => v,\n    Result::Err(e) => 0\n}\nprint(a)",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn result_match_is_exhaustive_with_just_ok_and_err() {
+        // Result is pre-registered like any other enum, so its
+        // exhaustiveness check applies the same way.
+        let errors = check_source("let r = Result::Ok(5)\nlet a = match r {\n    Result::Ok(v) => v\n}\nprint(a)");
+        assert!(errors.iter().any(|e| e.contains("not exhaustive")));
+    }
+
+    #[test]
+    fn fallible_builtins_have_no_errors() {
+        let errors = check_source(
+            "let r1 = parse_int(\"5\")\nprint(is_ok(r1))\nprint(unwrap(r1))\nprint(unwrap_or(r1, 0))\n\
+             let r2 = parse_float(\"5.0\")\nprint(is_err(r2))\n\
+             let r3 = checked_div(1, 0)\nprint(r3)\n\
+             let m = map_new()\nlet r4 = map_try_get(m, \"x\")\nprint(r4)",
+        );
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 

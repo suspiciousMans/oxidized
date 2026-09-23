@@ -89,6 +89,12 @@ pub enum DynamicValue {
     // `Struct`'s shape; `match` (see `emit_match`) dispatches on the
     // variant-name string at runtime.
     Enum(String, String, Vec<DynamicValue>),
+    // An association list rather than a real hash map — `DynamicValue`
+    // doesn't implement `Eq`/`Hash` (float equality here is epsilon-based,
+    // which can't back a hash), and this stays consistent with `Struct`
+    // above: correct, linear-scan lookups over raw performance, matching
+    // this transpiler's existing "correct, not necessarily fast" ethos.
+    Map(Vec<(DynamicValue, DynamicValue)>),
     Function(OxFn),
     None,
 }
@@ -170,6 +176,7 @@ impl PartialEq for DynamicValue {
             (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
             (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => an == bn && af == bf,
             (DynamicValue::Enum(an, av, ap), DynamicValue::Enum(bn, bv, bp)) => an == bn && av == bv && ap == bp,
+            (DynamicValue::Map(a), DynamicValue::Map(b)) => a == b,
             (DynamicValue::None, DynamicValue::None) => true,
             _ => false,
         }
@@ -218,6 +225,13 @@ impl DynamicValue {
                     let parts: Vec<String> = payload.iter().map(|v| v.to_string()).collect();
                     format!("{}({})", variant, parts.join(", "))
                 }
+            }
+            DynamicValue::Map(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.to_string(), v.to_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
             }
             DynamicValue::Function(_) => "<function>".into(),
         }
@@ -325,7 +339,8 @@ pub fn len(val: DynamicValue) -> DynamicValue {
     match val {
         DynamicValue::List(items) => DynamicValue::Int(items.len() as i64),
         DynamicValue::Str(s) => DynamicValue::Int(s.chars().count() as i64),
-        other => panic!("type error: len() expects a List or String, got {:?}", other),
+        DynamicValue::Map(entries) => DynamicValue::Int(entries.len() as i64),
+        other => panic!("type error: len() expects a List, String, or Map, got {:?}", other),
     }
 }
 
@@ -361,6 +376,261 @@ pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> Dynam
         other => panic!("type error: slice() expects a List or String, got {:?}", other),
     }
 }
+
+pub fn map_new() -> DynamicValue {
+    DynamicValue::Map(Vec::new())
+}
+
+// Functional-style, like `push`: returns a new map with `key` bound to
+// `val` (overwriting `key`'s old binding, if any) rather than mutating `m`
+// in place.
+pub fn map_set(m: DynamicValue, key: DynamicValue, val: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(mut entries) => {
+            match entries.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v = val,
+                None => entries.push((key, val)),
+            }
+            DynamicValue::Map(entries)
+        }
+        other => panic!("type error: map_set() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => entries
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("map_get(): no entry for key {:?}", key)),
+        other => panic!("type error: map_get() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_has(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::Bool(entries.iter().any(|(k, _)| *k == key)),
+        other => panic!("type error: map_has() expects a Map, got {:?}", other),
+    }
+}
+
+// Functional-style, like `push`/`map_set`: returns a new map with `key`
+// (and its value) removed, a no-op if `key` isn't present.
+pub fn map_remove(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(mut entries) => {
+            entries.retain(|(k, _)| *k != key);
+            DynamicValue::Map(entries)
+        }
+        other => panic!("type error: map_remove() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_keys(m: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::List(entries.into_iter().map(|(k, _)| k).collect()),
+        other => panic!("type error: map_keys() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_values(m: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::List(entries.into_iter().map(|(_, v)| v).collect()),
+        other => panic!("type error: map_values() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn abs(x: DynamicValue) -> DynamicValue {
+    match x {
+        DynamicValue::Int(n) => DynamicValue::Int(n.abs()),
+        DynamicValue::Float(n) => DynamicValue::Float(n.abs()),
+        other => panic!("type error: abs() expects an Int or Float, got {:?}", other),
+    }
+}
+
+pub fn min(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match (&a, &b) {
+        (DynamicValue::Int(x), DynamicValue::Int(y)) => DynamicValue::Int((*x).min(*y)),
+        (DynamicValue::Float(_), _) | (_, DynamicValue::Float(_)) => {
+            DynamicValue::Float(a.as_f64().min(b.as_f64()))
+        }
+        _ => panic!("type error: min() expects two Ints/Floats, got {:?} and {:?}", a, b),
+    }
+}
+
+pub fn max(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match (&a, &b) {
+        (DynamicValue::Int(x), DynamicValue::Int(y)) => DynamicValue::Int((*x).max(*y)),
+        (DynamicValue::Float(_), _) | (_, DynamicValue::Float(_)) => {
+            DynamicValue::Float(a.as_f64().max(b.as_f64()))
+        }
+        _ => panic!("type error: max() expects two Ints/Floats, got {:?} and {:?}", a, b),
+    }
+}
+
+pub fn sqrt(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Float(x.as_f64().sqrt())
+}
+
+pub fn pow(base: DynamicValue, exp: DynamicValue) -> DynamicValue {
+    DynamicValue::Float(base.as_f64().powf(exp.as_f64()))
+}
+
+pub fn floor(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().floor() as i64)
+}
+
+pub fn ceil(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().ceil() as i64)
+}
+
+pub fn round(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().round() as i64)
+}
+
+pub fn upper(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().to_uppercase())
+}
+
+pub fn lower(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().to_lowercase())
+}
+
+pub fn trim(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().trim().to_string())
+}
+
+pub fn split(s: DynamicValue, sep: DynamicValue) -> DynamicValue {
+    let s = s.as_string();
+    let sep = sep.as_string();
+    if sep.is_empty() {
+        DynamicValue::List(s.chars().map(|c| DynamicValue::Str(c.to_string())).collect())
+    } else {
+        DynamicValue::List(s.split(sep.as_str()).map(|p| DynamicValue::Str(p.to_string())).collect())
+    }
+}
+
+pub fn join(list: DynamicValue, sep: DynamicValue) -> DynamicValue {
+    let sep = sep.as_string();
+    match list {
+        DynamicValue::List(items) => {
+            let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+            DynamicValue::Str(parts.join(&sep))
+        }
+        other => panic!("type error: join() expects a List, got {:?}", other),
+    }
+}
+
+pub fn contains(haystack: DynamicValue, needle: DynamicValue) -> DynamicValue {
+    match haystack {
+        DynamicValue::Str(s) => DynamicValue::Bool(s.contains(&needle.as_string())),
+        DynamicValue::List(items) => DynamicValue::Bool(items.contains(&needle)),
+        other => panic!("type error: contains() expects a List or String, got {:?}", other),
+    }
+}
+
+pub fn starts_with(s: DynamicValue, prefix: DynamicValue) -> DynamicValue {
+    DynamicValue::Bool(s.as_string().starts_with(&prefix.as_string()))
+}
+
+pub fn ends_with(s: DynamicValue, suffix: DynamicValue) -> DynamicValue {
+    DynamicValue::Bool(s.as_string().ends_with(&suffix.as_string()))
+}
+
+pub fn replace(s: DynamicValue, old: DynamicValue, new: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().replace(&old.as_string(), &new.as_string()))
+}
+
+fn __ox_result_ok(val: DynamicValue) -> DynamicValue {
+    DynamicValue::Enum("Result".to_string(), "Ok".to_string(), vec![val])
+}
+
+fn __ox_result_err(msg: String) -> DynamicValue {
+    DynamicValue::Enum("Result".to_string(), "Err".to_string(), vec![DynamicValue::Str(msg)])
+}
+
+pub fn parse_int(s: DynamicValue) -> DynamicValue {
+    let text = s.as_string();
+    match text.trim().parse::<i64>() {
+        Ok(n) => __ox_result_ok(DynamicValue::Int(n)),
+        Err(_) => __ox_result_err(format!("cannot parse \"{text}\" as an Int")),
+    }
+}
+
+pub fn parse_float(s: DynamicValue) -> DynamicValue {
+    let text = s.as_string();
+    match text.trim().parse::<f64>() {
+        Ok(n) => __ox_result_ok(DynamicValue::Float(n)),
+        Err(_) => __ox_result_err(format!("cannot parse \"{text}\" as a Float")),
+    }
+}
+
+pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    let is_zero = match &b {
+        DynamicValue::Int(0) => true,
+        DynamicValue::Float(x) => *x == 0.0,
+        _ => false,
+    };
+    if is_zero {
+        __ox_result_err("division by zero".to_string())
+    } else {
+        __ox_result_ok(a / b)
+    }
+}
+
+// Unlike `map_get`, doesn't panic when `key` is missing.
+pub fn map_try_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => match entries.into_iter().find(|(k, _)| *k == key) {
+            Some((_, v)) => __ox_result_ok(v),
+            None => __ox_result_err(format!("no entry for key {}", key.to_string())),
+        },
+        other => panic!("type error: map_try_get() expects a Map, got {:?}", other),
+    }
+}
+
+fn __ox_expect_result(r: &DynamicValue, caller: &str) {
+    if !matches!(r, DynamicValue::Enum(name, ..) if name == "Result") {
+        panic!("type error: {caller}() expects a Result, got {:?}", r);
+    }
+}
+
+pub fn is_ok(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "is_ok");
+    match r {
+        DynamicValue::Enum(_, variant, _) => DynamicValue::Bool(variant == "Ok"),
+        _ => unreachable!(),
+    }
+}
+
+pub fn is_err(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "is_err");
+    match r {
+        DynamicValue::Enum(_, variant, _) => DynamicValue::Bool(variant == "Err"),
+        _ => unreachable!(),
+    }
+}
+
+pub fn unwrap(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "unwrap");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" => payload.remove(0),
+        DynamicValue::Enum(_, _, payload) => {
+            panic!("called unwrap() on an Err: {}", payload[0].to_string())
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "unwrap_or");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" => payload.remove(0),
+        DynamicValue::Enum(..) => default,
+        _ => unreachable!(),
+    }
+}
 "##.to_string()
 }
 
@@ -381,6 +651,15 @@ struct Ctx {
     /// syntax (see `typecheck::Scope::enums` and
     /// `pipeline::qualify_stmts`).
     enums: HashSet<String>,
+    /// Names represented as `Rc<RefCell<T>>` rather than a plain `T` in the
+    /// *current* scope — a captured variable a lambda (or some enclosing
+    /// lambda it's nested in) mutates. See `emit_lambda`'s doc comment for
+    /// why this needs interior mutability at all (`OxFn` requires a plain
+    /// `Fn`), and `ident_ref`/`emit_stmt`'s `Assign` arm for the read/write
+    /// codegen this changes. Once a name enters this set it stays in it for
+    /// every nested scope that captures it further, since the underlying
+    /// `Rc<RefCell<_>>` is shared (via `Rc::clone`) rather than rewrapped.
+    mutable_captures: HashSet<String>,
     return_type: Option<String>,
     assigned: Vec<String>,
     use_counts: HashMap<String, usize>,
@@ -388,12 +667,19 @@ struct Ctx {
 
 impl Ctx {
     fn new() -> Self {
+        // A built-in enum, available without declaration — see
+        // `typecheck::Scope::new`'s matching registration for why this
+        // lives in the constructor rather than only at the top of
+        // `transpile`.
+        let mut enums = HashSet::new();
+        enums.insert("Result".to_string());
         Ctx {
             vars: HashMap::new(),
             var_struct_types: HashMap::new(),
             funcs: HashMap::new(),
             methods: HashMap::new(),
-            enums: HashSet::new(),
+            enums,
+            mutable_captures: HashSet::new(),
             return_type: None,
             assigned: Vec::new(),
             use_counts: HashMap::new(),
@@ -591,11 +877,50 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
     }
 }
 
+/// Emits a Copy-typed scalar variable's current value — like `ident_ref`,
+/// but for a spot that needs a bare `i32`/`f64`/`bool` (e.g. to cast or to
+/// pass to a `DynamicValue` variant constructor) rather than an owned
+/// `DynamicValue`, so cloning doesn't apply. A mutated closure capture
+/// still needs a borrow first (see `Ctx::mutable_captures`); dereferencing
+/// a `Ref<T>` for a `T: Copy` scalar just copies it out.
+fn scalar_ref(name: &str, ctx: &Ctx) -> String {
+    if ctx.mutable_captures.contains(name) {
+        format!("*{name}.borrow()")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Emits a full `{indent}name = val;\n` assignment statement, or, for a
+/// mutated closure capture (`Ctx::mutable_captures`), one that writes
+/// through the `RefCell` instead of trying to reassign the `Rc` binding
+/// itself (which is never `mut` — interior mutability means it doesn't
+/// need to be; see `emit_lambda`). `val` is staged through a temporary
+/// first in that case: `val` often itself reads the same capture (e.g.
+/// `counter = counter + 1`), and starting the `.borrow_mut()` before
+/// evaluating a `val` that calls `.borrow()` panics at runtime ("already
+/// borrowed") — Rust doesn't drop the LHS's active borrow until the whole
+/// assignment statement completes, so `val` has to be fully evaluated,
+/// independently of that borrow, before it starts.
+fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
+    if ctx.mutable_captures.contains(name) {
+        format!("{indent}let __ox_tmp = {val};\n{indent}*{name}.borrow_mut() = __ox_tmp;\n")
+    } else {
+        format!("{indent}{name} = {val};\n")
+    }
+}
+
 /// Emits a reference to a variable as an owned value. Non-Copy types
 /// (anything but the primitive numeric/bool types) get `.clone()`d when
 /// they're read more than once in scope, since `DynamicValue`/`String`
-/// aren't `Copy` and a bare reference would move the binding.
+/// aren't `Copy` and a bare reference would move the binding. A mutated
+/// closure capture (see `Ctx::mutable_captures`) is represented as
+/// `Rc<RefCell<T>>` rather than a plain `T`, so reading it always goes
+/// through a borrow regardless of the reuse count.
 fn ident_ref(name: &str, var_ty: &Option<String>, ctx: &Ctx) -> String {
+    if ctx.mutable_captures.contains(name) {
+        return format!("{name}.borrow().clone()");
+    }
     let is_copy_primitive = matches!(var_ty.as_deref(), Some("i32" | "i64" | "f32" | "f64" | "bool"));
     let reused = ctx.use_counts.get(name).copied().unwrap_or(0) > 1;
     if !is_copy_primitive && reused {
@@ -1061,7 +1386,7 @@ fn emit_stmt(
                 // scope (loops/if-blocks share ctx.vars) — reuse it via
                 // assignment instead of shadowing, so mutations made inside
                 // a loop body are visible to the loop condition.
-                out.push_str(&format!("{indent}{name} = {val};\n"));
+                out.push_str(&assign_target(indent, name, &val, ctx));
                 if let Some(t) = rust_ty {
                     ctx.vars.insert(name.clone(), Some(t));
                 }
@@ -1112,7 +1437,7 @@ fn emit_stmt(
         StmtKind::Assign { name, value } => {
             let expected = ctx.vars.get(name).cloned().flatten();
             let val = emit_expr_typed(value, ctx, expected);
-            out.push_str(&format!("{indent}{name} = {val};\n"));
+            out.push_str(&assign_target(indent, name, &val, ctx));
         }
         StmtKind::Return(expr) => {
             if let Some(e) = expr {
@@ -1295,7 +1620,13 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             Literal::Float(n) => match expected.as_deref() {
                 Some("f32") => format!("{n}f32"),
                 Some("f64") => format!("{n}f64"),
-                _ => format!("DynamicValue::Float({n})"),
+                // A whole-number float (e.g. `0.0`) prints via `Display`
+                // without a decimal point ("0"), which Rust parses as an
+                // integer literal — invalid where `DynamicValue::Float`
+                // expects an `f64`. The `f64` suffix (valid on a
+                // digits-only literal, no decimal point required) sidesteps
+                // that regardless of how `n` happens to print.
+                _ => format!("DynamicValue::Float({n}f64)"),
             },
             Literal::Str(_) => match expected.as_deref() {
                 Some("String") | Some("string") => format!("\"{}\".to_string()", lit_str(lit)),
@@ -1311,17 +1642,27 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             if let Some(var_ty) = ctx.vars.get(name) {
                 match (expected.as_deref(), var_ty) {
                     (None | Some("DynamicValue"), Some(ty)) => match ty.as_str() {
-                        "i32" | "i64" => format!("DynamicValue::Int({name} as i64)"),
-                        "f32" | "f64" => format!("DynamicValue::Float({name} as f64)"),
+                        "i32" | "i64" => format!("DynamicValue::Int({} as i64)", scalar_ref(name, ctx)),
+                        "f32" | "f64" => format!("DynamicValue::Float({} as f64)", scalar_ref(name, ctx)),
                         "String" | "string" => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
-                        "bool" => format!("DynamicValue::Bool({name})"),
+                        "bool" => format!("DynamicValue::Bool({})", scalar_ref(name, ctx)),
                         // Already a DynamicValue at runtime (e.g. a struct
                         // value, or a custom type annotation) — no wrapping
                         // needed, just respect reuse-based cloning.
                         "DynamicValue" => ident_ref(name, var_ty, ctx),
                         _ => format!("DynamicValue::Str({})", ident_ref(name, var_ty, ctx)),
                     },
-                    (Some(et), None) if et != "DynamicValue" => unwrap_from_dynamic(name, et),
+                    (Some(et), None) if et != "DynamicValue" => {
+                        // `unwrap_from_dynamic`'s methods (`as_i64`, ...) take
+                        // `&self` — no clone needed even when reused, just a
+                        // borrow first for a mutated capture.
+                        let code = if ctx.mutable_captures.contains(name) {
+                            format!("{name}.borrow()")
+                        } else {
+                            name.to_string()
+                        };
+                        unwrap_from_dynamic(&code, et)
+                    }
                     _ => ident_ref(name, var_ty, ctx),
                 }
             } else if let Some((param_types, _)) = ctx.funcs.get(name) {
@@ -1574,16 +1915,35 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
 
 /// Lowers a lambda literal to an inline Rust closure wrapped in
 /// `DynamicValue::Function`. Each free variable (see `free_vars_in_lambda`)
-/// gets one `let mut {var} = {var}.clone();` binding — cloned at this exact
-/// point in program order, so a mutation of the original afterward can't
-/// affect the already-captured value — evaluated before the `move` closure
-/// so the closure captures the clone, not the original. `mut` is applied
-/// unconditionally on both the capture and the parameter bindings, since
-/// they're plain local `let`s inside the generated block (not a Rust
-/// function's own signature params, which can't be retroactively marked
-/// `mut` this way) and an unused `mut` is at most a harmless warning.
+/// gets one capture-prelude binding, evaluated at this exact point in
+/// program order so a mutation of the original afterward can't affect the
+/// already-captured value:
+///
+/// - read-only (or already `Rc<RefCell<_>>` from an enclosing lambda that
+///   also mutates it — see below): `let mut {var} = {var}.clone();`, a
+///   plain clone (an `Rc::clone` in the latter case, sharing the same cell).
+/// - mutated inside *this* lambda's own body for the first time:
+///   `let {var} = Rc::new(RefCell::new({var}.clone()));`. `OxFn` requires a
+///   plain `Fn` (a lambda value might be called more than once), and Rust's
+///   `Fn` closures can never reassign their own by-value-captured
+///   environment — interior mutability sidesteps that entirely: the
+///   closure only ever *reads* its `Rc<RefCell<_>>` binding (never
+///   reassigns it, so it's never `mut`), and mutates through
+///   `.borrow_mut()` instead. See `Ctx::mutable_captures`, which every read
+///   (`ident_ref`/`scalar_ref`) and write (`assign_target`) of a captured
+///   name in the body below now goes through.
+///
+/// A nested lambda capturing an already-wrapped name inherits
+/// `mutable_captures` for it (whether or not it mutates it further), so a
+/// plain `.clone()` of what's already an `Rc<RefCell<_>>` correctly shares
+/// the same cell rather than rewrapping it.
 fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     let free = free_vars_in_lambda(params, body, ctx);
+
+    let mut seen: HashSet<String> = free.iter().cloned().chain(params.iter().cloned()).collect();
+    let mut assigned_here = Vec::new();
+    collect_assigned(body, &mut seen, &mut assigned_here);
+    let newly_mutated: HashSet<&String> = free.iter().filter(|n| assigned_here.contains(n)).collect();
 
     let mut inner_ctx = Ctx::new();
     inner_ctx.funcs = ctx.funcs.clone();
@@ -1596,6 +1956,9 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
         if let Some(sname) = ctx.var_struct_types.get(name) {
             inner_ctx.var_struct_types.insert(name.clone(), sname.clone());
         }
+        if ctx.mutable_captures.contains(name) || newly_mutated.contains(name) {
+            inner_ctx.mutable_captures.insert(name.clone());
+        }
     }
     for p in params {
         inner_ctx.vars.insert(p.clone(), None);
@@ -1606,10 +1969,12 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     // `ident_ref`'s "only clone when read more than once" heuristic assumes
     // a fresh binding per call, which holds for `params` (rebound from
     // `args` on every invocation) but not for a captured free variable —
-    // its single `let mut {name} = {name}.clone();` binding lives across
-    // every call the closure ever makes, so even one read per call would
-    // move out of it on the first call and fail to compile (or panic) on
-    // the second. Force every free variable to always be treated as reused.
+    // its capture-prelude binding lives across every call the closure ever
+    // makes, so even one read per call would move out of it on the first
+    // call and fail to compile (or panic) on the second. Force every free
+    // variable to always be treated as reused. (A `mutable_captures` name
+    // ignores this map entirely — see `ident_ref` — so it's harmless to set
+    // regardless.)
     for name in &free {
         inner_ctx.use_counts.insert(name.clone(), 2);
     }
@@ -1621,7 +1986,13 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
 
     let mut prelude = String::new();
     for name in &free {
-        prelude.push_str(&format!("let mut {name} = {name}.clone();\n    "));
+        if newly_mutated.contains(name) && !ctx.mutable_captures.contains(name) {
+            prelude.push_str(&format!(
+                "let {name} = std::rc::Rc::new(std::cell::RefCell::new({name}.clone()));\n    "
+            ));
+        } else {
+            prelude.push_str(&format!("let mut {name} = {name}.clone();\n    "));
+        }
     }
 
     let mut param_binds = String::new();
@@ -1683,6 +2054,7 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
         arm_ctx.funcs = ctx.funcs.clone();
         arm_ctx.methods = ctx.methods.clone();
         arm_ctx.enums = ctx.enums.clone();
+        arm_ctx.mutable_captures = ctx.mutable_captures.clone();
         arm_ctx.assigned = ctx.assigned.clone();
         arm_ctx.use_counts = ctx.use_counts.clone();
         for name in &bound {

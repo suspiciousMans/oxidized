@@ -385,6 +385,183 @@ fn e2e_push_returns_new_list() {
 }
 
 #[test]
+fn e2e_map_basic_operations() {
+    let src = r#"fn main() {
+        let m = map_new()
+        let m2 = map_set(m, "a", 1)
+        let m3 = map_set(m2, "b", 2)
+        print(len(m3))
+        print(map_get(m3, "a"))
+        print(map_has(m3, "b"))
+        print(map_has(m3, "c"))
+        let m4 = map_remove(m3, "a")
+        print(len(m4))
+        print(map_has(m4, "a"))
+    }"#;
+    let rs = run_oxidized(src, "map_basic.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "2\n1\ntrue\nfalse\n1\nfalse");
+}
+
+#[test]
+fn e2e_map_set_overwrites_existing_key() {
+    let src = r#"fn main() {
+        let m = map_set(map_new(), "a", 1)
+        let m2 = map_set(m, "a", 99)
+        print(map_get(m2, "a"))
+        print(len(m2))
+    }"#;
+    let rs = run_oxidized(src, "map_overwrite.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "99\n1");
+}
+
+#[test]
+fn e2e_map_keys_and_values_and_print() {
+    let src = r#"fn main() {
+        let m = map_set(map_set(map_new(), "a", 1), "b", 2)
+        print(map_keys(m))
+        print(map_values(m))
+        print(m)
+    }"#;
+    let rs = run_oxidized(src, "map_keys_values.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "[a, b]\n[1, 2]\n{a: 1, b: 2}");
+}
+
+#[test]
+fn e2e_map_get_missing_key_panics() {
+    let src = r#"fn main() {
+        let m = map_new()
+        print(map_get(m, "missing"))
+    }"#;
+    let rs = run_oxidized(src, "map_missing_key.ox");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "expected a panic (non-zero exit) for a missing key");
+}
+
+#[test]
+fn e2e_math_builtins() {
+    let src = r#"fn main() {
+        print(abs(-5))
+        print(abs(-5.5))
+        print(min(3, 7))
+        print(max(3, 7))
+        print(min(3, 7.5))
+        print(sqrt(16))
+        print(pow(2, 10))
+        print(floor(3.7))
+        print(ceil(3.2))
+        print(round(3.5))
+    }"#;
+    let rs = run_oxidized(src, "math_builtins.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5\n5.5\n3\n7\n3.0\n4.0\n1024.0\n3\n4\n4");
+}
+
+#[test]
+fn e2e_string_builtins() {
+    let src = r#"fn main() {
+        print(upper("hello"))
+        print(lower("WORLD"))
+        print(trim("  padded  "))
+        print(split("a,b,c", ","))
+        print(join(["x", "y", "z"], "-"))
+        print(contains("hello world", "world"))
+        print(contains([1, 2, 3], 2))
+        print(contains([1, 2, 3], 9))
+        print(starts_with("hello", "he"))
+        print(ends_with("hello", "lo"))
+        print(replace("foo bar foo", "foo", "baz"))
+    }"#;
+    let rs = run_oxidized(src, "string_builtins.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(
+        got,
+        "HELLO\nworld\npadded\n[a, b, c]\nx-y-z\ntrue\ntrue\nfalse\ntrue\ntrue\nbaz bar baz"
+    );
+}
+
+#[test]
+fn e2e_result_parse_int_success_and_failure() {
+    let src = r#"fn main() {
+        let good = parse_int("42")
+        print(is_ok(good))
+        print(unwrap(good))
+
+        let bad = parse_int("nope")
+        print(is_err(bad))
+        print(unwrap_or(bad, -1))
+    }"#;
+    let rs = run_oxidized(src, "result_parse_int.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "true\n42\ntrue\n-1");
+}
+
+#[test]
+fn e2e_result_checked_div_and_match() {
+    let src = r#"fn describe(a, b) {
+        return match checked_div(a, b) {
+            Result::Ok(v) => "ok",
+            Result::Err(e) => e
+        }
+    }
+
+    fn main() {
+        print(describe(10, 2))
+        print(unwrap(checked_div(10, 2)))
+        print(describe(10, 0))
+    }"#;
+    let rs = run_oxidized(src, "result_checked_div.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "ok\n5\ndivision by zero");
+}
+
+#[test]
+fn e2e_result_map_try_get() {
+    let src = r#"fn main() {
+        let m = map_set(map_new(), "a", 1)
+        print(unwrap(map_try_get(m, "a")))
+        print(is_err(map_try_get(m, "z")))
+    }"#;
+    let rs = run_oxidized(src, "result_map_try_get.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1\ntrue");
+}
+
+#[test]
+fn e2e_result_unwrap_on_err_panics() {
+    let src = r#"fn main() {
+        print(unwrap(parse_int("nope")))
+    }"#;
+    let rs = run_oxidized(src, "result_unwrap_panics.ox");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "expected a panic (non-zero exit) unwrapping an Err");
+}
+
+#[test]
+fn e2e_result_parse_float() {
+    let src = r#"fn main() {
+        let r = parse_float("3.14")
+        print(unwrap(r))
+    }"#;
+    let rs = run_oxidized(src, "result_parse_float.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "3.14");
+}
+
+#[test]
 fn e2e_slice_list_and_string() {
     let src = r#"fn main() {
         let xs = [10, 20, 30, 40]
@@ -732,7 +909,7 @@ fn e2e_closure_can_call_struct_method_on_captured_receiver() {
 }
 
 #[test]
-fn e2e_lambda_mutating_captured_variable_is_a_typecheck_error() {
+fn e2e_lambda_mutating_captured_variable_is_a_stateful_closure() {
     let src = r#"fn main() {
         let counter = 0
         let inc = fn() {
@@ -740,9 +917,65 @@ fn e2e_lambda_mutating_captured_variable_is_a_typecheck_error() {
             return counter
         }
         print(inc())
+        print(inc())
+        print(inc())
+        print(counter)
     }"#;
-    let err = pipeline::compile(src).unwrap_err();
-    assert!(err.contains("captured by value"), "error was: {err}");
+    let rs = run_oxidized(src, "stateful_closure.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    // `counter` outside the closure is untouched by the closure's own
+    // persistent state — see "Closures" in the README.
+    assert_eq!(got, "1\n2\n3\n0");
+}
+
+#[test]
+fn e2e_separately_constructed_stateful_closures_have_independent_state() {
+    let src = r#"fn make_counter() {
+        let n = 0
+        let inc = fn() {
+            n = n + 1
+            return n
+        }
+        return inc
+    }
+
+    fn main() {
+        let c1 = make_counter()
+        print(c1())
+        print(c1())
+        let c2 = make_counter()
+        print(c2())
+        print(c1())
+    }"#;
+    let rs = run_oxidized(src, "independent_counters.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1\n2\n1\n3");
+}
+
+#[test]
+fn e2e_nested_lambda_shares_mutable_state_with_enclosing_lambda() {
+    // The inner lambda's own capture of `n` shares the *same* cell `outer`
+    // already wrapped it in (rather than an independent copy), since both
+    // mutate it — see `transpiler::emit_lambda`'s "inherited" case.
+    let src = r#"fn main() {
+        let n = 0
+        let outer = fn() {
+            n = n + 1
+            let inner = fn() {
+                n = n + 10
+                return n
+            }
+            return inner()
+        }
+        print(outer())
+        print(outer())
+    }"#;
+    let rs = run_oxidized(src, "shared_mutable_capture.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "11\n22");
 }
 
 #[test]
