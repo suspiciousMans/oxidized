@@ -2,7 +2,7 @@
 // Consumes a slice of Tokens and produces an AST (Vec<Stmt>).
 // Errors on unexpected tokens or unexpected end of input.
 
-use crate::ast::{Expr, Literal, Stmt, TypeAnn};
+use crate::ast::{Expr, Literal, Pattern, Span, Stmt, StmtKind, TypeAnn};
 use crate::lexer::Token;
 
 pub struct Parser<'a> {
@@ -48,6 +48,23 @@ impl<'a> Parser<'a> {
         self.loc_at(self.pos.saturating_sub(1))
     }
 
+    /// The `Span` of the token at `idx`, or `Span::default()` (unknown) when
+    /// no position info is available — see `loc_at`.
+    fn span_at(&self, idx: usize) -> Span {
+        match self.positions {
+            Some(positions) => match positions.get(idx) {
+                Some(&(line, col)) => Span { line, col },
+                None => Span::default(),
+            },
+            None => Span::default(),
+        }
+    }
+
+    /// `span_at` for the current (not-yet-bumped) token.
+    fn span(&self) -> Span {
+        self.span_at(self.pos.saturating_sub(1))
+    }
+
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
         while self.current != Some(&Token::Eof) {
@@ -85,6 +102,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        // Semicolons are optional statement separators — skip them before
+        // recording the statement's start span.
+        while self.peek() == Some(&Token::Semicolon) {
+            self.bump();
+        }
+        let span = self.span();
+        let kind = self.parse_stmt_kind()?;
+        Ok(Stmt { kind, span })
+    }
+
+    fn parse_stmt_kind(&mut self) -> Result<StmtKind, String> {
         match self.peek() {
             Some(Token::Let) => self.parse_let(),
             Some(Token::Fn) => self.parse_fn(),
@@ -93,14 +121,16 @@ impl<'a> Parser<'a> {
             Some(Token::While) => self.parse_while(),
             Some(Token::For) => self.parse_for(),
             Some(Token::Struct) => self.parse_struct_def(),
+            Some(Token::Enum) => self.parse_enum_def(),
+            Some(Token::Impl) => self.parse_impl_block(),
             Some(Token::Import) => self.parse_import(),
             Some(Token::Break) => {
                 self.bump();
-                Ok(Stmt::Break)
+                Ok(StmtKind::Break)
             }
             Some(Token::Continue) => {
                 self.bump();
-                Ok(Stmt::Continue)
+                Ok(StmtKind::Continue)
             }
             Some(Token::Ident(_)) => {
                 // Could be `let x = ...` (already handled above) or `x = ...` (assignment).
@@ -122,19 +152,15 @@ impl<'a> Parser<'a> {
             | Some(Token::False)
             | Some(Token::None)
             | Some(Token::Minus)
-            | Some(Token::Bang) => self.parse_expr_stmt(),
+            | Some(Token::Bang)
+            | Some(Token::Match) => self.parse_expr_stmt(),
             Some(Token::Eof) => Err("unexpected EOF".into()),
-            Some(Token::Semicolon) => {
-                // Semicolons are optional statement separators — skip and retry.
-                self.bump();
-                self.parse_stmt()
-            }
             Some(other) => Err(format!("unexpected token {:?} in statement position{}", other, self.loc())),
             None => Err("unexpected EOF".into()),
         }
     }
 
-    fn parse_let(&mut self) -> Result<Stmt, String> {
+    fn parse_let(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
@@ -153,16 +179,17 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::Assign)?;
         let value = self.parse_expr()?;
-        Ok(Stmt::Let { name, ty, value })
+        Ok(StmtKind::Let { name, ty, value })
     }
 
-    fn parse_fn(&mut self) -> Result<Stmt, String> {
+    fn parse_fn(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected function name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        let type_params = self.parse_optional_type_params()?;
         self.expect(Token::LParen)?;
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
@@ -176,7 +203,35 @@ impl<'a> Parser<'a> {
             None
         };
         let body = self.parse_block()?;
-        Ok(Stmt::Fn(crate::ast::FunctionDef { name, params, return_type, body }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body }))
+    }
+
+    /// Parses an optional `<T, U, ...>` type-parameter list right after a
+    /// `fn`/`struct` name — empty when there's no `<` there at all. `<`/`>`
+    /// are otherwise only ever binary comparison operators, and never
+    /// appear directly after a just-declared name in that grammar position,
+    /// so this one token of lookahead is unambiguous.
+    fn parse_optional_type_params(&mut self) -> Result<Vec<String>, String> {
+        if self.peek() != Some(&Token::Lt) {
+            return Ok(Vec::new());
+        }
+        self.bump();
+        let mut params = Vec::new();
+        loop {
+            let err_idx = self.pos.saturating_sub(1);
+            let name = match self.bump() {
+                Token::Ident(n) => n.clone(),
+                other => return Err(format!("expected type parameter name, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            params.push(name);
+            if self.peek() == Some(&Token::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(Token::Gt)?;
+        Ok(params)
     }
 
     fn parse_fn_params(&mut self) -> Result<Vec<(String, Option<TypeAnn>)>, String> {
@@ -210,10 +265,18 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn parse_return(&mut self) -> Result<Stmt, String> {
+    fn parse_return(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let expr = if let Some(tok) = self.peek() {
             match tok {
+                // `fn` starts a value (a lambda literal) only when directly
+                // followed by `(` — `return` immediately followed by a
+                // *named* function declaration statement (`fn name(...)`)
+                // is still `return` with no value, same as the other
+                // statement-starting keywords below.
+                Token::Fn if self.tokens.get(self.pos) == Some(&Token::LParen) => {
+                    Some(self.parse_expr()?)
+                }
                 Token::RBrace | Token::Eof | Token::Let | Token::Fn
                 | Token::If | Token::While | Token::Return | Token::Else
                 | Token::For | Token::Break | Token::Continue | Token::Struct | Token::Import => None,
@@ -222,10 +285,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Stmt::Return(expr))
+        Ok(StmtKind::Return(expr))
     }
 
-    fn parse_assign(&mut self) -> Result<Stmt, String> {
+    fn parse_assign(&mut self) -> Result<StmtKind, String> {
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
@@ -233,35 +296,38 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::Assign)?;
         let value = self.parse_expr()?;
-        Ok(Stmt::Assign { name, value })
+        Ok(StmtKind::Assign { name, value })
     }
 
-    fn parse_if(&mut self) -> Result<Stmt, String> {
+    fn parse_if(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let cond = self.parse_expr()?;
         let then_block = self.parse_block()?;
         let else_block = if self.peek() == Some(&Token::Else) {
             self.bump();
             if self.peek() == Some(&Token::If) {
-                let inner = self.parse_if()?;
-                Some(vec![inner])
+                // The nested `if` isn't reached through `parse_stmt`, so its
+                // span has to be captured here instead.
+                let inner_span = self.span();
+                let inner_kind = self.parse_if()?;
+                Some(vec![Stmt { kind: inner_kind, span: inner_span }])
             } else {
                 Some(self.parse_block()?)
             }
         } else {
             None
         };
-        Ok(Stmt::If { cond, then_block, else_block })
+        Ok(StmtKind::If { cond, then_block, else_block })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, String> {
+    fn parse_while(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let cond = self.parse_expr()?;
         let body = self.parse_block()?;
-        Ok(Stmt::While { cond, body })
+        Ok(StmtKind::While { cond, body })
     }
 
-    fn parse_for(&mut self) -> Result<Stmt, String> {
+    fn parse_for(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
         let var = match self.bump() {
@@ -271,16 +337,17 @@ impl<'a> Parser<'a> {
         self.expect(Token::In)?;
         let iterable = self.parse_expr()?;
         let body = self.parse_block()?;
-        Ok(Stmt::For { var, iterable, body })
+        Ok(StmtKind::For { var, iterable, body })
     }
 
-    fn parse_struct_def(&mut self) -> Result<Stmt, String> {
+    fn parse_struct_def(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected struct name after `struct`, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        let type_params = self.parse_optional_type_params()?;
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         if self.peek() != Some(&Token::RBrace) {
@@ -309,21 +376,98 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(Stmt::StructDef(crate::ast::StructDef { name, fields }))
+        Ok(StmtKind::StructDef(crate::ast::StructDef { name, type_params, fields }))
     }
 
-    fn parse_import(&mut self) -> Result<Stmt, String> {
+    fn parse_enum_def(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
-        match self.bump() {
-            Token::Str(path) => Ok(Stmt::Import(path.clone())),
-            other => Err(format!("expected a string path after `import`, found {:?}{}", other, self.loc_at(err_idx))),
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected enum name after `enum`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::LBrace)?;
+        let mut variants = Vec::new();
+        if self.peek() != Some(&Token::RBrace) {
+            loop {
+                let err_idx = self.pos.saturating_sub(1);
+                let variant_name = match self.bump() {
+                    Token::Ident(name) => name.clone(),
+                    other => return Err(format!("expected variant name, found {:?}{}", other, self.loc_at(err_idx))),
+                };
+                let mut payload = Vec::new();
+                if self.peek() == Some(&Token::LParen) {
+                    self.bump();
+                    if self.peek() != Some(&Token::RParen) {
+                        loop {
+                            let err_idx = self.pos.saturating_sub(1);
+                            match self.bump() {
+                                Token::Ident(ty) => payload.push(TypeAnn::Name(ty.clone())),
+                                other => return Err(format!("expected type name in variant payload, found {:?}{}", other, self.loc_at(err_idx))),
+                            }
+                            if self.peek() == Some(&Token::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(Token::RParen)?;
+                }
+                variants.push((variant_name, payload));
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
         }
+        self.expect(Token::RBrace)?;
+        Ok(StmtKind::EnumDef { name, variants })
     }
 
-    fn parse_expr_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
+        self.bump();
+        let err_idx = self.pos.saturating_sub(1);
+        let struct_name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected struct name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::LBrace)?;
+        let mut methods = Vec::new();
+        while self.peek() == Some(&Token::Fn) {
+            match self.parse_fn()? {
+                StmtKind::Fn(fd) => methods.push(fd),
+                _ => unreachable!("parse_fn always returns StmtKind::Fn"),
+            }
+        }
+        self.expect(Token::RBrace)?;
+        Ok(StmtKind::ImplBlock { struct_name, methods })
+    }
+
+    fn parse_import(&mut self) -> Result<StmtKind, String> {
+        self.bump();
+        let err_idx = self.pos.saturating_sub(1);
+        let path = match self.bump() {
+            Token::Str(path) => path.clone(),
+            other => return Err(format!("expected a string path after `import`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        let alias = if self.peek() == Some(&Token::As) {
+            self.bump();
+            let err_idx = self.pos.saturating_sub(1);
+            match self.bump() {
+                Token::Ident(name) => Some(name.clone()),
+                other => return Err(format!("expected an alias name after `as`, found {:?}{}", other, self.loc_at(err_idx))),
+            }
+        } else {
+            None
+        };
+        Ok(StmtKind::Import { path, alias })
+    }
+
+    fn parse_expr_stmt(&mut self) -> Result<StmtKind, String> {
         let expr = self.parse_expr()?;
-        Ok(Stmt::ExprStmt(expr))
+        Ok(StmtKind::ExprStmt(expr))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -480,15 +624,170 @@ impl<'a> Parser<'a> {
                     Token::Ident(name) => name.clone(),
                     other => return Err(format!("expected field name after `.`, found {:?}{}", other, self.loc_at(err_idx))),
                 };
-                expr = Expr::FieldAccess {
-                    target: Box::new(expr),
-                    field,
-                };
+                if self.peek() == Some(&Token::LParen) {
+                    self.bump();
+                    let args = self.parse_call_args()?;
+                    expr = Expr::MethodCall {
+                        receiver: Box::new(expr),
+                        method: field,
+                        args,
+                    };
+                } else {
+                    expr = Expr::FieldAccess {
+                        target: Box::new(expr),
+                        field,
+                    };
+                }
             } else {
                 break;
             }
         }
         Ok(expr)
+    }
+
+    /// Parses a comma-separated argument list up to (and consuming) the
+    /// closing `)`. The opening `(` must already have been consumed.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(args)
+    }
+
+    /// True when the token right after an already-consumed `(` looks like
+    /// the start of a struct construction's named-field list (`ident :`)
+    /// rather than a positional argument list — oxidized has no named
+    /// function arguments, so this one token of lookahead is unambiguous.
+    fn is_struct_init_field_list(&self) -> bool {
+        matches!(self.peek(), Some(Token::Ident(_))) && self.tokens.get(self.pos) == Some(&Token::Colon)
+    }
+
+    /// Parses a struct construction's `field: expr, ...` list up to (and
+    /// consuming) the closing `)`. The opening `(` must already have been
+    /// consumed, and `is_struct_init_field_list` must already have
+    /// confirmed this isn't a positional argument list.
+    fn parse_struct_init_fields(&mut self) -> Result<Vec<(String, Expr)>, String> {
+        let mut fields = Vec::new();
+        loop {
+            let err_idx = self.pos.saturating_sub(1);
+            let field_name = match self.bump() {
+                Token::Ident(n) => n.clone(),
+                other => return Err(format!("expected field name, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            self.expect(Token::Colon)?;
+            let value = self.parse_expr()?;
+            fields.push((field_name, value));
+            if self.peek() == Some(&Token::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(fields)
+    }
+
+    /// Parses a lambda's parameter list up to (and consuming) the closing
+    /// `)`. The opening `(` must already have been consumed. Unlike
+    /// `parse_fn_params`, a type annotation on any parameter is a parse
+    /// error — lambdas are always fully dynamic (see `Expr::Lambda`).
+    fn parse_lambda_params(&mut self) -> Result<Vec<String>, String> {
+        let mut params = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                let err_idx = self.pos.saturating_sub(1);
+                let name = match self.bump() {
+                    Token::Ident(name) => name.clone(),
+                    other => return Err(format!("expected parameter name, found {:?}{}", other, self.loc_at(err_idx))),
+                };
+                if self.peek() == Some(&Token::Colon) {
+                    return Err(format!("lambda parameters cannot have type annotations{}", self.loc()));
+                }
+                params.push(name);
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(params)
+    }
+
+    /// Parses one `match` arm's pattern (the part before `=>`). Not
+    /// ambiguous with the arm's expression body — they occupy fixed,
+    /// structurally distinct grammar positions — so this needs no
+    /// lookahead tricks beyond the one token that already distinguishes a
+    /// variant pattern (`Name(...)` or `Enum::Name(...)`) from a plain
+    /// catch-all `Binding` (a bare name with no following `(`).
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        let err_idx = self.pos.saturating_sub(1);
+        match self.bump() {
+            Token::Int(n) => Ok(Pattern::Literal(Literal::Int(*n))),
+            Token::Float(n) => Ok(Pattern::Literal(Literal::Float(*n))),
+            Token::Str(s) => Ok(Pattern::Literal(Literal::Str(s.clone()))),
+            Token::True => Ok(Pattern::Literal(Literal::Bool(true))),
+            Token::False => Ok(Pattern::Literal(Literal::Bool(false))),
+            Token::Ident(name) if name == "_" => Ok(Pattern::Wildcard),
+            Token::Ident(name) => {
+                let mut variant = name.clone();
+                if self.peek() == Some(&Token::ColonColon) {
+                    self.bump();
+                    let err_idx = self.pos.saturating_sub(1);
+                    variant = match self.bump() {
+                        Token::Ident(v) => v.clone(),
+                        other => return Err(format!("expected variant name after `::` in pattern, found {:?}{}", other, self.loc_at(err_idx))),
+                    };
+                }
+                if self.peek() == Some(&Token::LParen) {
+                    self.bump();
+                    let bindings = self.parse_pattern_bindings()?;
+                    Ok(Pattern::EnumVariant { variant, bindings })
+                } else if &variant != name {
+                    // `Enum::Variant` with no parens — unambiguous (a plain
+                    // `Binding` never contains `::`), so a zero-payload
+                    // variant doesn't need the empty-parens rule here.
+                    Ok(Pattern::EnumVariant { variant, bindings: Vec::new() })
+                } else {
+                    Ok(Pattern::Binding(name.clone()))
+                }
+            }
+            other => Err(format!("unexpected token {:?} in pattern{}", other, self.loc_at(err_idx))),
+        }
+    }
+
+    /// A variant pattern's binding-name list up to (and consuming) the
+    /// closing `)`. The opening `(` must already have been consumed. Each
+    /// binding is a plain name — no nested patterns in v1.
+    fn parse_pattern_bindings(&mut self) -> Result<Vec<String>, String> {
+        let mut bindings = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                let err_idx = self.pos.saturating_sub(1);
+                let name = match self.bump() {
+                    Token::Ident(n) => n.clone(),
+                    other => return Err(format!("expected binding name in pattern, found {:?}{}", other, self.loc_at(err_idx))),
+                };
+                bindings.push(name);
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(bindings)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -500,22 +799,46 @@ impl<'a> Parser<'a> {
             Token::True => Ok(Expr::Literal(Literal::Bool(true))),
             Token::False => Ok(Expr::Literal(Literal::Bool(false))),
             Token::None => Ok(Expr::Literal(Literal::None)),
+            Token::Fn => {
+                // `fn(params) { body }` — a lambda literal, expression
+                // position only (a statement starting with `fn` is always
+                // a named function declaration — see `parse_stmt_kind`).
+                self.expect(Token::LParen)?;
+                let params = self.parse_lambda_params()?;
+                if self.peek() == Some(&Token::RArrow) {
+                    return Err(format!("lambda cannot have a return type annotation{}", self.loc()));
+                }
+                let body = self.parse_block()?;
+                Ok(Expr::Lambda { params, body })
+            }
+            Token::Match => {
+                // Scrutinee is parsed the same way `if`/`while` parse their
+                // condition — `parse_expr()` directly, never a
+                // struct-init-permissive variant — so a following `{`
+                // starts the match's arm list rather than being misread as
+                // a struct literal (see `parse_if`).
+                let scrutinee = self.parse_expr()?;
+                self.expect(Token::LBrace)?;
+                let mut arms = Vec::new();
+                while self.peek() != Some(&Token::RBrace) {
+                    let pattern = self.parse_pattern()?;
+                    self.expect(Token::FatArrow)?;
+                    let body = self.parse_expr()?;
+                    arms.push((pattern, body));
+                    if self.peek() == Some(&Token::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(Token::RBrace)?;
+                Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms })
+            }
             Token::Print => {
                 // `print(...)` — keyword-token call.
                 if self.peek() == Some(&Token::LParen) {
                     self.bump();
-                    let mut args = Vec::new();
-                    if self.peek() != Some(&Token::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if self.peek() == Some(&Token::Comma) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Token::RParen)?;
+                    let args = self.parse_call_args()?;
                     Ok(Expr::Call {
                         callee: Box::new(Expr::Ident("print".into())),
                         args,
@@ -528,18 +851,7 @@ impl<'a> Parser<'a> {
                 // `assert(...)` — keyword-token call.
                 if self.peek() == Some(&Token::LParen) {
                     self.bump();
-                    let mut args = Vec::new();
-                    if self.peek() != Some(&Token::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if self.peek() == Some(&Token::Comma) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Token::RParen)?;
+                    let args = self.parse_call_args()?;
                     Ok(Expr::Call {
                         callee: Box::new(Expr::Ident("assert".into())),
                         args,
@@ -549,50 +861,38 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::Ident(name) => {
-                if self.peek() == Some(&Token::LParen) {
+                if self.peek() == Some(&Token::ColonColon) {
                     self.bump();
-                    // Disambiguate struct construction `Name(field: expr,
-                    // ...)` from a regular positional call `name(expr, ...)`
-                    // by checking whether the first argument looks like
-                    // `ident :` — oxidized has no named function arguments,
-                    // so this pattern is unambiguous.
-                    let is_struct_init = matches!(self.peek(), Some(Token::Ident(_)))
-                        && self.tokens.get(self.pos) == Some(&Token::Colon);
-                    if is_struct_init {
-                        let mut fields = Vec::new();
-                        loop {
-                            let err_idx = self.pos.saturating_sub(1);
-                            let field_name = match self.bump() {
-                                Token::Ident(n) => n.clone(),
-                                other => return Err(format!("expected field name, found {:?}{}", other, self.loc_at(err_idx))),
-                            };
-                            self.expect(Token::Colon)?;
-                            let value = self.parse_expr()?;
-                            fields.push((field_name, value));
-                            if self.peek() == Some(&Token::Comma) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        self.expect(Token::RParen)?;
-                        Ok(Expr::StructInit {
-                            name: name.clone(),
-                            fields,
-                        })
+                    let err_idx = self.pos.saturating_sub(1);
+                    let member = match self.bump() {
+                        Token::Ident(v) => v.clone(),
+                        other => return Err(format!("expected a name after `::`, found {:?}{}", other, self.loc_at(err_idx))),
+                    };
+                    self.expect(Token::LParen)?;
+                    // A qualified path is ambiguous at parse time between
+                    // an enum-variant construction and a reference into an
+                    // `import ... as {name}`-aliased module (a qualified
+                    // function call or struct construction) — see
+                    // `pipeline::qualify_stmts`. Named fields (`field:
+                    // value`, disambiguated the same way as the unqualified
+                    // case just below) can only be a qualified struct
+                    // construction; positional args are resolved later, once
+                    // both the enum and alias namespaces are known (see
+                    // `typecheck::check_expr`'s `Expr::EnumInit` arm).
+                    if self.is_struct_init_field_list() {
+                        let fields = self.parse_struct_init_fields()?;
+                        Ok(Expr::StructInit { name: format!("{name}::{member}"), fields })
                     } else {
-                        let mut args = Vec::new();
-                        if self.peek() != Some(&Token::RParen) {
-                            loop {
-                                args.push(self.parse_expr()?);
-                                if self.peek() == Some(&Token::Comma) {
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect(Token::RParen)?;
+                        let args = self.parse_call_args()?;
+                        Ok(Expr::EnumInit { enum_name: name.clone(), variant: member, args })
+                    }
+                } else if self.peek() == Some(&Token::LParen) {
+                    self.bump();
+                    if self.is_struct_init_field_list() {
+                        let fields = self.parse_struct_init_fields()?;
+                        Ok(Expr::StructInit { name: name.clone(), fields })
+                    } else {
+                        let args = self.parse_call_args()?;
                         Ok(Expr::Call {
                             callee: Box::new(Expr::Ident(name.clone())),
                             args,
@@ -645,8 +945,8 @@ mod tests {
     fn parse_let_int() {
         let stmts = parse("let x = 5").unwrap();
         assert_eq!(stmts.len(), 1);
-        match &stmts[0] {
-            Stmt::Let { name, ty, value } => {
+        match &stmts[0].kind {
+            StmtKind::Let { name, ty, value } => {
                 assert_eq!(name, "x");
                 assert!(ty.is_none());
                 assert!(is_int5(value));
@@ -659,8 +959,8 @@ mod tests {
     fn parse_let_with_type() {
         let stmts = parse("let x: i32 = 5").unwrap();
         assert_eq!(stmts.len(), 1);
-        match &stmts[0] {
-            Stmt::Let { name, ty, value } => {
+        match &stmts[0].kind {
+            StmtKind::Let { name, ty, value } => {
                 assert_eq!(name, "x");
                 assert_eq!(ty.as_ref(), Some(&TypeAnn::Name("i32".into())));
                 assert!(is_int5(value));
@@ -674,8 +974,8 @@ mod tests {
         let src = "fn add(a: i32, b: i32) {\n    let r = a + b\n    return r\n}";
         let stmts = parse(src).unwrap();
         assert_eq!(stmts.len(), 1);
-        match &stmts[0] {
-            Stmt::Fn(fd) => {
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
                 assert_eq!(fd.name, "add");
                 assert_eq!(fd.params.len(), 2);
                 assert_eq!(&fd.params[0].0, "a");
@@ -693,8 +993,8 @@ mod tests {
     fn parse_fn_with_ret() {
         let src = "fn id(x: i32) -> i32 {\n    return x\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::Fn(fd) => assert_eq!(fd.return_type.as_ref(), Some(&TypeAnn::Name("i32".into()))),
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => assert_eq!(fd.return_type.as_ref(), Some(&TypeAnn::Name("i32".into()))),
             other => panic!("expected Fn, got {:?}", other),
         }
     }
@@ -703,8 +1003,8 @@ mod tests {
     fn parse_if_else() {
         let src = "if true {\n    let x = 1\n} else {\n    let x = 2\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::If { cond, then_block, else_block } => {
+        match &stmts[0].kind {
+            StmtKind::If { cond, then_block, else_block } => {
                 assert!(matches!(cond, Expr::Literal(Literal::Bool(true))));
                 assert_eq!(then_block.len(), 1);
                 assert!(else_block.is_some());
@@ -718,8 +1018,8 @@ mod tests {
     fn parse_while() {
         let src = "while true {\n    print(1)\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::While { cond, body } => {
+        match &stmts[0].kind {
+            StmtKind::While { cond, body } => {
                 assert!(matches!(cond, Expr::Literal(Literal::Bool(true))));
                 assert_eq!(body.len(), 1);
             }
@@ -731,8 +1031,8 @@ mod tests {
     fn parse_for_loop() {
         let src = "for x in xs {\n    print(x)\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::For { var, iterable, body } => {
+        match &stmts[0].kind {
+            StmtKind::For { var, iterable, body } => {
                 assert_eq!(var, "x");
                 assert!(matches!(iterable, Expr::Ident(n) if n == "xs"));
                 assert_eq!(body.len(), 1);
@@ -745,10 +1045,10 @@ mod tests {
     fn parse_break_in_nested_loop() {
         let src = "for x in xs {\n    while true {\n        break\n    }\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::For { body, .. } => match &body[0] {
-                Stmt::While { body: inner, .. } => {
-                    assert!(matches!(inner[0], Stmt::Break));
+        match &stmts[0].kind {
+            StmtKind::For { body, .. } => match &body[0].kind {
+                StmtKind::While { body: inner, .. } => {
+                    assert!(matches!(inner[0].kind, StmtKind::Break));
                 }
                 other => panic!("expected While, got {:?}", other),
             },
@@ -760,10 +1060,10 @@ mod tests {
     fn parse_continue_inside_if() {
         let src = "while true {\n    if x {\n        continue\n    }\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::While { body, .. } => match &body[0] {
-                Stmt::If { then_block, .. } => {
-                    assert!(matches!(then_block[0], Stmt::Continue));
+        match &stmts[0].kind {
+            StmtKind::While { body, .. } => match &body[0].kind {
+                StmtKind::If { then_block, .. } => {
+                    assert!(matches!(then_block[0].kind, StmtKind::Continue));
                 }
                 other => panic!("expected If, got {:?}", other),
             },
@@ -774,8 +1074,8 @@ mod tests {
     #[test]
     fn parse_modulo() {
         let stmts = parse("5 % 2").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(Expr::Binary { op, .. }) => {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(Expr::Binary { op, .. }) => {
                 assert_eq!(op, &crate::ast::BinOp::Mod);
             }
             other => panic!("expected Binary Mod, got {:?}", other),
@@ -785,8 +1085,8 @@ mod tests {
     #[test]
     fn parse_struct_def() {
         let stmts = parse("struct Point {\n    x: Int,\n    y: Int\n}").unwrap();
-        match &stmts[0] {
-            Stmt::StructDef(sd) => {
+        match &stmts[0].kind {
+            StmtKind::StructDef(sd) => {
                 assert_eq!(sd.name, "Point");
                 assert_eq!(sd.fields.len(), 2);
                 assert_eq!(sd.fields[0].0, "x");
@@ -797,10 +1097,342 @@ mod tests {
     }
 
     #[test]
+    fn parse_impl_block() {
+        let src = "impl Point {\n    fn dist(self) -> Int {\n        return self.x\n    }\n    fn add(self, other) {\n        return self\n    }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::ImplBlock { struct_name, methods } => {
+                assert_eq!(struct_name, "Point");
+                assert_eq!(methods.len(), 2);
+                assert_eq!(methods[0].name, "dist");
+                assert_eq!(methods[0].params[0].0, "self");
+                assert_eq!(methods[1].name, "add");
+                assert_eq!(methods[1].params.len(), 2);
+            }
+            other => panic!("expected ImplBlock, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_generic_fn() {
+        let stmts = parse("fn identity<T>(x: T) -> T {\n    return x\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
+                assert_eq!(fd.type_params, vec!["T".to_string()]);
+                assert_eq!(fd.params[0].1, Some(TypeAnn::Name("T".into())));
+            }
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_generic_fn_multiple_type_params() {
+        let stmts = parse("fn pair<A, B>(a: A, b: B) {\n    return a\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
+                assert_eq!(fd.type_params, vec!["A".to_string(), "B".to_string()]);
+            }
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_non_generic_fn_has_empty_type_params() {
+        let stmts = parse("fn f(x) {\n    return x\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => assert!(fd.type_params.is_empty()),
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_generic_struct() {
+        let stmts = parse("struct Box<T> {\n    value: T\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::StructDef(sd) => {
+                assert_eq!(sd.type_params, vec!["T".to_string()]);
+                assert_eq!(sd.fields[0].1, Some(TypeAnn::Name("T".into())));
+            }
+            other => panic!("expected StructDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_empty_impl_block() {
+        let stmts = parse("impl Point {\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::ImplBlock { struct_name, methods } => {
+                assert_eq!(struct_name, "Point");
+                assert!(methods.is_empty());
+            }
+            other => panic!("expected ImplBlock, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_method_call() {
+        let stmts = parse("let d = p.dist()").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::MethodCall { receiver, method, args } => {
+                    assert!(matches!(receiver.as_ref(), Expr::Ident(n) if n == "p"));
+                    assert_eq!(method, "dist");
+                    assert!(args.is_empty());
+                }
+                other => panic!("expected MethodCall, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_method_call_with_args() {
+        let stmts = parse("p.add(q, 1)").unwrap();
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(Expr::MethodCall { method, args, .. }) => {
+                assert_eq!(method, "add");
+                assert_eq!(args.len(), 2);
+            }
+            other => panic!("expected MethodCall, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_method_call_is_not_confused_with_field_access() {
+        let stmts = parse("let x = p.field").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => {
+                assert!(matches!(value, Expr::FieldAccess { .. }));
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_lambda() {
+        let stmts = parse("let f = fn(x, y) {\n    return x + y\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::Lambda { params, body } => {
+                    assert_eq!(params, &vec!["x".to_string(), "y".to_string()]);
+                    assert_eq!(body.len(), 1);
+                }
+                other => panic!("expected Lambda, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_lambda_no_params() {
+        let stmts = parse("let f = fn() {\n    return 1\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::Lambda { params, .. } => assert!(params.is_empty()),
+                other => panic!("expected Lambda, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_lambda_rejects_param_type_annotation() {
+        assert!(parse("let f = fn(x: i32) { return x }").is_err());
+    }
+
+    #[test]
+    fn parse_lambda_rejects_return_type_annotation() {
+        assert!(parse("let f = fn(x) -> i32 { return x }").is_err());
+    }
+
+    #[test]
+    fn parse_return_of_named_fn_declaration_is_still_no_value() {
+        // `return` immediately followed by a *named* function declaration
+        // statement is `return` with no value, not an attempt to return a
+        // lambda — see `parse_return`'s `Token::Fn` arm.
+        let src = "fn f() {\n    return\n    fn g() {\n    }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
+                assert_eq!(fd.body.len(), 2);
+                assert!(matches!(&fd.body[0].kind, StmtKind::Return(None)));
+                assert!(matches!(&fd.body[1].kind, StmtKind::Fn(_)));
+            }
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_return_of_lambda() {
+        let stmts = parse("fn f() {\n    return fn(x) {\n        return x\n    }\n}").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => match &fd.body[0].kind {
+                StmtKind::Return(Some(Expr::Lambda { .. })) => {}
+                other => panic!("expected Return(Some(Lambda)), got {:?}", other),
+            },
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_enum_def() {
+        let src = "enum Shape {\n    Circle(Int),\n    Rect(Int, Int),\n    Point\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::EnumDef { name, variants } => {
+                assert_eq!(name, "Shape");
+                assert_eq!(variants.len(), 3);
+                assert_eq!(variants[0].0, "Circle");
+                assert_eq!(variants[0].1, vec![TypeAnn::Name("Int".into())]);
+                assert_eq!(variants[1].0, "Rect");
+                assert_eq!(variants[1].1.len(), 2);
+                assert_eq!(variants[2].0, "Point");
+                assert!(variants[2].1.is_empty());
+            }
+            other => panic!("expected EnumDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_enum_construction() {
+        let stmts = parse("let c = Shape::Circle(5)").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::EnumInit { enum_name, variant, args } => {
+                    assert_eq!(enum_name, "Shape");
+                    assert_eq!(variant, "Circle");
+                    assert_eq!(args.len(), 1);
+                }
+                other => panic!("expected EnumInit, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_enum_construction_no_args() {
+        let stmts = parse("let p = Shape::Point()").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::EnumInit { variant, args, .. } => {
+                    assert_eq!(variant, "Point");
+                    assert!(args.is_empty());
+                }
+                other => panic!("expected EnumInit, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_qualified_struct_construction() {
+        // `alias::Name(field: value)` — named fields disambiguate this
+        // from `alias::Variant(args)` enum construction at parse time; see
+        // `Parser::is_struct_init_field_list`.
+        let stmts = parse("let c = shapes::Circle(r: 5)").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::StructInit { name, fields } => {
+                    assert_eq!(name, "shapes::Circle");
+                    assert_eq!(fields.len(), 1);
+                    assert_eq!(fields[0].0, "r");
+                }
+                other => panic!("expected StructInit, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_qualified_call_parses_as_enum_init_pending_resolution() {
+        // Positional args are ambiguous between an enum-variant
+        // construction and a qualified function call until typecheck knows
+        // both the enum and import-alias namespaces — see
+        // `typecheck::check_expr`'s `Expr::EnumInit` arm.
+        let stmts = parse("let x = shapes::helper(1, 2)").unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::EnumInit { enum_name, variant, args } => {
+                    assert_eq!(enum_name, "shapes");
+                    assert_eq!(variant, "helper");
+                    assert_eq!(args.len(), 2);
+                }
+                other => panic!("expected EnumInit, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_match_with_variant_and_wildcard() {
+        let src = "let a = match s {\n    Circle(r) => r,\n    _ => 0\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::Match { scrutinee, arms } => {
+                    assert!(matches!(scrutinee.as_ref(), Expr::Ident(n) if n == "s"));
+                    assert_eq!(arms.len(), 2);
+                    match &arms[0].0 {
+                        Pattern::EnumVariant { variant, bindings } => {
+                            assert_eq!(variant, "Circle");
+                            assert_eq!(bindings, &vec!["r".to_string()]);
+                        }
+                        other => panic!("expected EnumVariant pattern, got {:?}", other),
+                    }
+                    assert!(matches!(arms[1].0, Pattern::Wildcard));
+                }
+                other => panic!("expected Match, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_match_with_qualified_variant_pattern() {
+        let src = "let a = match s {\n    Shape::Circle(r) => r,\n    Shape::Point => 0\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::Match { arms, .. } => {
+                    match &arms[0].0 {
+                        Pattern::EnumVariant { variant, .. } => assert_eq!(variant, "Circle"),
+                        other => panic!("expected EnumVariant, got {:?}", other),
+                    }
+                    match &arms[1].0 {
+                        Pattern::EnumVariant { variant, bindings } => {
+                            assert_eq!(variant, "Point");
+                            assert!(bindings.is_empty());
+                        }
+                        other => panic!("expected EnumVariant, got {:?}", other),
+                    }
+                }
+                other => panic!("expected Match, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_match_with_literal_and_binding_patterns() {
+        let src = "let a = match n {\n    0 => \"zero\",\n    x => \"many\"\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
+                Expr::Match { arms, .. } => {
+                    assert!(matches!(arms[0].0, Pattern::Literal(Literal::Int(0))));
+                    assert!(matches!(&arms[1].0, Pattern::Binding(n) if n == "x"));
+                }
+                other => panic!("expected Match, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn parse_struct_init() {
         let stmts = parse("let p = Point(x: 1, y: 2)").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::StructInit { name, fields } => {
                     assert_eq!(name, "Point");
                     assert_eq!(fields.len(), 2);
@@ -816,8 +1448,8 @@ mod tests {
     #[test]
     fn parse_field_access() {
         let stmts = parse("let x = p.x").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::FieldAccess { target, field } => {
                     assert!(matches!(target.as_ref(), Expr::Ident(n) if n == "p"));
                     assert_eq!(field, "x");
@@ -831,8 +1463,8 @@ mod tests {
     #[test]
     fn parse_chained_field_access() {
         let stmts = parse("let x = a.b.c").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::FieldAccess { target, field } => {
                     assert_eq!(field, "c");
                     assert!(matches!(target.as_ref(), Expr::FieldAccess { field, .. } if field == "b"));
@@ -846,8 +1478,8 @@ mod tests {
     #[test]
     fn parse_plain_call_is_not_confused_with_struct_init() {
         let stmts = parse("f(1, 2)").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(Expr::Call { args, .. }) => {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(Expr::Call { args, .. }) => {
                 assert_eq!(args.len(), 2);
             }
             other => panic!("expected Call, got {:?}", other),
@@ -857,10 +1489,30 @@ mod tests {
     #[test]
     fn parse_import() {
         let stmts = parse(r#"import "utils.ox""#).unwrap();
-        match &stmts[0] {
-            Stmt::Import(path) => assert_eq!(path, "utils.ox"),
+        match &stmts[0].kind {
+            StmtKind::Import { path, alias } => {
+                assert_eq!(path, "utils.ox");
+                assert!(alias.is_none());
+            }
             other => panic!("expected Import, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_import_with_alias() {
+        let stmts = parse(r#"import "shapes.ox" as shapes"#).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Import { path, alias } => {
+                assert_eq!(path, "shapes.ox");
+                assert_eq!(alias.as_deref(), Some("shapes"));
+            }
+            other => panic!("expected Import, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_import_alias_requires_identifier() {
+        assert!(parse(r#"import "shapes.ox" as "oops""#).is_err());
     }
 
     #[test]
@@ -871,8 +1523,8 @@ mod tests {
     #[test]
     fn parse_expr_stmt_call() {
         let stmts = parse("print(1 + 2)").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(expr) => match expr {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(expr) => match expr {
                 Expr::Call { callee, args } => {
                     assert_eq!(args.len(), 1);
                     match &args[0] {
@@ -893,8 +1545,8 @@ mod tests {
     #[test]
     fn parse_binary_precedence() {
         let stmts = parse("1 + 2 * 3").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(expr) => match expr {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(expr) => match expr {
                 Expr::Binary { op, lhs, rhs } => {
                     assert_eq!(op, &crate::ast::BinOp::Add);
                     assert!(matches!(lhs.as_ref(), Expr::Literal(Literal::Int(1))));
@@ -916,8 +1568,8 @@ mod tests {
     #[test]
     fn parse_unary_minus() {
         let stmts = parse("let x = -5").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::Unary { op, expr } => {
                     assert_eq!(op, &crate::ast::UnOp::Neg);
                     assert!(matches!(expr.as_ref(), Expr::Literal(Literal::Int(5))));
@@ -932,8 +1584,8 @@ mod tests {
     fn parse_logical_precedence() {
         // `a || b && c` should group as `a || (b && c)`.
         let stmts = parse("a || b && c").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
                 assert_eq!(op, &crate::ast::BinOp::Or);
                 assert!(matches!(lhs.as_ref(), Expr::Ident(n) if n == "a"));
                 match rhs.as_ref() {
@@ -951,8 +1603,8 @@ mod tests {
     fn parse_not_binds_tighter_than_and() {
         // `!a && b` should parse as `(!a) && b`, not `!(a && b)`.
         let stmts = parse("!a && b").unwrap();
-        match &stmts[0] {
-            Stmt::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
+        match &stmts[0].kind {
+            StmtKind::ExprStmt(Expr::Binary { op, lhs, rhs }) => {
                 assert_eq!(op, &crate::ast::BinOp::And);
                 match lhs.as_ref() {
                     Expr::Unary { op: crate::ast::UnOp::Not, expr } => {
@@ -969,8 +1621,8 @@ mod tests {
     #[test]
     fn parse_index() {
         let stmts = parse("let x = xs[0]").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::Index { target, index } => {
                     assert!(matches!(target.as_ref(), Expr::Ident(n) if n == "xs"));
                     assert!(matches!(index.as_ref(), Expr::Literal(Literal::Int(0))));
@@ -984,8 +1636,8 @@ mod tests {
     #[test]
     fn parse_nested_index() {
         let stmts = parse("let x = xs[0][1]").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::Index { target, .. } => {
                     assert!(matches!(target.as_ref(), Expr::Index { .. }));
                 }
@@ -1003,8 +1655,8 @@ mod tests {
     #[test]
     fn parse_list() {
         let stmts = parse("let xs = [1, 2, 3]").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::List(items) => {
                     assert_eq!(items.len(), 3);
                     assert!(matches!(&items[0], Expr::Literal(Literal::Int(1))));
@@ -1019,8 +1671,8 @@ mod tests {
     fn parse_empty_block() {
         let src = "fn f() {\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::Fn(fd) => assert!(fd.body.is_empty()),
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => assert!(fd.body.is_empty()),
             other => panic!("expected Fn, got {:?}", other),
         }
     }
@@ -1029,9 +1681,9 @@ mod tests {
     fn parse_return_none() {
         let src = "fn f() {\n    return\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::Fn(fd) => match &fd.body[0] {
-                Stmt::Return(None) => {}
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => match &fd.body[0].kind {
+                StmtKind::Return(None) => {}
                 other => panic!("expected Return(None), got {:?}", other),
             },
             other => panic!("expected Fn, got {:?}", other),
@@ -1042,12 +1694,12 @@ mod tests {
     fn parse_else_if() {
         let src = "if false {\n    let a = 1\n} else if true {\n    let a = 2\n}";
         let stmts = parse(src).unwrap();
-        match &stmts[0] {
-            Stmt::If { else_block, .. } => {
+        match &stmts[0].kind {
+            StmtKind::If { else_block, .. } => {
                 let else_stmts = else_block.as_ref().unwrap();
                 assert_eq!(else_stmts.len(), 1);
-                match &else_stmts[0] {
-                    Stmt::If { cond, .. } => assert!(matches!(cond, Expr::Literal(Literal::Bool(true)))),
+                match &else_stmts[0].kind {
+                    StmtKind::If { cond, .. } => assert!(matches!(cond, Expr::Literal(Literal::Bool(true)))),
                     other => panic!("expected inner If, got {:?}", other),
                 }
             }
@@ -1058,8 +1710,8 @@ mod tests {
     #[test]
     fn parse_float_expr() {
         let stmts = parse("let x = 1.5 + 2.0").unwrap();
-        match &stmts[0] {
-            Stmt::Let { value, .. } => match value {
+        match &stmts[0].kind {
+            StmtKind::Let { value, .. } => match value {
                 Expr::Binary { lhs, rhs, .. } => {
                     assert!(matches!(lhs.as_ref(), Expr::Literal(Literal::Float(1.5))));
                     assert!(matches!(rhs.as_ref(), Expr::Literal(Literal::Float(2.0))));

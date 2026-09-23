@@ -2,6 +2,21 @@
 // v1 AST — the data model the parser produces and the transpiler consumes.
 // Extend as the language grows.
 
+/// A 1-based (line, col) source location, reusing the lexer's existing
+/// position tracking. `Span::default()` (line 0) means "unknown" — e.g. a
+/// `Stmt` parsed without `Parser::new_with_positions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl Span {
+    pub fn is_known(&self) -> bool {
+        self.line != 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeAnn {
     // A static type annotation as written by the user.
@@ -55,6 +70,61 @@ pub enum Expr {
         name: String,
         fields: Vec<(String, Expr)>,
     },
+    /// `receiver.method(args)` — static dispatch resolved by typecheck to a
+    /// declared `impl` method; see `StmtKind::ImplBlock`.
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    /// `fn(params) { body }` — a lambda literal with by-value capture of
+    /// enclosing variables. Always fully dynamic: unlike `FunctionDef`,
+    /// params carry no type annotation (the parser rejects one), so there's
+    /// no `Option<TypeAnn>` here to stay unused.
+    Lambda {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    /// `EnumName::Variant(args)` construction.
+    EnumInit {
+        enum_name: String,
+        variant: String,
+        args: Vec<Expr>,
+    },
+    /// `match scrutinee { pattern => expr, ... }`. Each arm's body is a
+    /// single expression (not a statement block) — there's no block-expr
+    /// form in this AST, so a multi-statement arm isn't expressible; the
+    /// common "match with a side-effecting single call per arm" idiom still
+    /// works since any `Expr` (including a `Call`) can be an arm's body,
+    /// and a `match` used for effect is itself just an ordinary
+    /// `StmtKind::ExprStmt`.
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<(Pattern, Expr)>,
+    },
+}
+
+/// A `match` arm's left-hand side. No nested/struct-style payload patterns
+/// in v1 — a variant pattern's bindings are always simple names, one per
+/// declared payload position (see `StmtKind::EnumDef`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// `EnumName::Variant(a, b)` or the unqualified `Variant(a, b)` —
+    /// `bindings` must match the variant's declared payload arity. A
+    /// zero-payload variant is still written with empty parens
+    /// (`Variant()`) to keep this unambiguous with `Binding` below.
+    EnumVariant {
+        variant: String,
+        bindings: Vec<String>,
+    },
+    Literal(Literal),
+    /// `_` — matches anything, binds nothing.
+    Wildcard,
+    /// A bare identifier with no following `(` — matches anything and
+    /// binds the whole scrutinee value under that name. Also how a
+    /// zero-payload variant would be *mistaken* for a catch-all if written
+    /// without parens, which is exactly why `EnumVariant` requires them.
+    Binding(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,26 +150,46 @@ pub enum UnOp {
     Not,
 }
 
-/// `struct Name { field: Type, ... }`. The transpiler doesn't need this to
-/// emit a construction expression (which names its own fields directly),
-/// but `typecheck` uses it to catch a construction with a missing, extra,
-/// or typo'd field name.
+/// `struct Name { field: Type, ... }`, or `struct Name<T, ...> { ... }` —
+/// `type_params` is empty for a non-generic struct. The transpiler doesn't
+/// need this to emit a construction expression (which names its own fields
+/// directly), but `typecheck` uses it to catch a construction with a
+/// missing, extra, or typo'd field name, and (when `type_params` isn't
+/// empty) an inconsistent generic-field usage — see
+/// `typecheck::check_generic_consistency`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<(String, Option<TypeAnn>)>,
 }
 
+/// `fn name(...) { ... }`, or `fn name<T, ...>(...) { ... }` — `type_params`
+/// is empty for a non-generic function. A type param is otherwise an
+/// ordinary `TypeAnn::Name` wherever it's used as a param/return
+/// annotation: it's leniency purely at the `typecheck` level (see
+/// `typecheck::check_generic_consistency`), never a distinct Rust type —
+/// `rust_type_for`'s existing "unrecognized name" fallback already treats
+/// it as dynamic, same as a struct type name, so the transpiler needs no
+/// changes to support this.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<(String, Option<TypeAnn>)>,
     pub return_type: Option<TypeAnn>,
     pub body: Vec<Stmt>,
 }
 
+/// A statement paired with the source location it starts at — see `Span`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Stmt {
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
     Let {
         name: String,
         ty: Option<TypeAnn>,
@@ -129,12 +219,32 @@ pub enum Stmt {
     Break,
     Continue,
     StructDef(StructDef),
-    /// `import "path.ox"` — resolved by `pipeline::compile_file` via
+    /// `enum Name { Variant(Type, ...), ... }` — tuple-style payloads only
+    /// (no struct-style `Variant { field: Type }` payload in v1).
+    EnumDef {
+        name: String,
+        variants: Vec<(String, Vec<TypeAnn>)>,
+    },
+    /// `impl StructName { fn method(self, ...) { ... } }` — static dispatch
+    /// only (see `Expr::MethodCall`); each method transpiles to a free
+    /// function named `{StructName}_{method}`.
+    ImplBlock {
+        struct_name: String,
+        methods: Vec<FunctionDef>,
+    },
+    /// `import "path.ox"` (`alias: None`) or `import "path.ox" as name`
+    /// (`alias: Some("name")`) — resolved by `pipeline::compile_file` via
     /// textual inclusion (the imported file's top-level statements are
-    /// spliced in) before typecheck/transpile ever run. A raw `Stmt::Import`
-    /// reaching either of those means it was never resolved — e.g. because
-    /// compilation went through the file-path-less `pipeline::compile`,
-    /// which can't resolve a relative path.
-    Import(String),
+    /// spliced in) before typecheck/transpile ever run. A raw
+    /// `StmtKind::Import` reaching either of those means it was never
+    /// resolved — e.g. because compilation went through the
+    /// file-path-less `pipeline::compile`, which can't resolve a relative
+    /// path. An aliased import's declarations are qualified with
+    /// `{alias}::` instead of splicing flatly into the shared namespace —
+    /// see `pipeline::qualify_stmts`.
+    Import {
+        path: String,
+        alias: Option<String>,
+    },
     ExprStmt(Expr),
 }

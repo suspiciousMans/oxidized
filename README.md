@@ -139,6 +139,68 @@ declaration (missing or unrecognized fields are caught before `rustc` runs),
 but there's no per-file namespacing — struct (and function) names share one
 flat global scope.
 
+#### Methods
+
+```
+impl Point {
+    fn dist(self) -> Int {
+        return self.x * self.x + self.y * self.y
+    }
+
+    fn add(self, other: Point) -> Point {
+        return Point(x: self.x + other.x, y: self.y + other.y)
+    }
+}
+
+fn main() {
+    let p = Point(x: 3, y: 4)
+    print(p.dist())          # 25
+}
+```
+
+A method's first parameter is conventionally named `self` (not a keyword —
+just a naming convention the checker and transpiler both recognize) and
+takes no type annotation. `receiver.method(args)` is resolved by static
+dispatch at compile time: the checker has to know the receiver's struct
+type statically (from a `let`/param binding or a direct construction
+expression) to find its `impl` block, and hard-errors otherwise — calling a
+method on, say, a struct returned from a function with no declared return
+type is a checker error today, not a runtime dispatch. There's no dynamic
+dispatch, no trait-like interface, and no method that isn't declared inside
+some `impl StructName { ... }` block.
+
+#### Generics
+
+```
+fn identity<T>(x: T) -> T {
+    return x
+}
+
+struct Box<T> {
+    value: T
+}
+
+fn main() {
+    print(identity(5))       # 5
+    print(identity("hi"))    # hi
+    let b = Box(value: 42)
+    print(b.value)           # 42
+}
+```
+
+A type parameter (`<T, ...>` after a `fn`/`struct` name) is leniency purely
+at the checker level, not a real static Rust generic: `T` is just an
+ordinary type annotation that happens to name a type parameter instead of a
+primitive or a struct, and the transpiler already treats any such
+unrecognized name as fully dynamic — same as a struct type — so a generic
+function or struct compiles to exactly the same `DynamicValue`-based code
+it would without the `<T>`. What the checker *does* enforce is
+consistency: within one call or one struct construction, every argument
+position sharing the same type parameter must resolve to the same type
+(`pair_first<T>(a: T, b: T)` called as `pair_first(1, "two")` is a
+checker error), but there's no unification across separate calls — this
+is deliberately lightweight, not a full generics/inference system.
+
 ### Functions as values
 
 A function with **no type annotations** on any parameter or its return type
@@ -161,12 +223,112 @@ fn main() {
 }
 ```
 
-This is higher-order functions (passing already-declared functions around),
-**not** closures — there's no anonymous function-literal syntax, so nothing
-captures variables from an enclosing scope. Trying to use a *statically
-typed* function this way (e.g. one with `-> i32`) is a typecheck error,
-since a runtime function value needs a uniform calling convention that a
-concretely-typed Rust function doesn't have.
+This is higher-order functions (passing already-declared functions around).
+Trying to use a *statically typed* function this way (e.g. one with
+`-> i32`) is a typecheck error, since a runtime function value needs a
+uniform calling convention that a concretely-typed Rust function doesn't
+have.
+
+### Closures
+
+```
+fn main() {
+    let y = 10
+    let addY = fn(x) {
+        return x + y
+    }
+    print(addY(5))    # 15
+    y = 999
+    print(addY(5))    # 15 — addY already captured y's value, unaffected by the mutation above
+
+    let make_adder = fn(a) {
+        return fn(b) {
+            return a + b
+        }
+    }
+    let add5 = make_adder(5)
+    print(add5(2))    # 7
+}
+```
+
+`fn(params) { body }` is a lambda literal — an anonymous, unnamed function
+value, valid only in expression position (a statement starting with `fn` is
+always a named function declaration). Unlike a named function's parameters,
+a lambda's parameters (and its return) can never carry a type annotation —
+a lambda is always fully dynamic. A lambda captures every enclosing-scope
+variable it references **by value**, at the point the lambda literal is
+evaluated: the capture is an independent clone from that moment on, so a
+later mutation of the original variable (as with `y` above) never affects
+an already-created closure, and closures can nest, with an inner lambda
+transitively capturing whatever it needs from an outer one (`make_adder`
+above). A lambda parameter shadows an outer variable of the same name
+rather than capturing it.
+
+Because oxidized's closures capture by value rather than by shared mutable
+reference, a lambda can **read** a captured variable but can never
+**assign** to one — `y = y + 1` inside a lambda body, where `y` comes from
+the enclosing scope, is a typecheck error, not a runtime bug: capturing by
+value gives the closure its own independent copy with no way to write back
+to (or even see) an original that lives across multiple calls to the same
+closure. Reassigning a lambda's *own* parameter or a variable it declares
+itself with `let` is unaffected by this — only assigning to something it
+captured from outside is rejected.
+
+### Enums and pattern matching
+
+```
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Point
+}
+
+fn area(s) {
+    return match s {
+        Circle(r) => r * r * 3,     # 3 as a stand-in for pi
+        Rect(w, h) => w * h,
+        Point() => 0
+    }
+}
+
+fn main() {
+    let c = Shape::Circle(5)
+    print(area(c))    # 75
+    print(c)           # Circle(5)
+}
+```
+
+An `enum` declares a fixed set of variants, each with an optional
+tuple-style payload (`Circle(Int)`) or none (`Point`) — there's no
+struct-style `Variant { field: Type }` payload. A variant is constructed as
+`EnumName::Variant(args)`, always with parentheses even for a
+no-payload variant (`Shape::Point()`), for the same reason struct
+construction always uses `()`: keeping construction syntax uniform and
+unambiguous.
+
+`match` is an **expression** (its arms are single expressions, not
+statement blocks — `match` for its side effects still works via a single
+call per arm, e.g. `match s { A => log(1), B => log(2) }`), evaluated
+against a scrutinee expression. A pattern is one of:
+
+- `EnumName::Variant(a, b)` or the unqualified `Variant(a, b)` — matches
+  that variant and binds its payload positionally; a no-payload variant's
+  pattern still needs explicit empty parens (`Point()`), which is what
+  disambiguates it from...
+- a bare name with no parens (`x`), which always matches and binds the
+  *whole* scrutinee value under that name — a catch-all, not a
+  zero-payload variant pattern;
+- `_`, which always matches and binds nothing;
+- a literal (`0`, `"str"`, `true`), which matches on equality — useful for
+  matching a plain `Int`/`String`/`Bool` scrutinee rather than an enum one.
+
+When the scrutinee's enum type is statically known (from a `let`/param
+binding or a direct `EnumName::Variant(...)` construction), the checker
+requires the arms to be **exhaustive**: every declared variant must be
+covered, unless some arm uses `_` or a bare-name catch-all. A match on a
+scrutinee whose type isn't statically known skips this check entirely,
+consistent with every other check in this language never flagging a value
+of unknown type.
 
 ### Modules
 
@@ -194,12 +356,46 @@ import cycles terminate rather than looping forever. This only works through
 `oxidized run`/`check`/`build` on a real file — imports can't be resolved
 without a file path to resolve them relative to.
 
+There's no per-file namespacing by default — two imported files (or the
+same file twice, indirectly) that both declare a function or struct named
+`helper` are rejected with a "duplicate top-level name" error naming both
+files, rather than silently colliding. Namespacing is opt-in via an alias:
+
+```
+# main.ox
+import "shapes.ox" as shapes
+
+fn main() {
+    let c = shapes::Circle(r: 5)   # qualified struct construction
+    print(shapes::area(c))          # qualified function call
+    print(c.area())                 # methods still work — see "Methods"
+}
+```
+
+`import "path" as alias` moves everything that file declares (functions,
+structs, enums, and their methods) into its own `alias::` namespace instead
+of the shared flat one a plain `import` still uses — so an aliased file's
+declarations can freely reuse names that also exist elsewhere in the
+program (including the importer's own), without needing the "duplicate
+top-level name" check above at all. A reference to something declared in
+an aliased file must be written qualified (`alias::Name`); an unaliased
+`import` of the same file keeps working exactly as it does today. Reusing
+the same alias for two *different* files is itself rejected, the same way
+a flat name collision is.
+
 ### Builtins
 
 `print(...)` (variadic, space-joins its arguments), `assert(cond[, msg])`,
 `range(a, b)` (returns a `List` of `Int`s from `a` up to, not including, `b`),
 `len(x)`, `push(list, val)`, `slice(x, start, end)` — the last three work on
 both `List` and `String` except `push`, which is list-only.
+
+`len`/`push`/`slice` also generalize to any struct that declares its own
+same-named method: `len(s)` (or `s.len()`) calls `s`'s own `len` method
+instead of the `List`/`String` builtin whenever `s`'s struct type is known
+statically and it declares one — this is the only "collection protocol"
+oxidized has; there's no separate trait/interface mechanism, just a struct
+opting in by naming a method `len`, `push`, or `slice`.
 
 ### Comments
 
@@ -225,13 +421,23 @@ a failed run left stale generated files behind.
 
 ## Known limitations
 
-- No closures with variable capture — only named-function references (see
-  "Functions as values" above).
-- No struct methods, generics, enums, or pattern matching.
-- Imports are flat text-inclusion with no per-file namespacing; two imported
-  files defining the same name collide exactly as if pasted together by
-  hand.
-- `push`/`slice` are list/string-only; there's no general collection
-  protocol.
-- Diagnostics have source locations for lex/parse errors but not (yet) for
-  typecheck errors.
+- Closures (see "Closures" above) capture by value only and can never
+  mutate a captured variable — only their own params/local `let`s.
+  There's no immediately-invoked lambda syntax (`(fn(x) {...})(5)`) either.
+- Struct methods use static dispatch only, and only work when the
+  receiver's struct type is statically known (see "Methods" above).
+- Enums (see "Enums and pattern matching" above) support only tuple-style
+  payloads, no struct-style `Variant { field: Type }` payload; a pattern's
+  bindings are always plain names, no nested/sub-patterns; and a `match`
+  arm's body is a single expression, not a statement block.
+- Imports are flat text-inclusion by default, with per-file namespacing
+  available opt-in via `import ... as alias` (see "Modules" above) — an
+  unaliased import still just detects a colliding name rather than
+  resolving it.
+- Generics (see "Generics" above) are checker-level leniency, not real
+  static Rust generics — there's no cross-call unification, no bounds/
+  constraints on a type parameter, and no generic `impl` methods.
+- The "collection protocol" (see "Builtins" above) is just three builtins
+  (`len`/`push`/`slice`) special-cased to also check for a same-named
+  struct method — there's no way for a struct to opt into any other
+  builtin or operator this way.

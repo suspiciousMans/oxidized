@@ -3,12 +3,12 @@
 // and the end-to-end tests (tests/integration.rs), so the two don't drift
 // by hand-rolling their own copies of the rustc-invocation step.
 
-use crate::ast::Stmt;
+use crate::ast::{Expr, FunctionDef, Stmt, StmtKind, TypeAnn};
 use crate::lexer::tokenize_with_spans;
 use crate::parser::Parser;
 use crate::transpiler::transpile;
 use crate::typecheck;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
@@ -39,7 +39,7 @@ fn check_program(program: &[Stmt]) -> Result<(), String> {
 ///
 /// `import` is not supported here — there's no file path to resolve a
 /// relative import against — and is reported as a type error (see
-/// `typecheck::check_stmt`'s `Stmt::Import` arm). Use `compile_file` /
+/// `typecheck::check_stmt`'s `StmtKind::Import` arm). Use `compile_file` /
 /// `check_file` for source that uses `import`.
 fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
     let program = parse_source(source)?;
@@ -62,18 +62,39 @@ pub fn check_only(source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The top-level name a spliced-in statement introduces into the flat
+/// global scope, for `parse_file_with_imports`'s collision check — `None`
+/// for statement kinds that don't declare a name (imports are already
+/// resolved away by the time this runs; a stray top-level expression/let
+/// isn't a "declaration" collisions matter for).
+fn top_level_name(stmt: &Stmt) -> Option<&str> {
+    match &stmt.kind {
+        StmtKind::Fn(fd) => Some(fd.name.as_str()),
+        StmtKind::StructDef(sd) => Some(sd.name.as_str()),
+        StmtKind::EnumDef { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 /// Parses `path` and recursively splices in every `import`ed file's
 /// top-level statements (textual inclusion, like C's `#include`), resolving
 /// each import relative to the directory of the file that imports it.
 /// `visited` holds canonicalized paths already imported anywhere in the
 /// graph, so a diamond import is only included once and a cycle can't
-/// recurse forever.
-///
-/// This is a flat model: imported declarations land in the same global
-/// scope as everything else, with no per-file namespacing — two imported
-/// files defining the same function/struct name will collide, just as they
-/// would if pasted into one file by hand.
-fn parse_file_with_imports(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Vec<Stmt>, String> {
+/// recurse forever. `seen_names` holds every top-level function/struct/enum
+/// name spliced in so far (flatly — not through an `as`-aliased import),
+/// mapped to the file that defined it, so two files (or the same file,
+/// redefining something) that both declare `foo` are caught here instead of
+/// silently colliding — this is detection only, not namespacing: both names
+/// still land in the same flat scope. `seen_aliases` holds every `as` alias
+/// used so far, mapped to the file it names, so reusing the same alias for
+/// two different files is caught the same way a flat name collision is.
+fn parse_file_with_imports(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    seen_names: &mut HashMap<String, PathBuf>,
+    seen_aliases: &mut HashMap<String, PathBuf>,
+) -> Result<Vec<Stmt>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
     let program = parse_source(&source).map_err(|e| format!("{} — in {}", e, path.display()))?;
@@ -81,21 +102,206 @@ fn parse_file_with_imports(path: &Path, visited: &mut HashSet<PathBuf>) -> Resul
 
     let mut resolved = Vec::new();
     for stmt in program {
-        match stmt {
-            Stmt::Import(import_path) => {
-                let target = dir.join(&import_path);
-                let canonical = target
-                    .canonicalize()
-                    .map_err(|e| format!("cannot resolve import \"{import_path}\" from {}: {e}", path.display()))?;
-                if !visited.insert(canonical) {
-                    continue; // already imported somewhere in this graph
-                }
-                resolved.extend(parse_file_with_imports(&target, visited)?);
+        if let StmtKind::Import { path: import_path, alias } = &stmt.kind {
+            let target = dir.join(import_path);
+            let canonical = target
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve import \"{import_path}\" from {}: {e}", path.display()))?;
+            if !visited.insert(canonical) {
+                continue; // already imported somewhere in this graph
             }
-            other => resolved.push(other),
+            // An aliased import's own subtree gets an isolated `seen_names`
+            // — its declarations (and anything it transitively imports
+            // unaliased) are about to be namespaced under `alias` instead
+            // of joining the shared flat namespace, so they must never be
+            // checked against (or pollute) the caller's `seen_names`.
+            let mut imported = match alias {
+                Some(_) => parse_file_with_imports(&target, visited, &mut HashMap::new(), seen_aliases)?,
+                None => parse_file_with_imports(&target, visited, seen_names, seen_aliases)?,
+            };
+            if let Some(alias) = alias {
+                if let Some(origin) = seen_aliases.get(alias) {
+                    if origin != &target {
+                        return Err(format!(
+                            "import alias `{alias}` already names {} — cannot also name {}",
+                            origin.display(),
+                            target.display()
+                        ));
+                    }
+                } else {
+                    seen_aliases.insert(alias.clone(), target.clone());
+                }
+                let names: HashSet<String> = imported
+                    .iter()
+                    .filter_map(top_level_name)
+                    .map(str::to_string)
+                    .collect();
+                qualify_stmts(&mut imported, alias, &names);
+            }
+            resolved.extend(imported);
+            continue;
         }
+        if let Some(name) = top_level_name(&stmt) {
+            if let Some(origin) = seen_names.get(name) {
+                return Err(format!(
+                    "duplicate top-level name `{name}` defined in both {} and {}",
+                    origin.display(),
+                    path.display()
+                ));
+            }
+            seen_names.insert(name.to_string(), path.to_path_buf());
+        }
+        resolved.push(stmt);
     }
     Ok(resolved)
+}
+
+/// Rewrites every reference to one of `names` (a top-level function/
+/// struct/enum name declared in the file these statements came from) to
+/// `{alias}::{name}`, so an `import "x.ox" as {alias}` import's
+/// declarations live in their own namespace instead of the shared flat one
+/// an unaliased `import` still uses (see `top_level_name`'s collision
+/// check above). Declarations, values used as values, calls,
+/// constructions, and type annotations are all rewritten; a local
+/// variable/parameter name is never touched, since typecheck resolves
+/// those from a completely different namespace and `names` only ever holds
+/// top-level declarations.
+fn qualify_stmts(stmts: &mut [Stmt], alias: &str, names: &HashSet<String>) {
+    for stmt in stmts {
+        qualify_stmt(stmt, alias, names);
+    }
+}
+
+fn qualify_name(name: &mut String, alias: &str, names: &HashSet<String>) {
+    if names.contains(name) {
+        *name = format!("{alias}::{name}");
+    }
+}
+
+fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
+    let TypeAnn::Name(n) = ty;
+    qualify_name(n, alias, names);
+}
+
+fn qualify_fn(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
+    qualify_name(&mut fd.name, alias, names);
+    for (_, ty) in &mut fd.params {
+        if let Some(t) = ty {
+            qualify_type_ann(t, alias, names);
+        }
+    }
+    if let Some(t) = &mut fd.return_type {
+        qualify_type_ann(t, alias, names);
+    }
+    qualify_stmts(&mut fd.body, alias, names);
+}
+
+fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
+    match expr {
+        Expr::Literal(_) => {}
+        Expr::Ident(name) => qualify_name(name, alias, names),
+        Expr::Unary { expr, .. } => qualify_expr(expr, alias, names),
+        Expr::Binary { lhs, rhs, .. } => {
+            qualify_expr(lhs, alias, names);
+            qualify_expr(rhs, alias, names);
+        }
+        Expr::Call { callee, args } => {
+            qualify_expr(callee, alias, names);
+            for a in args {
+                qualify_expr(a, alias, names);
+            }
+        }
+        Expr::List(items) => {
+            for i in items {
+                qualify_expr(i, alias, names);
+            }
+        }
+        Expr::Index { target, index } => {
+            qualify_expr(target, alias, names);
+            qualify_expr(index, alias, names);
+        }
+        Expr::FieldAccess { target, .. } => qualify_expr(target, alias, names),
+        Expr::StructInit { name, fields } => {
+            qualify_name(name, alias, names);
+            for (_, v) in fields {
+                qualify_expr(v, alias, names);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            qualify_expr(receiver, alias, names);
+            for a in args {
+                qualify_expr(a, alias, names);
+            }
+        }
+        Expr::Lambda { body, .. } => qualify_stmts(body, alias, names),
+        Expr::EnumInit { enum_name, args, .. } => {
+            qualify_name(enum_name, alias, names);
+            for a in args {
+                qualify_expr(a, alias, names);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            qualify_expr(scrutinee, alias, names);
+            for (_, body) in arms {
+                qualify_expr(body, alias, names);
+            }
+        }
+    }
+}
+
+fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
+    match &mut stmt.kind {
+        StmtKind::Let { ty, value, .. } => {
+            if let Some(t) = ty {
+                qualify_type_ann(t, alias, names);
+            }
+            qualify_expr(value, alias, names);
+        }
+        StmtKind::Assign { value, .. } => qualify_expr(value, alias, names),
+        StmtKind::Fn(fd) => qualify_fn(fd, alias, names),
+        StmtKind::Return(Some(e)) => qualify_expr(e, alias, names),
+        StmtKind::Return(None) => {}
+        StmtKind::If { cond, then_block, else_block } => {
+            qualify_expr(cond, alias, names);
+            qualify_stmts(then_block, alias, names);
+            if let Some(eb) = else_block {
+                qualify_stmts(eb, alias, names);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            qualify_expr(cond, alias, names);
+            qualify_stmts(body, alias, names);
+        }
+        StmtKind::For { iterable, body, .. } => {
+            qualify_expr(iterable, alias, names);
+            qualify_stmts(body, alias, names);
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::StructDef(sd) => {
+            qualify_name(&mut sd.name, alias, names);
+            for (_, ty) in &mut sd.fields {
+                if let Some(t) = ty {
+                    qualify_type_ann(t, alias, names);
+                }
+            }
+        }
+        StmtKind::EnumDef { name, variants } => {
+            qualify_name(name, alias, names);
+            for (_, payload) in variants {
+                for t in payload {
+                    qualify_type_ann(t, alias, names);
+                }
+            }
+        }
+        StmtKind::ImplBlock { struct_name, methods } => {
+            qualify_name(struct_name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::Import { .. } => {}
+        StmtKind::ExprStmt(e) => qualify_expr(e, alias, names),
+    }
 }
 
 /// Like `compile`, but for a real file on disk: resolves `import`
@@ -105,7 +311,7 @@ pub fn compile_file(path: &Path) -> Result<String, String> {
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
-    let program = parse_file_with_imports(path, &mut visited)?;
+    let program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
     check_program(&program)?;
     Ok(transpile(&program))
 }
@@ -116,7 +322,7 @@ pub fn check_file(path: &Path) -> Result<(), String> {
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
-    let program = parse_file_with_imports(path, &mut visited)?;
+    let program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
     check_program(&program)
 }
 

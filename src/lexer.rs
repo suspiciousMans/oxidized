@@ -13,6 +13,10 @@ pub enum Token {
     Break,
     Continue,
     Struct,
+    Impl,
+    Enum,
+    Match,
+    As,
     Import,
     Return,
     Print,
@@ -51,6 +55,8 @@ pub enum Token {
     PipePipe,  // ||
     Bang,      // !
     Dot,       // .
+    ColonColon, // ::
+    FatArrow,  // =>
     // Special
     Eof,
 }
@@ -136,7 +142,18 @@ fn next_token(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         '*' => { *pos += 1; Ok(Token::Star) }
         '/' => { *pos += 1; Ok(Token::Slash) }
         '%' => { *pos += 1; Ok(Token::Percent) }
-        '=' => one_or_two(chars, pos, '=', '=', Token::Eq, Token::Assign),
+        '=' => {
+            if *pos + 1 < chars.len() && chars[*pos + 1] == '=' {
+                *pos += 2;
+                Ok(Token::Eq)
+            } else if *pos + 1 < chars.len() && chars[*pos + 1] == '>' {
+                *pos += 2;
+                Ok(Token::FatArrow)
+            } else {
+                *pos += 1;
+                Ok(Token::Assign)
+            }
+        }
         '!' => one_or_two(chars, pos, '=', '=', Token::Ne, Token::Bang),
         '<' => one_or_two(chars, pos, '=', '=', Token::Le, Token::Lt),
         '>' => one_or_two(chars, pos, '=', '=', Token::Ge, Token::Gt),
@@ -156,7 +173,15 @@ fn next_token(chars: &[char], pos: &mut usize) -> Result<Token, String> {
                 Err(format!("unexpected character '|' at position {}", *pos))
             }
         }
-        ':' => { *pos += 1; Ok(Token::Colon) }
+        ':' => {
+            if *pos + 1 < chars.len() && chars[*pos + 1] == ':' {
+                *pos += 2;
+                Ok(Token::ColonColon)
+            } else {
+                *pos += 1;
+                Ok(Token::Colon)
+            }
+        }
         ',' => { *pos += 1; Ok(Token::Comma) }
         '(' => { *pos += 1; Ok(Token::LParen) }
         ')' => { *pos += 1; Ok(Token::RParen) }
@@ -207,6 +232,10 @@ fn read_ident(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         "break" => Token::Break,
         "continue" => Token::Continue,
         "struct" => Token::Struct,
+        "impl" => Token::Impl,
+        "enum" => Token::Enum,
+        "match" => Token::Match,
+        "as" => Token::As,
         "import" => Token::Import,
         "return" => Token::Return,
         "print" => Token::Print,

@@ -9,7 +9,7 @@
 // as "could be anything" and never flagged. Only genuinely conflicting,
 // statically-known information is reported.
 
-use crate::ast::{Expr, Literal, Stmt};
+use crate::ast::{Expr, Literal, Pattern, Span, Stmt, StmtKind, TypeAnn};
 use crate::transpiler::rust_type_for;
 use std::collections::HashMap;
 
@@ -52,11 +52,39 @@ struct Scope {
     /// name -> Rust type string (as `rust_type_for` would emit it), or
     /// `None` when the variable's type isn't statically known.
     vars: HashMap<String, Option<String>>,
+    /// name -> struct name, for a variable statically known to hold a
+    /// particular struct's value — separate from `vars` because every
+    /// struct value is dynamically typed at the `vars`/`rust_type_for`
+    /// level (`DynamicValue`); this is what lets a `MethodCall` resolve
+    /// which `impl` block a receiver's method belongs to.
+    var_struct_types: HashMap<String, String>,
+    /// name -> enum name, mirroring `var_struct_types` — lets `Expr::Match`
+    /// resolve a scrutinee's enum type for exhaustiveness checking.
+    var_enum_types: HashMap<String, String>,
     /// name -> (param Rust types, return Rust type), mirroring
     /// `transpiler::Ctx::funcs`.
     funcs: HashMap<String, (Vec<String>, String)>,
     /// struct name -> its declared field names, in declaration order.
     structs: HashMap<String, Vec<String>>,
+    /// struct name -> method name -> (param Rust types including `self`,
+    /// return Rust type).
+    methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    /// enum name -> its declared variants (name, payload types), in
+    /// declaration order.
+    enums: HashMap<String, Vec<(String, Vec<TypeAnn>)>>,
+    /// function name -> (its type params, each param's raw declared type
+    /// name or `None` if untyped) — only entries for a function whose
+    /// `type_params` isn't empty; see `check_generic_consistency`. Kept
+    /// separate from `funcs` (whose param types are already collapsed
+    /// through `rust_type_for`, e.g. a type param `T` and a struct name
+    /// both become `"DynamicValue"` there) since the raw annotation text
+    /// is exactly what's needed to tell two `T`-typed params apart from an
+    /// incidental pair of same-struct-typed ones.
+    generic_funcs: HashMap<String, (Vec<String>, Vec<Option<String>>)>,
+    /// struct name -> (its type params, each field's name and raw declared
+    /// type name or `None`) — mirrors `generic_funcs`, only entries for a
+    /// struct whose `type_params` isn't empty.
+    generic_structs: HashMap<String, (Vec<String>, Vec<(String, Option<String>)>)>,
     loop_depth: usize,
 }
 
@@ -64,9 +92,28 @@ impl Scope {
     fn new() -> Self {
         Scope {
             vars: HashMap::new(),
+            var_struct_types: HashMap::new(),
+            var_enum_types: HashMap::new(),
             funcs: HashMap::new(),
             structs: HashMap::new(),
+            methods: HashMap::new(),
+            enums: HashMap::new(),
+            generic_funcs: HashMap::new(),
+            generic_structs: HashMap::new(),
             loop_depth: 0,
+        }
+    }
+
+    /// Tracks `name`'s struct/enum type when `ty` names one of the known
+    /// `structs`/`enums` — used for `let`/param bindings so a later
+    /// `MethodCall`/`Match` on `name` can resolve its `impl` block or
+    /// variants.
+    fn track_named_type(&mut self, name: &str, ty: &TypeAnn) {
+        let TypeAnn::Name(n) = ty;
+        if self.structs.contains_key(n) {
+            self.var_struct_types.insert(name.to_string(), n.clone());
+        } else if self.enums.contains_key(n) {
+            self.var_enum_types.insert(name.to_string(), n.clone());
         }
     }
 
@@ -84,21 +131,53 @@ impl Scope {
     }
 }
 
+/// One reported problem: a message plus, when available, the source
+/// location of the statement it was raised from. `span` is `None` rather
+/// than `Some(Span::default())` when no location info was available (e.g.
+/// a program parsed via `Parser::new` in a unit test), so `Display` doesn't
+/// print a meaningless "at line 0, col 0".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diagnostic {
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.span {
+            Some(span) => write!(f, "{} at line {}, col {}", self.message, span.line, span.col),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+fn push_diag(errors: &mut Vec<Diagnostic>, span: Span, message: String) {
+    errors.push(Diagnostic {
+        message,
+        span: if span.is_known() { Some(span) } else { None },
+    });
+}
+
 /// Checks `program`, returning a diagnostic per problem found (empty when
-/// the program looks sound). Diagnostics don't include source locations —
-/// see `parser::Parser::new_with_positions` for that layer of the pipeline.
-pub fn check(program: &[Stmt]) -> Vec<String> {
+/// the program looks sound). Each diagnostic carries the source location of
+/// the statement it came from when one is available — see
+/// `parser::Parser::new_with_positions`.
+pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
     let mut scope = Scope::new();
     register_fn_signatures(program, &mut scope.funcs);
     register_struct_defs(program, &mut scope.structs);
+    register_methods(program, &mut scope.methods);
+    register_enum_defs(program, &mut scope.enums);
+    register_generic_funcs(program, &mut scope.generic_funcs);
+    register_generic_structs(program, &mut scope.generic_structs);
     check_stmts(program, &mut scope, &mut errors);
     errors
 }
 
 fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<String>, String)>) {
     for stmt in stmts {
-        if let Stmt::Fn(fd) = stmt {
+        if let StmtKind::Fn(fd) = &stmt.kind {
             let param_tys: Vec<String> = fd
                 .params
                 .iter()
@@ -120,9 +199,131 @@ fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<Strin
 
 fn register_struct_defs(stmts: &[Stmt], structs: &mut HashMap<String, Vec<String>>) {
     for stmt in stmts {
-        if let Stmt::StructDef(sd) = stmt {
+        if let StmtKind::StructDef(sd) = &stmt.kind {
             let field_names: Vec<String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
             structs.insert(sd.name.clone(), field_names);
+        }
+    }
+}
+
+fn register_enum_defs(stmts: &[Stmt], enums: &mut HashMap<String, Vec<(String, Vec<TypeAnn>)>>) {
+    for stmt in stmts {
+        if let StmtKind::EnumDef { name, variants } = &stmt.kind {
+            enums.insert(name.clone(), variants.clone());
+        }
+    }
+}
+
+/// The raw declared type name for a param/field annotation — `None` for an
+/// untyped one. Unlike `rust_type_for`, this doesn't collapse a type param
+/// and a struct name to the same `"DynamicValue"` string; see
+/// `Scope::generic_funcs`.
+fn raw_type_name(ty: &Option<TypeAnn>) -> Option<String> {
+    match ty {
+        Some(TypeAnn::Name(n)) => Some(n.clone()),
+        None => None,
+    }
+}
+
+fn register_generic_funcs(
+    stmts: &[Stmt],
+    generic_funcs: &mut HashMap<String, (Vec<String>, Vec<Option<String>>)>,
+) {
+    for stmt in stmts {
+        if let StmtKind::Fn(fd) = &stmt.kind {
+            if !fd.type_params.is_empty() {
+                let param_types: Vec<Option<String>> =
+                    fd.params.iter().map(|(_, ty)| raw_type_name(ty)).collect();
+                generic_funcs.insert(fd.name.clone(), (fd.type_params.clone(), param_types));
+            }
+        }
+    }
+}
+
+fn register_generic_structs(
+    stmts: &[Stmt],
+    generic_structs: &mut HashMap<String, (Vec<String>, Vec<(String, Option<String>)>)>,
+) {
+    for stmt in stmts {
+        if let StmtKind::StructDef(sd) = &stmt.kind {
+            if !sd.type_params.is_empty() {
+                let fields: Vec<(String, Option<String>)> = sd
+                    .fields
+                    .iter()
+                    .map(|(fname, ty)| (fname.clone(), raw_type_name(ty)))
+                    .collect();
+                generic_structs.insert(sd.name.clone(), (sd.type_params.clone(), fields));
+            }
+        }
+    }
+}
+
+/// Checks that, within one call or one struct construction, every argument
+/// position sharing the same type-parameter name resolves to the same
+/// coarse `Ty` category — a lightweight stand-in for real generic
+/// unification (full Hindley-Milner inference is out of scope for this
+/// checker, same as everywhere else in this module). `positions` pairs
+/// each argument's raw declared type name (`None` for untyped or a
+/// concrete/struct/enum-typed position, which never needs unifying) with
+/// the expression actually passed there, in declaration order. An
+/// `Unknown`-categorized argument is skipped entirely, consistent with
+/// this checker never flagging a value of statically-unknown type.
+fn check_generic_consistency(
+    type_params: &[String],
+    positions: &[(Option<String>, &Expr)],
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+    context: &str,
+) {
+    let mut bound: HashMap<&str, Ty> = HashMap::new();
+    for (declared, arg_expr) in positions {
+        let Some(declared) = declared else { continue };
+        if !type_params.iter().any(|p| p == declared) {
+            continue;
+        }
+        let actual = scope.category_of(arg_expr);
+        if actual == Ty::Unknown {
+            continue;
+        }
+        match bound.get(declared.as_str()) {
+            Some(prev) if *prev != actual => {
+                push_diag(errors, span, format!(
+                    "{context}: type parameter `{declared}` resolves to both {:?} and {:?}",
+                    prev, actual
+                ));
+            }
+            _ => {
+                bound.insert(declared.as_str(), actual);
+            }
+        }
+    }
+}
+
+fn register_methods(
+    stmts: &[Stmt],
+    methods: &mut HashMap<String, HashMap<String, (Vec<String>, String)>>,
+) {
+    for stmt in stmts {
+        if let StmtKind::ImplBlock { struct_name, methods: fns } = &stmt.kind {
+            let entry = methods.entry(struct_name.clone()).or_default();
+            for fd in fns {
+                let param_tys: Vec<String> = fd
+                    .params
+                    .iter()
+                    .map(|(_, ty)| {
+                        ty.as_ref()
+                            .map(rust_type_for)
+                            .unwrap_or_else(|| "DynamicValue".into())
+                    })
+                    .collect();
+                let ret_ty = fd
+                    .return_type
+                    .as_ref()
+                    .map(rust_type_for)
+                    .unwrap_or_else(|| "DynamicValue".into());
+                entry.insert(fd.name.clone(), (param_tys, ret_ty));
+            }
         }
     }
 }
@@ -137,97 +338,151 @@ const BUILTIN_FNS: &[&str] = &[
     "slice",
 ];
 
-fn check_stmts(stmts: &[Stmt], scope: &mut Scope, errors: &mut Vec<String>) {
+/// The collection builtins that generalize to a user struct's own
+/// same-named method — see `Expr::Call`'s arm.
+const COLLECTION_FNS: &[&str] = &["push", "slice", "len"];
+
+fn check_stmts(stmts: &[Stmt], scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
     for stmt in stmts {
         check_stmt(stmt, scope, errors);
     }
 }
 
-fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<String>) {
-    match stmt {
-        Stmt::Let { name, ty, value } => {
-            check_expr(value, scope, errors);
+fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
+    let span = stmt.span;
+    match &stmt.kind {
+        StmtKind::Let { name, ty, value } => {
+            check_expr(value, scope, errors, span);
             let ann_ty = ty.as_ref().map(rust_type_for);
             if let Some(t) = &ann_ty {
                 let expected = category_from_type_name(t);
                 let actual = scope.category_of(value);
                 if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual {
-                    errors.push(format!(
+                    push_diag(errors, span, format!(
                         "type mismatch: `{name}` is annotated `{t}` but assigned a value of a different type"
                     ));
                 }
             }
+            if let Expr::StructInit { name: sname, .. } = value {
+                scope.var_struct_types.insert(name.clone(), sname.clone());
+            } else if let Expr::EnumInit { enum_name, .. } = value {
+                if scope.enums.contains_key(enum_name) {
+                    scope.var_enum_types.insert(name.clone(), enum_name.clone());
+                }
+            } else if let Some(t) = ty {
+                scope.track_named_type(name, t);
+            }
             scope.vars.insert(name.clone(), ann_ty);
         }
-        Stmt::Assign { name, value } => {
-            check_expr(value, scope, errors);
+        StmtKind::Assign { name, value } => {
+            check_expr(value, scope, errors, span);
             if !scope.vars.contains_key(name) {
-                errors.push(format!("assignment to undeclared variable `{name}`"));
+                push_diag(errors, span, format!("assignment to undeclared variable `{name}`"));
             }
         }
-        Stmt::Fn(fd) => {
+        StmtKind::Fn(fd) => {
             let mut inner = Scope::new();
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
+            inner.methods = scope.methods.clone();
+            inner.enums = scope.enums.clone();
+            inner.generic_funcs = scope.generic_funcs.clone();
+            inner.generic_structs = scope.generic_structs.clone();
             register_fn_signatures(&fd.body, &mut inner.funcs);
             register_struct_defs(&fd.body, &mut inner.structs);
+            register_methods(&fd.body, &mut inner.methods);
+            register_enum_defs(&fd.body, &mut inner.enums);
+            register_generic_funcs(&fd.body, &mut inner.generic_funcs);
+            register_generic_structs(&fd.body, &mut inner.generic_structs);
             for (pname, pty) in &fd.params {
                 inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
+                if let Some(t) = pty {
+                    inner.track_named_type(pname, t);
+                }
             }
             check_stmts(&fd.body, &mut inner, errors);
         }
-        Stmt::Return(Some(e)) => check_expr(e, scope, errors),
-        Stmt::Return(None) => {}
-        Stmt::If {
+        StmtKind::EnumDef { .. } => {}
+        StmtKind::ImplBlock { struct_name, methods } => {
+            for fd in methods {
+                let mut inner = Scope::new();
+                inner.funcs = scope.funcs.clone();
+                inner.structs = scope.structs.clone();
+                inner.methods = scope.methods.clone();
+                inner.enums = scope.enums.clone();
+                inner.generic_funcs = scope.generic_funcs.clone();
+                inner.generic_structs = scope.generic_structs.clone();
+                register_fn_signatures(&fd.body, &mut inner.funcs);
+                register_struct_defs(&fd.body, &mut inner.structs);
+                register_methods(&fd.body, &mut inner.methods);
+                register_enum_defs(&fd.body, &mut inner.enums);
+                register_generic_funcs(&fd.body, &mut inner.generic_funcs);
+                register_generic_structs(&fd.body, &mut inner.generic_structs);
+                for (pname, pty) in &fd.params {
+                    inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
+                    if pname == "self" {
+                        inner.var_struct_types.insert(pname.clone(), struct_name.clone());
+                    } else if let Some(t) = pty {
+                        inner.track_named_type(pname, t);
+                    }
+                }
+                check_stmts(&fd.body, &mut inner, errors);
+            }
+        }
+        StmtKind::Return(Some(e)) => check_expr(e, scope, errors, span),
+        StmtKind::Return(None) => {}
+        StmtKind::If {
             cond,
             then_block,
             else_block,
         } => {
-            check_expr(cond, scope, errors);
+            check_expr(cond, scope, errors, span);
             check_stmts(then_block, scope, errors);
             if let Some(eb) = else_block {
                 check_stmts(eb, scope, errors);
             }
         }
-        Stmt::While { cond, body } => {
-            check_expr(cond, scope, errors);
+        StmtKind::While { cond, body } => {
+            check_expr(cond, scope, errors, span);
             scope.loop_depth += 1;
             check_stmts(body, scope, errors);
             scope.loop_depth -= 1;
         }
-        Stmt::For { var, iterable, body } => {
-            check_expr(iterable, scope, errors);
+        StmtKind::For { var, iterable, body } => {
+            check_expr(iterable, scope, errors, span);
             scope.vars.insert(var.clone(), None);
             scope.loop_depth += 1;
             check_stmts(body, scope, errors);
             scope.loop_depth -= 1;
         }
-        Stmt::Break => {
+        StmtKind::Break => {
             if scope.loop_depth == 0 {
-                errors.push("`break` used outside of a loop".to_string());
+                push_diag(errors, span, "`break` used outside of a loop".to_string());
             }
         }
-        Stmt::Continue => {
+        StmtKind::Continue => {
             if scope.loop_depth == 0 {
-                errors.push("`continue` used outside of a loop".to_string());
+                push_diag(errors, span, "`continue` used outside of a loop".to_string());
             }
         }
         // Already registered up front by `register_struct_defs`.
-        Stmt::StructDef(_) => {}
+        StmtKind::StructDef(_) => {}
         // Imports should already have been resolved (spliced in) by
         // `pipeline::compile_file` before typecheck runs — reaching here
         // unresolved means compilation went through a path with no file
         // context to resolve a relative import against.
-        Stmt::Import(path) => {
-            errors.push(format!(
+        StmtKind::Import { path, .. } => {
+            push_diag(errors, span, format!(
                 "`import \"{path}\"` requires file-based compilation and cannot be resolved here"
             ));
         }
-        Stmt::ExprStmt(e) => check_expr(e, scope, errors),
+        StmtKind::ExprStmt(e) => check_expr(e, scope, errors, span),
     }
 }
 
-fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
+/// `span` is the enclosing statement's span — checks stay statement-granular
+/// (see `check_stmt`) rather than tracking a span per-expression.
+fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
     match expr {
         Expr::Literal(_) => {}
         Expr::Ident(name) => {
@@ -241,23 +496,23 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
                 let all_dynamic =
                     ret_ty == "DynamicValue" && param_types.iter().all(|t| t == "DynamicValue");
                 if !all_dynamic {
-                    errors.push(format!(
+                    push_diag(errors, span, format!(
                         "function `{name}` cannot be used as a value because it has static type annotations \
                          (only functions with no type annotations can be passed around as values)"
                     ));
                 }
             }
         }
-        Expr::Unary { expr, .. } => check_expr(expr, scope, errors),
+        Expr::Unary { expr, .. } => check_expr(expr, scope, errors, span),
         Expr::Binary { lhs, op, rhs } => {
-            check_expr(lhs, scope, errors);
-            check_expr(rhs, scope, errors);
+            check_expr(lhs, scope, errors, span);
+            check_expr(rhs, scope, errors, span);
             use crate::ast::BinOp::*;
             if matches!(op, Add | Sub | Mul | Div | Mod) {
                 let l = scope.category_of(lhs);
                 let r = scope.category_of(rhs);
                 if l != Ty::Unknown && r != Ty::Unknown && l != r {
-                    errors.push(format!(
+                    push_diag(errors, span, format!(
                         "type mismatch in arithmetic expression: {:?} vs {:?}",
                         l, r
                     ));
@@ -266,18 +521,46 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
         }
         Expr::List(items) => {
             for i in items {
-                check_expr(i, scope, errors);
+                check_expr(i, scope, errors, span);
             }
         }
         Expr::Index { target, index } => {
-            check_expr(target, scope, errors);
-            check_expr(index, scope, errors);
+            check_expr(target, scope, errors, span);
+            check_expr(index, scope, errors, span);
         }
         Expr::Call { callee, args } => {
             for a in args {
-                check_expr(a, scope, errors);
+                check_expr(a, scope, errors, span);
             }
             if let Expr::Ident(name) = callee.as_ref() {
+                // `push`/`slice`/`len` called as plain functions (rather
+                // than `receiver.method(...)`) route to a struct's own
+                // method of the same name when its first argument is a
+                // struct that defines one — see
+                // `typecheck::struct_type_of`'s doc comment and
+                // `Expr::MethodCall`'s arm just below, which this mirrors.
+                // A struct with no matching override, or a non-struct first
+                // argument (a `List`/`String`, or anything of unknown type),
+                // both fall through to the untouched builtin behavior.
+                if COLLECTION_FNS.contains(&name.as_str()) {
+                    if let Some(struct_name) = args.first().and_then(|a| struct_type_of(a, scope)) {
+                        match scope.methods.get(&struct_name).and_then(|m| m.get(name)) {
+                            Some((param_types, _)) => {
+                                if param_types.len() != args.len() {
+                                    push_diag(errors, span, format!(
+                                        "call to method `{struct_name}.{name}` has {} argument(s), expected {}",
+                                        args.len(),
+                                        param_types.len()
+                                    ));
+                                }
+                            }
+                            None => {
+                                push_diag(errors, span, format!("struct `{struct_name}` has no method `{name}`"));
+                            }
+                        }
+                        return;
+                    }
+                }
                 if BUILTIN_FNS.contains(&name.as_str()) {
                     return;
                 }
@@ -289,15 +572,29 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
                 match scope.funcs.get(name) {
                     Some((param_types, _)) => {
                         if param_types.len() != args.len() {
-                            errors.push(format!(
+                            push_diag(errors, span, format!(
                                 "call to `{name}` has {} argument(s), expected {}",
                                 args.len(),
                                 param_types.len()
                             ));
+                        } else if let Some((type_params, raw_param_types)) = scope.generic_funcs.get(name) {
+                            let positions: Vec<(Option<String>, &Expr)> = raw_param_types
+                                .iter()
+                                .cloned()
+                                .zip(args.iter())
+                                .collect();
+                            check_generic_consistency(
+                                type_params,
+                                &positions,
+                                scope,
+                                errors,
+                                span,
+                                &format!("call to `{name}`"),
+                            );
                         }
                     }
                     None => {
-                        errors.push(format!("call to undefined function `{name}`"));
+                        push_diag(errors, span, format!("call to undefined function `{name}`"));
                     }
                 }
             }
@@ -306,35 +603,351 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<String>) {
             // Field names aren't tracked through variable types in this
             // coarse checker, so a bad field name here can only be caught
             // at runtime (via `DynamicValue::field`'s panic).
-            check_expr(target, scope, errors);
+            check_expr(target, scope, errors, span);
         }
         Expr::StructInit { name, fields } => {
             for (_, v) in fields {
-                check_expr(v, scope, errors);
+                check_expr(v, scope, errors, span);
             }
             match scope.structs.get(name) {
                 Some(declared) => {
                     let given: Vec<&String> = fields.iter().map(|(n, _)| n).collect();
                     for d in declared {
                         if !given.iter().any(|g| *g == d) {
-                            errors.push(format!(
+                            push_diag(errors, span, format!(
                                 "struct `{name}` construction is missing field `{d}`"
                             ));
                         }
                     }
                     for g in &given {
                         if !declared.contains(g) {
-                            errors.push(format!(
+                            push_diag(errors, span, format!(
                                 "struct `{name}` has no field `{g}`"
                             ));
                         }
                     }
                 }
                 None => {
-                    errors.push(format!("construction of undefined struct `{name}`"));
+                    push_diag(errors, span, format!("construction of undefined struct `{name}`"));
+                }
+            }
+            if let Some((type_params, declared_fields)) = scope.generic_structs.get(name) {
+                let positions: Vec<(Option<String>, &Expr)> = fields
+                    .iter()
+                    .filter_map(|(fname, fval)| {
+                        declared_fields
+                            .iter()
+                            .find(|(dname, _)| dname == fname)
+                            .map(|(_, raw_ty)| (raw_ty.clone(), fval))
+                    })
+                    .collect();
+                check_generic_consistency(
+                    type_params,
+                    &positions,
+                    scope,
+                    errors,
+                    span,
+                    &format!("construction of `{name}`"),
+                );
+            }
+        }
+        Expr::MethodCall { receiver, method, args } => {
+            check_expr(receiver, scope, errors, span);
+            for a in args {
+                check_expr(a, scope, errors, span);
+            }
+            match struct_type_of(receiver, scope) {
+                Some(struct_name) => match scope.methods.get(&struct_name).and_then(|m| m.get(method)) {
+                    Some((param_types, _)) => {
+                        // `self` occupies param_types[0] but isn't a caller-supplied arg.
+                        let expected_args = param_types.len().saturating_sub(1);
+                        if expected_args != args.len() {
+                            push_diag(errors, span, format!(
+                                "call to method `{struct_name}.{method}` has {} argument(s), expected {}",
+                                args.len(),
+                                expected_args
+                            ));
+                        }
+                    }
+                    None => {
+                        push_diag(errors, span, format!("struct `{struct_name}` has no method `{method}`"));
+                    }
+                },
+                None => {
+                    push_diag(errors, span, format!(
+                        "cannot call method `{method}` on a value of unknown type — method calls \
+                         require a receiver whose struct type is statically known"
+                    ));
                 }
             }
         }
+        Expr::Lambda { params, body } => {
+            // Unlike a named `fn`'s inner scope (which starts fresh —
+            // named functions don't capture), a lambda's body sees the
+            // enclosing scope's bindings by value, so `vars` /
+            // `var_struct_types` are cloned in rather than left empty.
+            let mut inner = Scope::new();
+            inner.funcs = scope.funcs.clone();
+            inner.structs = scope.structs.clone();
+            inner.methods = scope.methods.clone();
+            inner.enums = scope.enums.clone();
+            inner.generic_funcs = scope.generic_funcs.clone();
+            inner.generic_structs = scope.generic_structs.clone();
+            inner.vars = scope.vars.clone();
+            inner.var_struct_types = scope.var_struct_types.clone();
+            inner.var_enum_types = scope.var_enum_types.clone();
+            register_fn_signatures(body, &mut inner.funcs);
+            register_struct_defs(body, &mut inner.structs);
+            register_methods(body, &mut inner.methods);
+            register_enum_defs(body, &mut inner.enums);
+            register_generic_funcs(body, &mut inner.generic_funcs);
+            register_generic_structs(body, &mut inner.generic_structs);
+            for p in params {
+                // A param always shadows any same-named outer binding —
+                // dynamically typed, per the parser's ban on lambda type
+                // annotations.
+                inner.vars.insert(p.clone(), None);
+                inner.var_struct_types.remove(p);
+                inner.var_enum_types.remove(p);
+            }
+            check_stmts(body, &mut inner, errors);
+
+            let mut locally_bound = locally_bound_names(body);
+            locally_bound.extend(params.iter().cloned());
+            check_no_captured_mutation(body, &locally_bound, scope, errors);
+        }
+        Expr::EnumInit { enum_name, variant, args } => {
+            for a in args {
+                check_expr(a, scope, errors, span);
+            }
+            // `Name::Other(args)` is ambiguous at parse time between an
+            // enum-variant construction and a qualified reference into an
+            // `import ... as Name`-aliased module (see
+            // `pipeline::qualify_stmts`, which renames a qualified
+            // function to exactly `{enum_name}::{variant}`) — resolved
+            // here once both namespaces are known. A real enum always
+            // wins on a name clash between an enum and an alias.
+            match scope.enums.get(enum_name) {
+                Some(variants) => match variants.iter().find(|(v, _)| v == variant) {
+                    Some((_, payload)) => {
+                        if payload.len() != args.len() {
+                            push_diag(errors, span, format!(
+                                "construction of `{enum_name}::{variant}` has {} argument(s), expected {}",
+                                args.len(),
+                                payload.len()
+                            ));
+                        }
+                    }
+                    None => {
+                        push_diag(errors, span, format!("enum `{enum_name}` has no variant `{variant}`"));
+                    }
+                },
+                None => {
+                    let qualified = format!("{enum_name}::{variant}");
+                    match scope.funcs.get(&qualified) {
+                        Some((param_types, _)) => {
+                            if param_types.len() != args.len() {
+                                push_diag(errors, span, format!(
+                                    "call to `{qualified}` has {} argument(s), expected {}",
+                                    args.len(),
+                                    param_types.len()
+                                ));
+                            }
+                        }
+                        None => {
+                            push_diag(errors, span, format!("construction of undefined enum `{enum_name}`"));
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            check_expr(scrutinee, scope, errors, span);
+            let enum_name = enum_type_of(scrutinee, scope);
+            let declared_variants = enum_name.as_ref().and_then(|n| scope.enums.get(n));
+
+            // Wildcard/Binding both match unconditionally — either one
+            // present makes the match exhaustive regardless of which
+            // variants were separately covered.
+            let mut covered: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut has_catch_all = false;
+
+            for (pattern, body) in arms {
+                let mut arm_scope = Scope::new();
+                arm_scope.vars = scope.vars.clone();
+                arm_scope.var_struct_types = scope.var_struct_types.clone();
+                arm_scope.var_enum_types = scope.var_enum_types.clone();
+                arm_scope.funcs = scope.funcs.clone();
+                arm_scope.structs = scope.structs.clone();
+                arm_scope.methods = scope.methods.clone();
+                arm_scope.enums = scope.enums.clone();
+                arm_scope.generic_funcs = scope.generic_funcs.clone();
+                arm_scope.generic_structs = scope.generic_structs.clone();
+                arm_scope.loop_depth = scope.loop_depth;
+
+                match pattern {
+                    Pattern::Wildcard => has_catch_all = true,
+                    Pattern::Binding(name) => {
+                        has_catch_all = true;
+                        arm_scope.vars.insert(name.clone(), None);
+                    }
+                    Pattern::Literal(_) => {}
+                    Pattern::EnumVariant { variant, bindings } => {
+                        match declared_variants.and_then(|vs| vs.iter().find(|(v, _)| v == variant)) {
+                            Some((_, payload)) => {
+                                covered.insert(variant.as_str());
+                                if payload.len() != bindings.len() {
+                                    push_diag(errors, span, format!(
+                                        "pattern `{variant}` binds {} name(s), but the variant has {} payload value(s)",
+                                        bindings.len(),
+                                        payload.len()
+                                    ));
+                                }
+                                for (bname, bty) in bindings.iter().zip(payload.iter()) {
+                                    arm_scope.vars.insert(bname.clone(), Some(rust_type_for(bty)));
+                                    arm_scope.track_named_type(bname, bty);
+                                }
+                                for extra in bindings.iter().skip(payload.len()) {
+                                    arm_scope.vars.insert(extra.clone(), None);
+                                }
+                            }
+                            None => {
+                                // Only a real error when the enum type (and
+                                // thus its variant set) is actually known —
+                                // an unresolvable scrutinee already can't be
+                                // exhaustiveness-checked either (see below).
+                                if declared_variants.is_some() {
+                                    push_diag(errors, span, format!(
+                                        "enum `{}` has no variant `{variant}`",
+                                        enum_name.as_deref().unwrap_or("?")
+                                    ));
+                                }
+                                for bname in bindings {
+                                    arm_scope.vars.insert(bname.clone(), None);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                check_expr(body, &arm_scope, errors, span);
+            }
+
+            // Skip exhaustiveness entirely when the scrutinee's enum type
+            // isn't statically known — consistent with every other checker
+            // in this module never flagging an `Unknown`-typed value.
+            if let (Some(name), Some(variants)) = (&enum_name, declared_variants) {
+                if !has_catch_all {
+                    let missing: Vec<&str> = variants
+                        .iter()
+                        .map(|(v, _)| v.as_str())
+                        .filter(|v| !covered.contains(v))
+                        .collect();
+                    if !missing.is_empty() {
+                        push_diag(errors, span, format!(
+                            "match on `{name}` is not exhaustive — missing variant(s): {}",
+                            missing.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The enum type of `expr`, when statically known — mirrors
+/// `struct_type_of`; used to resolve a `Match`'s exhaustiveness against the
+/// scrutinee's declared variants.
+fn enum_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => scope.var_enum_types.get(name).cloned(),
+        // Only when `enum_name` is a real enum — see `Expr::EnumInit`'s
+        // check_expr arm, which resolves the same node as a qualified
+        // function call when it isn't.
+        Expr::EnumInit { enum_name, .. } if scope.enums.contains_key(enum_name) => {
+            Some(enum_name.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Names directly `let`-bound (or `for`-bound) within `stmts`' own flat
+/// scope — mirrors `transpiler::collect_bound_names`; used by
+/// `check_no_captured_mutation` to tell a lambda's own local bindings apart
+/// from a captured outer variable.
+fn locally_bound_names(stmts: &[Stmt]) -> std::collections::HashSet<String> {
+    fn walk(stmts: &[Stmt], bound: &mut std::collections::HashSet<String>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Let { name, .. } => {
+                    bound.insert(name.clone());
+                }
+                StmtKind::If { then_block, else_block, .. } => {
+                    walk(then_block, bound);
+                    if let Some(eb) = else_block {
+                        walk(eb, bound);
+                    }
+                }
+                StmtKind::While { body, .. } => walk(body, bound),
+                StmtKind::For { var, body, .. } => {
+                    bound.insert(var.clone());
+                    walk(body, bound);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut bound = std::collections::HashSet::new();
+    walk(stmts, &mut bound);
+    bound
+}
+
+/// Flags `name = ...` inside a lambda body where `name` is a genuinely
+/// captured outer variable (declared in `outer_scope`, not one of the
+/// lambda's own params or internal `let`s). `OxFn` requires a plain `Fn`
+/// closure (a lambda value might be called more than once), and Rust's
+/// `Fn` closures can never mutate their own by-value-captured environment —
+/// so this can never compile, and is flagged here as a documented v1
+/// limitation instead of surfacing as a confusing generated-Rust error.
+fn check_no_captured_mutation(
+    body: &[Stmt],
+    locally_bound: &std::collections::HashSet<String>,
+    outer_scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+) {
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Assign { name, .. }
+                if !locally_bound.contains(name) && outer_scope.vars.contains_key(name) =>
+            {
+                push_diag(errors, stmt.span, format!(
+                    "cannot assign to `{name}` inside a lambda — it's captured by value from \
+                     the enclosing scope, and closures can't mutate their own captured environment"
+                ));
+            }
+            StmtKind::If { then_block, else_block, .. } => {
+                check_no_captured_mutation(then_block, locally_bound, outer_scope, errors);
+                if let Some(eb) = else_block {
+                    check_no_captured_mutation(eb, locally_bound, outer_scope, errors);
+                }
+            }
+            StmtKind::While { body, .. } => check_no_captured_mutation(body, locally_bound, outer_scope, errors),
+            StmtKind::For { body, .. } => check_no_captured_mutation(body, locally_bound, outer_scope, errors),
+            _ => {}
+        }
+    }
+}
+
+/// The struct type of `expr`, when statically known — used to resolve which
+/// `impl` block a `MethodCall`'s receiver belongs to. Anything not covered
+/// here (a field access, another method call, ...) is a documented v1
+/// limitation rather than an oversight — see `Expr::MethodCall`'s typecheck
+/// arm, which hard-errors on `None`.
+fn struct_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => scope.var_struct_types.get(name).cloned(),
+        Expr::StructInit { name, .. } => Some(name.clone()),
+        _ => None,
     }
 }
 
@@ -345,8 +958,24 @@ mod tests {
     use crate::parser::Parser;
 
     fn check_source(source: &str) -> Vec<String> {
+        check_source_diags(source).into_iter().map(|d| d.message).collect()
+    }
+
+    fn check_source_diags(source: &str) -> Vec<Diagnostic> {
         let tokens = tokenize(source).expect("lex");
         let program = Parser::new(&tokens).parse_program().expect("parse");
+        check(&program)
+    }
+
+    /// Unlike `check_source`, parses with real source positions (mirroring
+    /// `pipeline::parse_source`) so diagnostics carry a `Span`.
+    fn check_source_with_spans(source: &str) -> Vec<Diagnostic> {
+        let spans = crate::lexer::tokenize_with_spans(source).expect("lex");
+        let tokens: Vec<_> = spans.iter().map(|(t, ..)| t.clone()).collect();
+        let positions: Vec<(usize, usize)> = spans.iter().map(|(_, l, c)| (*l, *c)).collect();
+        let program = Parser::new_with_positions(&tokens, &positions)
+            .parse_program()
+            .expect("parse");
         check(&program)
     }
 
@@ -453,6 +1082,295 @@ assert(true, "ok")"#);
     }
 
     #[test]
+    fn valid_method_call_has_no_errors() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn dist(self) -> Int {\n        return self.x\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nprint(p.dist())",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn valid_method_call_with_args_has_no_errors() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn add(self, dx: Int) -> Int {\n        return self.x + dx\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nprint(p.add(3))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_call_to_undefined_method() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn dist(self) -> Int {\n        return self.x\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nprint(p.nope())",
+        );
+        assert!(errors.iter().any(|e| e.contains("no method")));
+    }
+
+    #[test]
+    fn catches_method_call_arity_mismatch() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn add(self, dx: Int) -> Int {\n        return self.x + dx\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nprint(p.add(1, 2))",
+        );
+        assert!(errors.iter().any(|e| e.contains("argument")));
+    }
+
+    #[test]
+    fn catches_method_call_on_unknown_receiver() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn dist(self) -> Int {\n        return self.x\n    }\n}\n\
+             fn make() {\n    return Point(x: 1, y: 2)\n}\n\
+             let p = make()\nprint(p.dist())",
+        );
+        assert!(errors.iter().any(|e| e.contains("unknown type")));
+    }
+
+    #[test]
+    fn method_can_call_sibling_method_on_self() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn x_val(self) -> Int {\n        return self.x\n    }\n\
+             fn dist(self) -> Int {\n        return self.x_val()\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nprint(p.dist())",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn lambda_body_has_no_errors_for_valid_code() {
+        let errors = check_source("let y = 10\nlet f = fn(x) {\n    return x + y\n}\nprint(f(5))");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn lambda_param_shadows_outer_variable() {
+        // Inside the lambda, `y` refers to the param (an Int), not the
+        // outer String — no arithmetic type-mismatch should be reported.
+        let errors = check_source(
+            "let y = \"hello\"\nlet f = fn(y) {\n    return y + 1\n}\nprint(f(5))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn lambda_body_still_typechecks_undefined_calls() {
+        let errors = check_source("let f = fn(x) {\n    return mystery(x)\n}");
+        assert!(errors.iter().any(|e| e.contains("undefined function")));
+    }
+
+    #[test]
+    fn lambda_can_read_captured_variable_without_error() {
+        let errors = check_source(
+            "let count = 5\nlet f = fn() {\n    return count\n}\nprint(f())",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_assignment_to_captured_variable_inside_lambda() {
+        let errors = check_source(
+            "let count = 0\nlet inc = fn() {\n    count = count + 1\n    return count\n}\nprint(inc())",
+        );
+        assert!(errors.iter().any(|e| e.contains("captured by value")));
+    }
+
+    #[test]
+    fn lambda_local_let_reassignment_is_not_a_captured_mutation_error() {
+        // `n` is declared fresh inside the lambda (shadowing nothing) — its
+        // later reassignment is the ordinary reassign-via-`let` idiom, not
+        // a mutation of anything captured.
+        let errors = check_source(
+            "let f = fn() {\n    let n = 0\n    n = n + 1\n    return n\n}\nprint(f())",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn lambda_can_call_struct_method_on_captured_receiver() {
+        let errors = check_source(
+            "struct Point {\n    x: Int,\n    y: Int\n}\n\
+             impl Point {\n    fn dist(self) -> Int {\n        return self.x + self.y\n    }\n}\n\
+             let p = Point(x: 1, y: 2)\nlet f = fn() {\n    return p.dist()\n}\nprint(f())",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn valid_enum_construction_has_no_errors() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int),\n    Point\n}\n\
+             let c = Shape::Circle(5)\nlet p = Shape::Point()",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_construction_of_undefined_enum() {
+        let errors = check_source("let x = Bogus::Foo(1)");
+        assert!(errors.iter().any(|e| e.contains("undefined enum")));
+    }
+
+    #[test]
+    fn catches_construction_of_undefined_variant() {
+        let errors = check_source("enum Shape {\n    Circle(Int)\n}\nlet x = Shape::Square(1)");
+        assert!(errors.iter().any(|e| e.contains("no variant")));
+    }
+
+    #[test]
+    fn catches_enum_construction_arity_mismatch() {
+        let errors = check_source("enum Shape {\n    Circle(Int)\n}\nlet x = Shape::Circle(1, 2)");
+        assert!(errors.iter().any(|e| e.contains("argument")));
+    }
+
+    #[test]
+    fn exhaustive_match_has_no_errors() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int),\n    Point\n}\n\
+             let c = Shape::Circle(5)\nlet a = match c {\n    Circle(r) => r,\n    Point() => 0\n}\nprint(a)",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_non_exhaustive_match() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int),\n    Point\n}\n\
+             let c = Shape::Circle(5)\nlet a = match c {\n    Circle(r) => r\n}\nprint(a)",
+        );
+        assert!(errors.iter().any(|e| e.contains("not exhaustive")));
+    }
+
+    #[test]
+    fn wildcard_pattern_satisfies_exhaustiveness() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int),\n    Point\n}\n\
+             let c = Shape::Circle(5)\nlet a = match c {\n    Circle(r) => r,\n    _ => 0\n}\nprint(a)",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn binding_pattern_satisfies_exhaustiveness_and_binds_whole_value() {
+        let errors = check_source("let a = match 5 {\n    0 => \"zero\",\n    x => \"many\"\n}\nprint(a)");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_match_on_undeclared_variant_name() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int)\n}\n\
+             let c = Shape::Circle(5)\nlet a = match c {\n    Square(r) => r\n}\nprint(a)",
+        );
+        assert!(errors.iter().any(|e| e.contains("no variant")));
+    }
+
+    #[test]
+    fn catches_variant_pattern_binding_arity_mismatch() {
+        let errors = check_source(
+            "enum Shape {\n    Circle(Int)\n}\n\
+             let c = Shape::Circle(5)\nlet a = match c {\n    Circle(r, extra) => r\n}\nprint(a)",
+        );
+        assert!(errors.iter().any(|e| e.contains("payload value")));
+    }
+
+    #[test]
+    fn match_on_unknown_typed_scrutinee_skips_exhaustiveness() {
+        // `n` here is an untyped function param — its enum type (if any)
+        // isn't statically known, so a non-exhaustive-looking match is not
+        // flagged, consistent with every other `Unknown`-typed check.
+        let errors = check_source(
+            "fn describe(n) {\n    return match n {\n        0 => \"zero\",\n        x => \"many\"\n    }\n}",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn collection_builtin_called_as_function_dispatches_to_struct_method() {
+        let errors = check_source(
+            "struct Stack {\n    items: List\n}\n\
+             impl Stack {\n    fn push(self, v: Int) -> Int {\n        return len(self.items) + v\n    }\n}\n\
+             let s = Stack(items: [1, 2])\nprint(push(s, 3))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn collection_builtin_on_struct_without_override_is_undefined_method() {
+        let errors = check_source(
+            "struct Stack {\n    items: List\n}\n\
+             let s = Stack(items: [1, 2])\nprint(push(s, 3))",
+        );
+        assert!(errors.iter().any(|e| e.contains("no method")));
+    }
+
+    #[test]
+    fn collection_builtin_on_plain_list_is_unaffected() {
+        let errors = check_source("let xs = [1, 2]\nprint(push(xs, 3))");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn generic_function_call_with_consistent_types_has_no_errors() {
+        let errors = check_source(
+            "fn identity<T>(x: T) -> T {\n    return x\n}\n\
+             print(identity(5))\nprint(identity(\"hi\"))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn generic_function_call_with_same_type_param_twice_is_consistent() {
+        let errors = check_source(
+            "fn pair_first<T>(a: T, b: T) -> T {\n    return a\n}\nprint(pair_first(1, 2))",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_inconsistent_generic_function_call() {
+        let errors = check_source(
+            "fn pair_first<T>(a: T, b: T) -> T {\n    return a\n}\nprint(pair_first(1, \"two\"))",
+        );
+        assert!(errors.iter().any(|e| e.contains("type parameter") && e.contains("resolves to both")));
+    }
+
+    #[test]
+    fn generic_struct_construction_with_consistent_types_has_no_errors() {
+        let errors = check_source(
+            "struct Pair {\n    a: Int,\n    b: Int\n}\nstruct Box<T> {\n    value: T\n}\n\
+             let b = Box(value: 42)\nprint(b.value)",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_inconsistent_generic_struct_construction() {
+        let errors = check_source(
+            "struct Pair<T> {\n    a: T,\n    b: T\n}\nlet p = Pair(a: 1, b: \"two\")\nprint(p.a)",
+        );
+        assert!(errors.iter().any(|e| e.contains("type parameter") && e.contains("resolves to both")));
+    }
+
+    #[test]
+    fn generic_function_with_unknown_typed_arg_is_not_flagged() {
+        // `x` here is an untyped param — its category is Unknown, which
+        // never conflicts with anything, consistent with every other check
+        // in this module.
+        let errors = check_source(
+            "fn pair_first<T>(a: T, b: T) -> T {\n    return a\n}\n\
+             fn wrapper(x) {\n    return pair_first(x, 5)\n}",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
     fn catches_unresolved_import() {
         // `check_source` parses without any file context — an `import`
         // reaching typecheck unresolved means it couldn't be spliced in.
@@ -480,5 +1398,31 @@ assert(true, "ok")"#);
             "fn inc(x) {\n    return x + 1\n}\nfn apply(f, x) {\n    return f(x)\n}\nprint(apply(inc, 5))",
         );
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn diagnostic_without_position_info_has_no_span() {
+        let errors = check_source_diags("x = 5");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].span, None);
+        assert!(!errors[0].to_string().contains("at line"));
+    }
+
+    #[test]
+    fn diagnostic_with_position_info_has_span_on_the_offending_line() {
+        let errors = check_source_with_spans("y = 1\nmystery(1)");
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].span, Some(Span { line: 1, col: 1 }));
+        assert_eq!(errors[1].span, Some(Span { line: 2, col: 1 }));
+        assert!(errors[0].to_string().contains("at line 1, col 1"));
+    }
+
+    #[test]
+    fn arity_error_reports_the_call_statements_span() {
+        let errors = check_source_with_spans(
+            "fn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\nadd(1)",
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].span, Some(Span { line: 4, col: 1 }));
     }
 }

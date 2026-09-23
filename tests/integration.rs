@@ -200,6 +200,162 @@ fn e2e_typecheck_rejects_mismatched_program_before_rustc() {
 }
 
 #[test]
+fn e2e_typecheck_error_includes_line_and_col() {
+    let src = "fn main() {\n    let x: i32 = \"not a number\"\n}";
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("at line 2, col 5"), "error was: {err}");
+}
+
+#[test]
+fn e2e_duplicate_top_level_name_across_imports_is_rejected() {
+    let dir = work_dir().join("pipeline_import_collision_test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.ox"), "fn helper() -> Int {\n    return 1\n}").unwrap();
+    fs::write(dir.join("b.ox"), "fn helper() -> Int {\n    return 2\n}").unwrap();
+    let entry = dir.join("main.ox");
+    fs::write(
+        &entry,
+        "import \"a.ox\"\nimport \"b.ox\"\nfn main() { print(helper()) }",
+    )
+    .unwrap();
+
+    let err = pipeline::compile_file(&entry).unwrap_err();
+    assert!(err.contains("duplicate top-level name"), "error was: {err}");
+    assert!(err.contains("helper"), "error was: {err}");
+}
+
+#[test]
+fn e2e_aliased_import_namespaces_a_colliding_name() {
+    // `helper` is declared in both the imported file and the importer —
+    // an unaliased import of the same pair is `e2e_duplicate_top_level_
+    // name_across_imports_is_rejected` above; aliasing avoids the
+    // collision entirely instead of merely detecting it.
+    let dir = work_dir().join("pipeline_qualified_import_test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("shapes.ox"),
+        "struct Circle {\n    r: Int\n}\n\nfn area(c) {\n    return c.r * c.r * 3\n}\n\nfn helper(x) {\n    return x + 1\n}",
+    )
+    .unwrap();
+    let entry = dir.join("main.ox");
+    fs::write(
+        &entry,
+        "import \"shapes.ox\" as shapes\n\n\
+         fn helper(x) {\n    return x * 100\n}\n\n\
+         fn main() {\n    \
+             let c = shapes::Circle(r: 5)\n    \
+             print(shapes::area(c))\n    \
+             print(shapes::helper(2))\n    \
+             print(helper(2))\n\
+         }",
+    )
+    .unwrap();
+
+    let rust = pipeline::compile_file(&entry).unwrap();
+    let rs_path = dir.join("main.rs");
+    fs::write(&rs_path, &rust).unwrap();
+    let bin = rustc(&rs_path);
+    let got = run_bin(&bin);
+    assert_eq!(got, "75\n3\n200");
+}
+
+#[test]
+fn e2e_aliased_import_struct_method_dispatch() {
+    let dir = work_dir().join("pipeline_qualified_method_test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("shapes.ox"),
+        "struct Circle {\n    r: Int\n}\n\nimpl Circle {\n    fn area(self) -> Int {\n        return self.r * self.r * 3\n    }\n}",
+    )
+    .unwrap();
+    let entry = dir.join("main.ox");
+    fs::write(
+        &entry,
+        "import \"shapes.ox\" as shapes\n\nfn main() {\n    let c = shapes::Circle(r: 5)\n    print(c.area())\n}",
+    )
+    .unwrap();
+
+    let rust = pipeline::compile_file(&entry).unwrap();
+    let rs_path = dir.join("main.rs");
+    fs::write(&rs_path, &rust).unwrap();
+    let bin = rustc(&rs_path);
+    let got = run_bin(&bin);
+    assert_eq!(got, "75");
+}
+
+#[test]
+fn e2e_reusing_an_import_alias_for_a_different_file_is_rejected() {
+    let dir = work_dir().join("pipeline_alias_collision_test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.ox"), "fn f() -> Int {\n    return 1\n}").unwrap();
+    fs::write(dir.join("b.ox"), "fn f() -> Int {\n    return 2\n}").unwrap();
+    let entry = dir.join("main.ox");
+    fs::write(
+        &entry,
+        "import \"a.ox\" as m\nimport \"b.ox\" as m\nfn main() { print(m::f()) }",
+    )
+    .unwrap();
+
+    let err = pipeline::compile_file(&entry).unwrap_err();
+    assert!(err.contains("already names"), "error was: {err}");
+}
+
+#[test]
+fn e2e_generic_function_and_struct() {
+    let src = r#"fn identity<T>(x: T) -> T {
+        return x
+    }
+
+    fn pair_first<T>(a: T, b: T) -> T {
+        return a
+    }
+
+    struct Box<T> {
+        value: T
+    }
+
+    fn main() {
+        print(identity(5))
+        print(identity("hello"))
+        print(pair_first(1, 2))
+        let b = Box(value: 42)
+        print(b.value)
+    }"#;
+    let rs = run_oxidized(src, "generics.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5\nhello\n1\n42");
+}
+
+#[test]
+fn e2e_inconsistent_generic_call_is_a_typecheck_error() {
+    let src = r#"fn pair_first<T>(a: T, b: T) -> T {
+        return a
+    }
+
+    fn main() {
+        print(pair_first(1, "two"))
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("resolves to both"), "error was: {err}");
+}
+
+#[test]
+fn e2e_inconsistent_generic_struct_construction_is_a_typecheck_error() {
+    let src = r#"struct Pair<T> {
+        a: T,
+        b: T
+    }
+
+    fn main() {
+        let p = Pair(a: 1, b: "two")
+        print(p.a)
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("resolves to both"), "error was: {err}");
+}
+
+#[test]
 fn e2e_len_of_list_and_string() {
     let src = r#"fn main() {
         let xs = [1, 2, 3, 4]
@@ -282,6 +438,115 @@ fn e2e_struct_construction_and_field_access() {
 }
 
 #[test]
+fn e2e_struct_methods() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    impl Point {
+        fn dist_sq(self) -> Int {
+            return self.x * self.x + self.y * self.y
+        }
+
+        fn add(self, other: Point) -> Point {
+            return Point(x: self.x + other.x, y: self.y + other.y)
+        }
+    }
+
+    fn main() {
+        let p = Point(x: 3, y: 4)
+        print(p.dist_sq())
+        let q = Point(x: 1, y: 1)
+        let r = p.add(q)
+        print(r.x)
+        print(r.y)
+    }"#;
+    let rs = run_oxidized(src, "methods.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "25\n4\n5");
+}
+
+#[test]
+fn e2e_method_calling_sibling_method_on_self() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    impl Point {
+        fn x_val(self) -> Int {
+            return self.x
+        }
+
+        fn double_x(self) -> Int {
+            return self.x_val() * 2
+        }
+    }
+
+    fn main() {
+        let p = Point(x: 5, y: 0)
+        print(p.double_x())
+    }"#;
+    let rs = run_oxidized(src, "method_self_call.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "10");
+}
+
+#[test]
+fn e2e_collection_builtin_generalizes_to_struct_method() {
+    let src = r#"struct Stack {
+        items: List
+    }
+
+    impl Stack {
+        fn push(self, v: Int) -> Int {
+            return len(self.items) + v
+        }
+
+        fn size(self) -> Int {
+            return len(self.items)
+        }
+    }
+
+    fn main() {
+        let s = Stack(items: [1, 2, 3])
+        print(push(s, 10))
+        print(s.push(20))
+        print(s.size())
+        let xs = [1, 2, 3]
+        print(push(xs, 4)[3])
+    }"#;
+    let rs = run_oxidized(src, "collection.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "13\n23\n3\n4");
+}
+
+#[test]
+fn e2e_method_call_on_undefined_method_is_a_typecheck_error() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    impl Point {
+        fn dist(self) -> Int {
+            return self.x
+        }
+    }
+
+    fn main() {
+        let p = Point(x: 1, y: 2)
+        print(p.nope())
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("no method"), "error was: {err}");
+}
+
+#[test]
 fn e2e_struct_field_typecheck_catches_missing_field() {
     let src = r#"struct Point {
         x: Int,
@@ -350,6 +615,253 @@ fn e2e_function_as_first_class_value() {
     let bin = rustc(&rs);
     let got = run_bin(&bin);
     assert_eq!(got, "6\n11\n20");
+}
+
+#[test]
+fn e2e_closure_captures_by_value_and_is_unaffected_by_later_mutation() {
+    let src = r#"fn main() {
+        let y = 10
+        let addY = fn(x) {
+            return x + y
+        }
+        print(addY(5))
+        y = 999
+        print(addY(5))
+    }"#;
+    let rs = run_oxidized(src, "closure_capture.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "15\n15");
+}
+
+#[test]
+fn e2e_closure_called_multiple_times() {
+    let src = r#"fn main() {
+        let y = 100
+        let f = fn(x) {
+            return x + y
+        }
+        print(f(1))
+        print(f(2))
+        print(f(3))
+    }"#;
+    let rs = run_oxidized(src, "closure_repeat.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "101\n102\n103");
+}
+
+#[test]
+fn e2e_lambda_param_shadowing_does_not_capture_outer_variable() {
+    let src = r#"fn main() {
+        let y = 1000
+        let f = fn(y) {
+            return y * 2
+        }
+        print(f(3))
+    }"#;
+    let rs = run_oxidized(src, "closure_shadow.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6");
+}
+
+#[test]
+fn e2e_nested_closures_capture_transitively() {
+    let src = r#"fn main() {
+        let outer = 100
+        let make_adder = fn(a) {
+            return fn(b) {
+                return a + b + outer
+            }
+        }
+        let add5 = make_adder(5)
+        print(add5(2))
+        outer = 0
+        print(add5(2))
+    }"#;
+    let rs = run_oxidized(src, "closure_nested.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "107\n107");
+}
+
+#[test]
+fn e2e_closure_passed_as_higher_order_argument() {
+    let src = r#"fn apply(f, x) {
+        return f(x)
+    }
+
+    fn main() {
+        let y = 10
+        let addY = fn(x) {
+            return x + y
+        }
+        print(apply(addY, 1))
+    }"#;
+    let rs = run_oxidized(src, "closure_apply.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "11");
+}
+
+#[test]
+fn e2e_closure_can_call_struct_method_on_captured_receiver() {
+    let src = r#"struct Point {
+        x: Int,
+        y: Int
+    }
+
+    impl Point {
+        fn dist(self) -> Int {
+            return self.x + self.y
+        }
+    }
+
+    fn main() {
+        let p = Point(x: 3, y: 4)
+        let getDist = fn() {
+            return p.dist()
+        }
+        print(getDist())
+    }"#;
+    let rs = run_oxidized(src, "closure_struct.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "7");
+}
+
+#[test]
+fn e2e_lambda_mutating_captured_variable_is_a_typecheck_error() {
+    let src = r#"fn main() {
+        let counter = 0
+        let inc = fn() {
+            counter = counter + 1
+            return counter
+        }
+        print(inc())
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("captured by value"), "error was: {err}");
+}
+
+#[test]
+fn e2e_lambda_rejects_typed_param() {
+    let src = r#"fn main() {
+        let f = fn(x: i32) {
+            return x
+        }
+        print(f(1))
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("parse error"), "error was: {err}");
+}
+
+#[test]
+fn e2e_enum_construction_and_match() {
+    let src = r#"enum Shape {
+        Circle(Int),
+        Rect(Int, Int),
+        Point
+    }
+
+    fn area(s) {
+        return match s {
+            Circle(r) => r * r * 3,
+            Rect(w, h) => w * h,
+            Point() => 0
+        }
+    }
+
+    fn main() {
+        let c = Shape::Circle(5)
+        let r = Shape::Rect(3, 4)
+        let p = Shape::Point()
+        print(area(c))
+        print(area(r))
+        print(area(p))
+    }"#;
+    let rs = run_oxidized(src, "enum_match.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "75\n12\n0");
+}
+
+#[test]
+fn e2e_enum_value_prints_variant_and_payload() {
+    let src = r#"enum Shape {
+        Circle(Int)
+    }
+
+    fn main() {
+        let c = Shape::Circle(5)
+        print(c)
+    }"#;
+    let rs = run_oxidized(src, "enum_print.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "Circle(5)");
+}
+
+#[test]
+fn e2e_match_with_literal_and_binding_catch_all() {
+    let src = r#"fn describe(n) {
+        return match n {
+            0 => "zero",
+            1 => "one",
+            x => "many"
+        }
+    }
+
+    fn main() {
+        print(describe(0))
+        print(describe(1))
+        print(describe(5))
+    }"#;
+    let rs = run_oxidized(src, "match_literal.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "zero\none\nmany");
+}
+
+#[test]
+fn e2e_match_with_wildcard_catch_all() {
+    let src = r#"enum Shape {
+        Circle(Int),
+        Rect(Int, Int),
+        Point
+    }
+
+    fn main() {
+        let c = Shape::Circle(5)
+        let a = match c {
+            Circle(r) => r,
+            _ => 0
+        }
+        print(a)
+    }"#;
+    let rs = run_oxidized(src, "match_wildcard.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5");
+}
+
+#[test]
+fn e2e_non_exhaustive_match_is_a_typecheck_error() {
+    let src = r#"enum Shape {
+        Circle(Int),
+        Point
+    }
+
+    fn main() {
+        let c = Shape::Circle(5)
+        let a = match c {
+            Circle(r) => r
+        }
+        print(a)
+    }"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("not exhaustive"), "error was: {err}");
 }
 
 #[test]
