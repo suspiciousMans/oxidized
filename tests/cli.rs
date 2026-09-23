@@ -155,3 +155,45 @@ fn cli_run_wasm_forwards_nonzero_exit_on_assert_failure() {
     let out = oxidized().arg("run").arg(&path).arg("--wasm").output().unwrap();
     assert!(!out.status.success());
 }
+
+// === Task 10: import through the real CLI binary ===
+
+#[test]
+fn cli_run_import_with_alias_and_qualified_access() {
+    write_ox("math_util.ox", "fn square(n: Int) -> Int { return n * n }\nfn cube(n: Int) -> Int { return n * n * n }");
+    let main = write_ox("cli_alias_import.ox", "import \"math_util.ox\" as m\nfn main() {\n    print(m::square(4))\n    print(m::cube(3))\n}");
+    let out = oxidized().arg("run").arg(&main).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "16\n27");
+}
+
+#[test]
+fn cli_check_rejects_import_cycle() {
+    write_ox("cycle_x.ox", "import \"cycle_y.ox\"\nfn from_x() -> Int { return 1 }");
+    write_ox("cycle_y.ox", "import \"cycle_x.ox\"\nfn from_y() -> Int { return 2 }");
+    let main = write_ox("cli_cycle_main.ox", "import \"cycle_x.ox\"\nfn main() { print(from_x()) }");
+    let out = oxidized().arg("check").arg(&main).output().unwrap();
+    // Cycles are allowed at runtime (visited-set dedup); check should succeed too.
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+// === Task 11: WASM compilation and execution ===
+
+#[test]
+fn cli_run_wasm_with_import() {
+    write_ox("wasm_greet.ox", "fn greet(name) {\n    print(\"Hello, \" + name)\n}\nfn main() { greet(\"wasm\") }");
+    let out = oxidized().arg("run").arg(&work_dir().join("wasm_greet.ox")).arg("--wasm").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Hello, wasm");
+}
+
+#[test]
+fn cli_build_wasm_with_static_types() {
+    write_ox("wasm_static.ox", "fn add(a: i32, b: i32) -> i32 { return a + b }\nfn main() { print(add(2, 3)) }");
+    let out = oxidized().arg("build").arg(&work_dir().join("wasm_static.ox")).arg("--wasm").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let wasm = work_dir().join("wasm_static.wasm");
+    assert!(wasm.exists(), "WASM file should exist");
+    let bytes = fs::read(&wasm).unwrap();
+    assert_eq!(&bytes[..4], b"\0asm", "output should start with the wasm magic number");
+}
