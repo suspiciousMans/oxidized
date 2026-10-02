@@ -184,6 +184,18 @@ impl<'a> Parser<'a> {
 
     fn parse_fn(&mut self) -> Result<StmtKind, String> {
         self.bump();
+        // `fn native name(...)` — an optional `native` modifier between the
+        // `fn` keyword and the name. A native declaration has no oxidized
+        // body to parse, so the `;`-terminated signature form is accepted
+        // here; a braced body is still parsed (and simply never transpiled)
+        // so the error surfaces as a missing host symbol at link time
+        // rather than as a confusing parse error.
+        let is_native = if self.peek() == Some(&Token::Native) {
+            self.bump();
+            true
+        } else {
+            false
+        };
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
@@ -202,8 +214,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let body = self.parse_block()?;
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body }))
+        let body = if is_native && self.peek() == Some(&Token::Semicolon) {
+            self.bump();
+            Vec::new()
+        } else {
+            self.parse_block()?
+        };
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a

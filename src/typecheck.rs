@@ -242,6 +242,11 @@ fn check_arg_types(
 /// ...) whose body can fall off its end without returning one. Untyped and
 /// struct-typed functions return `None` in that case instead.
 fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>, span: Span) {
+    // A `fn native` declaration has no body to return from — the host
+    // crate's implementation is responsible for its own return type.
+    if fd.is_native {
+        return;
+    }
     let Some(ann) = &fd.return_type else { return };
     let ty = rust_type_for(ann);
     if fd.name != "main" && ty != "DynamicValue" && !always_returns(&fd.body) {

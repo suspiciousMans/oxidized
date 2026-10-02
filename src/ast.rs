@@ -185,6 +185,12 @@ pub struct FunctionDef {
     pub params: Vec<(String, Option<TypeAnn>)>,
     pub return_type: Option<TypeAnn>,
     pub body: Vec<Stmt>,
+    /// `fn native name(...)` — a declaration of a function implemented in
+    /// Rust by the embedder rather than in oxidized. The signature is
+    /// checked and used for arity/type-checking call sites, but the body is
+    /// never transpiled: a call emits a plain Rust call to that name, so
+    /// the host crate must provide a matching `fn` (see `emit_native_def`).
+    pub is_native: bool,
 }
 
 /// A statement paired with the source location it starts at — see `Span`.

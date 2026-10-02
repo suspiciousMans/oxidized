@@ -19,6 +19,8 @@ pub enum Token {
     As,
     Import,
     Return,
+    /// `native` — modifier on a `fn` declaration (see `ast::FunctionDef::is_native`)
+    Native,
     Print,
     Assert,
     True,
@@ -238,6 +240,7 @@ fn read_ident(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         "as" => Token::As,
         "import" => Token::Import,
         "return" => Token::Return,
+        "native" => Token::Native,
         "print" => Token::Print,
         "assert" => Token::Assert,
         "true" => Token::True,

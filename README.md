@@ -463,6 +463,59 @@ scrutinee whose type isn't statically known skips this check entirely,
 consistent with every other check in this language never flagging a value
 of unknown type.
 
+### Calling Rust from oxidized (`fn native`)
+
+A `fn native` declaration says "this function is implemented by my Rust host,
+not here". It's a signature with no body:
+
+```
+fn native engine_spawn(x: Float, y: Float);
+fn native world_seed() -> Int;
+
+fn main() {
+    print(world_seed())
+}
+```
+
+The host supplies the implementation. The generated Rust calls it as an
+ordinary Rust function, so it needs no wrapper or dynamic dispatch — whatever
+signature you declare is the signature the host must provide. This is the
+seam for embedding: a game engine, a GPU binding library, an FFI to another
+language, or a C API.
+
+The host has to put its natives in one place, a module named
+`__oxidized_natives` that re-exports them:
+
+```rust
+// in the host crate
+pub fn engine_spawn(x: f64, y: f64) { /* ... */ }
+pub fn world_seed() -> i64 { 1337 }
+
+pub mod __oxidized_natives {
+    pub use super::{engine_spawn, world_seed};
+}
+
+pub mod ox { include!("generated.rs"); }  // the transpiled program
+```
+
+Rules worth knowing:
+
+- Parameter and return types are checked at call sites exactly like a normal
+  function — wrong arity or a mismatched type is a type error, not a runtime
+  surprise. **Every param and return type should be annotated**; an unannotated
+  one defaults to `DynamicValue`, which won't match a plain Rust signature.
+- A native declared `-> Int` is not subject to the "not every path returns a
+  value" check, since there's no body to return from.
+- The declaration emits no Rust code, so it won't collide with the host's own
+  definition of the same name. Calls are emitted as direct Rust calls with the
+  declared types.
+- A native can only be implemented by the host — oxidized emits nothing for it,
+  so `oxidized run` on a file with natives won't link on its own. That's the
+  point: use `oxidized build` and hand the `.rs` to your host.
+- Names are resolved from the host, so a native can be shadowed by a top-level
+  oxidized function of the same name — the duplicate-name check doesn't
+  distinguish them. Keep native names distinct.
+
 ### Modules
 
 ```
