@@ -1,0 +1,278 @@
+# Oxidized Language — Development Roadmap
+
+Triaged by model fit and implementation complexity. Last updated: October 2026.
+
+## Quick Reference
+
+| Tier | Count | Total Effort | Model | Focus |
+|------|-------|--------------|-------|-------|
+| **Haiku** | 6 | ~10-15 hrs | Fast, straightforward plumbing | Pure wins, low risk |
+| **Sonnet** | 3 | ~8-11 hrs | Balanced design + impl | Isolated features |
+| **Opus** | 4 | ~17-26 hrs | Deep reasoning, architecture | System redesign |
+
+---
+
+## Phase 1: Haiku (Quick Wins)
+
+**Duration:** ~10-15 hours | **Risk:** Very Low | **Can run in parallel**
+
+These are pure plumbing exercises with zero architectural risk.
+
+### 1. Unary minus on floats
+- **Effort:** 30 min
+- **Risk:** Very Low
+- **What:** Fix parsing of `-5.0` — currently likely fails as a grammar edge case
+- **Why:** Common literal form, easy test case
+- **Implementation:** Test case first, then fix parser or transpiler's unary minus + float handling
+- **Status:** Not started
+
+### 2. Typecheck error spans (PRIORITY)
+- **Effort:** 1 hour
+- **Risk:** Low
+- **What:** Wire line/col information through to checker diagnostics so errors report *where* they are
+- **Why:** Unblocks better error messages everywhere; lexer/parser already compute positions
+- **Implementation:** Add `span` field to diagnostic struct, thread through checker, format in output
+- **Status:** Not started
+- **Unlocks:** Phase 2 item #3 (Better error messages)
+
+### 3. Transpiler output quality
+- **Effort:** 2-3 hours
+- **Risk:** Low
+- **What:** Remove unnecessary parentheses, reduce defensive cloning in generated Rust
+- **Why:** Every generated file has 3+ rustc warnings; improves readability without changing semantics
+- **Implementation:** Search `src/transpiler.rs` for paren/clone generation patterns, apply targeted rewrites
+- **Status:** Not started
+- **Notes:** This is cosmetic but real — current output is functionally correct but syntactically noisy
+
+### 4. WASM CLI args + stdin
+- **Effort:** 1-2 hours
+- **Risk:** Low
+- **What:** Add `args()` and `read_line()` builtins for WebAssembly programs under Node WASI
+- **Why:** Makes WASM programs less of toys, more practically useful
+- **Implementation:** Add builtins to transpiler runtime header, test under Node with WASI
+- **Status:** Not started
+- **Depends on:** WASM support (already implemented)
+
+### 5. Benchmark suite
+- **Effort:** 2-3 hours
+- **Risk:** Low
+- **What:** Harness for measuring transpile speed, binary size, runtime performance
+- **Why:** Establish baseline, catch regressions, inform optimization priorities
+- **Implementation:** Write representative `.ox` programs, measure via `time` and `size`, track in CI
+- **Status:** Not started
+
+### 6. Fuzz testing
+- **Effort:** 1-2 hours (initial), ongoing
+- **Risk:** Low
+- **What:** Use cargo-fuzz to find crashes on random lexer/parser/transpiler input
+- **Why:** Robustness; catch edge cases before they become real bugs
+- **Implementation:** Target lexer, parser, and transpiler with fuzzer, add to CI
+- **Status:** Not started
+
+---
+
+## Phase 2: Sonnet (Isolated Features)
+
+**Duration:** ~8-11 hours | **Risk:** Low-Medium | **Run sequentially**
+
+These have design choices but clear, isolated scope. Build on Haiku's foundations.
+
+### 1. String interpolation
+- **Effort:** 2 hours
+- **Risk:** Low-Medium
+- **What:** `"hello {name}"` syntax — interpolate variables/expressions into string literals
+- **Why:** Common feature, high user value, moderate implementation
+- **Implementation:** 
+  - Lexer: recognize `{}` inside strings as special
+  - Parser: build expression tree inside braces
+  - Transpiler: generate Rust string concatenation
+- **Status:** Not started
+- **Depends on:** Nothing hard; works standalone
+- **Unlocks:** Sets foundation for template-like string work
+
+### 2. Tuples
+- **Effort:** 3-4 hours
+- **Risk:** Medium
+- **What:** First-class tuple type `(Int, String, Bool)` with destructuring in patterns
+- **Why:** Enables multi-value returns, pattern matching on groups; small, contained feature
+- **Implementation:**
+  - Add `Tuple(Vec<Type>)` to AST Type enum
+  - Parser: recognize `(expr, expr, ...)` as tuple literal
+  - Typecheck: validate tuple construction and destructuring
+  - Transpiler: emit Rust tuples
+  - Patterns: extend match to destructure tuples
+- **Status:** Not started
+- **Depends on:** Pattern matching (already exists for enums, reuse)
+- **Notes:** Good foundation feature; enables cleaner multi-value returns
+
+### 3. Better error messages
+- **Effort:** 3-4 hours
+- **Risk:** Low
+- **What:** Add context, suggestions, and clarity to all diagnostics
+- **Why:** Dramatically improves developer experience
+- **Implementation:**
+  - Audit all error paths in lexer, parser, typecheck
+  - Add source context (show the line, underline the problem)
+  - Write suggestions for common mistakes (e.g., "did you mean X?")
+  - Use spans from Phase 1 item #2
+- **Status:** Not started
+- **Depends on:** Typecheck error spans (Phase 1 #2)
+- **Examples:**
+  - Instead of: `type mismatch: 'x' is annotated 'i32' but assigned String`
+  - Better: `error: type mismatch at line 5, col 12\n    let x: i32 = "hello"\n           ^^^       ^^^^^^^\n    expected i32, got String`
+
+---
+
+## Phase 3: Opus (System Work)
+
+**Duration:** ~17-26 hours | **Risk:** High | **Run one at a time**
+
+These require architectural decisions and system-level thinking. Safer after Phase 1-2 stabilize.
+
+### 1. Recursive data structures
+- **Effort:** 4-5 hours
+- **Risk:** High
+- **What:** Allow structs to reference their own type: `struct Node { val: Int, next: Node }`
+- **Why:** Enables trees, linked lists, real data structures
+- **Implementation:**
+  - Two-pass type resolution (first pass: collect names, second: resolve fields)
+  - Cycle detection (reject infinite recursion like `struct A { b: B } struct B { a: A }`)
+  - Handle Rust size/alignment implications (may need `Box` for indirection)
+  - Transpiler: generate appropriate Rust types
+- **Status:** Not started
+- **Depends on:** Struct system (already in place)
+- **Complexity notes:** Subtle interaction with transpiler output; needs careful handling
+
+### 2. Operator overloading
+- **Effort:** 3-4 hours
+- **Risk:** Medium
+- **What:** Let structs define `+`, `-`, `*`, etc. via method dispatch
+- **Why:** Makes structs feel natural; enables numeric-like types (Complex, Vector, etc.)
+- **Implementation:**
+  - Extend parser to recognize operator names (e.g., `fn __add__(self, other: T) -> T`)
+  - Checker: validate operator arity/types
+  - Transpiler: route `a + b` to `a.__add__(b)` when `a` has that method
+  - Precedence/associativity: inherit from operator, not method
+- **Status:** Not started
+- **Depends on:** Method system (already exists)
+- **Design notes:** What operators are overloadable? All? Just arithmetic?
+
+### 3. Const evaluation
+- **Effort:** 4-6 hours
+- **Risk:** High
+- **What:** Compile-time function evaluation and constant folding
+- **Why:** Performance optimization, cleaner code for constants
+- **Implementation:**
+  - New `const fn` declaration syntax (or `const` blocks)
+  - Separate evaluator that runs at compile time
+  - Fold results into AST (compile-time values become literals)
+  - Restrict side effects (no I/O, limited builtins)
+- **Status:** Not started
+- **Depends on:** Nothing hard, but interacts with type system
+- **Design notes:** 
+  - Decide Rust-like restrictions (what can/can't be in const fns?)
+  - When to evaluate? All calls, or marked `const` calls?
+  - Error handling: what if const evaluation fails?
+
+### 4. Traits / Interfaces
+- **Effort:** 6-8 hours
+- **Risk:** High
+- **What:** Proper protocol mechanism for defining and implementing contracts
+- **Why:** Major expressiveness gain; enables generic algorithms, polymorphism
+- **Implementation:**
+  - New `trait` declaration syntax
+  - `impl Trait for Type` blocks
+  - Typecheck: enforce trait method signatures
+  - Transpiler: static or dynamic dispatch? (decide based on design)
+  - Pattern: struct method dispatch already exists; extend it
+- **Status:** Not started
+- **Depends on:** Nothing hard, but big change to type system
+- **Design notes:**
+  - Static dispatch only (like current methods) or dynamic (vtables)?
+  - Trait bounds on generics? (e.g., `fn foo<T: Printable>(x: T)`)
+  - Default implementations?
+  - Multiple trait implementation per type?
+
+---
+
+## Recommended Sequencing
+
+### Quick Path (Haiku items 1-4, ~5 hours)
+If you want immediate wins with zero risk:
+1. **Unary minus on floats** (30 min) — one-liner fix
+2. **Typecheck error spans** (1 hr) — high value, low effort
+3. **Transpiler output quality** (2-3 hrs) — improves every generated file
+4. **WASM CLI args + stdin** (1-2 hrs) — makes WASM practical
+
+### Full Phase 1 (Haiku, ~15 hours)
+Parallel execution on items 1-6. Establishes solid foundation.
+
+### Medium Path (Phase 1 + Sonnet items 1-2, ~12 hours)
+After Phase 1, add string interpolation and tuples. Small, self-contained features.
+
+### Ambitious Path (All of Phase 1 + Phase 2, ~23 hours)
+Complete foundation + feature work. Stable checkpoint.
+
+### Long-term (Phase 3, as desired)
+Each Opus item is independent; pick based on what matters most (recursive structures unlock real programs; traits unlock polymorphism; const eval is more of an optimization).
+
+---
+
+## Implementation Notes
+
+### Where to Make Changes
+
+- **Lexer:** `src/lexer.rs` — tokenization
+- **Parser:** `src/parser.rs` — grammar, AST building
+- **AST:** `src/ast.rs` — type definitions
+- **Typecheck:** `src/typecheck.rs` — static analysis
+- **Transpiler:** `src/transpiler.rs` — Rust codegen
+- **Pipeline:** `src/pipeline.rs` — orchestration
+- **Tests:** `tests/integration_new_tests.rs` — end-to-end tests
+
+### Testing Strategy
+
+1. **Unit test first:** Test in the relevant module (e.g., lexer tests in `lexer.rs`)
+2. **Integration test:** Add end-to-end test in `tests/integration_new_tests.rs`
+3. **Example:** Create a `.ox` file in `examples/` showcasing the feature
+4. **Run full suite:** `cargo test` before submitting
+
+### CI/Safety
+
+- `cargo test --lib` — unit tests only
+- `cargo test` — full suite including integration tests
+- Clear `/tmp/ox_integration` and `/tmp/oxidized_run` if stale files block reruns
+
+---
+
+## Known Challenges
+
+### Typecheck Limitations
+- Error diagnostics currently have no source location (being fixed in Phase 1 #2)
+- No source location means finding the offending line requires reading code manually
+
+### Transpiler Limitations
+- Generated Rust has defensive cloning (being addressed in Phase 1 #3)
+- `rustc` generates warnings about generated code style (harmless, not errors)
+
+### Design Unknowns
+- For Opus items: semantics of const evaluation, trait dispatch strategy, operator overloading syntax
+- These should be designed *before* implementation to avoid rework
+
+---
+
+## Success Criteria
+
+- **Phase 1:** All 6 Haiku items merged; no test failures; generated Rust has fewer warnings
+- **Phase 2:** String interpolation + Tuples + Better errors; existing tests still pass; new examples showcase features
+- **Phase 3:** Each Opus item is tested end-to-end; design decisions documented in commit messages
+
+---
+
+## Related Files
+
+- `README.md` — language tour and feature overview
+- `/home/_l/oxidized/examples/` — reference programs
+- `oxidized-language` skill — syntax reference and patterns
+- `oxidized` skill — CLI usage
+- `oxidized-debug` skill — error diagnosis
