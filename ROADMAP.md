@@ -4,11 +4,23 @@ Triaged by model fit and implementation complexity. Last updated: October 2026.
 
 ## Quick Reference
 
-| Tier | Count | Total Effort | Model | Focus |
-|------|-------|--------------|-------|-------|
-| **Haiku** | 6 | ~10-15 hrs | Fast, straightforward plumbing | Pure wins, low risk |
-| **Sonnet** | 3 | ~8-11 hrs | Balanced design + impl | Isolated features |
-| **Opus** | 4 | ~17-26 hrs | Deep reasoning, architecture | System redesign |
+### Effort by Model (All 13 Items)
+
+| Model | Phase 1 | Phase 2 | Phase 3 | Total | Testing/Integration | Real Time |
+|-------|---------|---------|---------|-------|---------------------|-----------|
+| **Haiku** | 8-12.5 hrs | 9-12 hrs | 33.5-49.5 hrs | **50.5-74 hrs** | ~5-10 hrs | ~55-84 hrs |
+| **Sonnet** | 6-8.8 hrs | 6-7.5 hrs | 25.5-33 hrs | **37.5-49.2 hrs** | ~5-10 hrs | ~42-59 hrs |
+| **Opus** | 4.5-6.8 hrs | 4.5-6 hrs | 20-25.5 hrs | **29-38.2 hrs** | ~5-10 hrs | **34-48 hrs** |
+
+**Savings:** Opus is 43-48% faster than Haiku, 22-23% faster than Sonnet.
+
+### Tier Overview
+
+| Tier | Count | Model | Haiku Time | Sonnet Time | Opus Time |
+|------|-------|-------|-----------|------------|-----------|
+| **Phase 1** (Haiku) | 6 | Best: Haiku | 8-12.5 hrs | 6-8.8 hrs | 4.5-6.8 hrs |
+| **Phase 2** (Sonnet) | 3 | Best: Sonnet | 9-12 hrs | 6-7.5 hrs | 4.5-6 hrs |
+| **Phase 3** (Opus) | 4 | Best: Opus | 33.5-49.5 hrs | 25.5-33 hrs | 20-25.5 hrs |
 
 ---
 
@@ -194,6 +206,46 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Multiple trait implementation per type?
 
 ---
+
+## Time Budgets & Model Selection
+
+### By Available Time
+
+**10 hours:**
+- Phase 1 only with Opus (4.5-6.8 hrs model + 2-4 hrs testing) = ~6.5-10.8 hrs real time
+- Get: Better diagnostics, cleaner output, WASM input support
+- Skip: All features
+
+**20 hours:**
+- Phases 1-2 with Opus (8.5-12.8 hrs model + 3-5 hrs testing) = ~11-18 hrs real time
+- Get: Better diagnostics, tuples, string interpolation, better errors
+- Skip: Major features (recursive structures, traits)
+
+**30-35 hours:**
+- All phases with Opus (20-25.5 hrs model + 5-10 hrs testing) = ~25-35 hrs real time
+- Get: Everything
+- Optimal: Opus for traits (saves 7+ hrs vs Haiku)
+
+**50+ hours:**
+- Full roadmap with careful optimization
+- Use: Haiku for Phase 1, Sonnet for Phase 2, Opus for Phase 3
+- Get: All features, high confidence design, room for iteration
+
+### Model Selection by Task
+
+| Task | Best Model | Why | Time Saving |
+|------|-----------|-----|-------------|
+| **Phase 1** (bug fixes, quality) | Haiku or Sonnet | All models similar, Haiku is cheap | 10-20% |
+| **Phase 2** (tuples, strings, errors) | Sonnet | Good design, fewer mistakes | 25-35% |
+| **Phase 3: Recursive structures** | Sonnet | Algorithm design, good enough | 20-30% |
+| **Phase 3: Traits** | **Opus** | Type system design, method resolution | **35-45%** |
+| **Phase 3: Other (operator overloading, const)** | Sonnet | Moderate complexity, cost-efficient | 25-30% |
+
+**Fastest path (all features in minimal time):**
+- Use Opus for traits (saves 7-14 hours vs other models)
+- Use Sonnet for recursive structures (good balance)
+- Use Haiku/Sonnet for everything else
+- Total: ~35-45 real hours (vs 55-84 with Haiku)
 
 ## Recommended Sequencing
 
