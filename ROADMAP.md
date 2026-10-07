@@ -33,6 +33,7 @@ These are pure plumbing exercises with zero architectural risk.
 ### 1. Unary minus on floats
 - **Effort:** 30 min
 - **Risk:** Very Low
+- **Status:** ✅ Already implemented
 - **What:** Fix parsing of `-5.0` — currently likely fails as a grammar edge case
 - **Why:** Common literal form, easy test case
 - **Implementation:** Test case first, then fix parser or transpiler's unary minus + float handling
@@ -41,6 +42,7 @@ These are pure plumbing exercises with zero architectural risk.
 ### 2. Typecheck error spans (PRIORITY)
 - **Effort:** 1 hour
 - **Risk:** Low
+- **Status:** ✅ Already implemented
 - **What:** Wire line/col information through to checker diagnostics so errors report *where* they are
 - **Why:** Unblocks better error messages everywhere; lexer/parser already compute positions
 - **Implementation:** Add `span` field to diagnostic struct, thread through checker, format in output
