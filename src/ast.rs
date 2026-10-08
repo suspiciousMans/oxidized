@@ -23,6 +23,48 @@ pub enum TypeAnn {
     // Stored as the user wrote it (e.g. "i32", "String"); the
     // transpiler maps common names to Rust types in a separate step.
     Name(String),
+    /// `Box<T>` — a deliberately *indirect* reference to `T`. This is the
+    /// only generic type constructor in v1, and it exists for one reason:
+    /// a struct field whose type refers (directly or through other structs)
+    /// back to the struct being declared is an infinitely large type, and
+    /// `Box` is how the declaration says "this field is a pointer to a `T`,
+    /// not a `T` inline" — see `typecheck::check_struct_types`, which
+    /// rejects such a cycle unless some edge along it is boxed.
+    ///
+    /// It has no effect on generated code: every oxidized struct value is a
+    /// `DynamicValue::Struct` whose fields already live behind a heap
+    /// `Vec`, so the generated Rust is finite-sized with or without it (see
+    /// `transpiler::rust_type_for`).
+    Boxed(Box<TypeAnn>),
+}
+
+impl TypeAnn {
+    /// The type name this annotation ultimately refers to, looking through
+    /// any `Box<...>` layers — e.g. `"Node"` for both `Node` and
+    /// `Box<Box<Node>>`.
+    pub fn base_name(&self) -> &str {
+        match self {
+            TypeAnn::Name(n) => n,
+            TypeAnn::Boxed(inner) => inner.base_name(),
+        }
+    }
+
+    /// Whether this annotation puts a pointer between the declaring type
+    /// and `base_name` — i.e. whether it breaks a size cycle.
+    pub fn is_indirect(&self) -> bool {
+        matches!(self, TypeAnn::Boxed(_))
+    }
+}
+
+impl std::fmt::Display for TypeAnn {
+    /// Renders the annotation as the user would write it — used in
+    /// diagnostics that quote a declared type.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeAnn::Name(n) => write!(f, "{n}"),
+            TypeAnn::Boxed(inner) => write!(f, "Box<{inner}>"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -898,3 +898,257 @@ fn e2e_traits_example_file_compiles() {
     let got = run_bin(&bin);
     assert!(!got.is_empty(), "output was empty");
 }
+
+// ===========================
+// Phase 3 #1: Recursive data structures
+// ===========================
+
+#[test]
+fn e2e_recursive_struct_linked_list() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Box<Node>
+}
+
+fn main() {
+    let c = Node(val: 3, next: None)
+    let b = Node(val: 2, next: c)
+    let a = Node(val: 1, next: b)
+
+    let cur = a
+    let total = 0
+    while cur != None {
+        total = total + cur.val
+        cur = cur.next
+    }
+    print(total)
+}
+"#;
+    let rs = run_oxidized(src, "recursive_list.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6");
+}
+
+#[test]
+fn e2e_recursive_struct_binary_tree() {
+    let src = r#"
+struct Tree {
+    val: Int,
+    left: Box<Tree>,
+    right: Box<Tree>
+}
+
+fn sum(t) -> Int {
+    if t == None {
+        return 0
+    }
+    return t.val + sum(t.left) + sum(t.right)
+}
+
+fn main() {
+    let l = Tree(val: 1, left: None, right: None)
+    let r = Tree(val: 2, left: None, right: None)
+    let root = Tree(val: 10, left: l, right: r)
+    print(sum(root))
+    print(root.left.val)
+}
+"#;
+    let rs = run_oxidized(src, "recursive_tree.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "13\n1");
+}
+
+#[test]
+fn e2e_boxed_type_in_fn_signature() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Box<Node>
+}
+
+fn head_val(n: Box<Node>) -> Int {
+    return n.val
+}
+
+fn main() {
+    let n = Node(val: 7, next: None)
+    print(head_val(n))
+}
+"#;
+    let rs = run_oxidized(src, "boxed_param.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "7");
+}
+
+#[test]
+fn self_recursive_struct_without_indirection_is_rejected() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Node
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("infinitely recursive") && err.contains("Box<"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn mutually_recursive_structs_without_indirection_are_rejected() {
+    let src = r#"
+struct A {
+    b: B
+}
+
+struct B {
+    a: A
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("infinitely recursive") && err.contains("A -> B -> A"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn e2e_mutually_recursive_structs_with_indirection_are_accepted() {
+    let src = r#"
+struct A {
+    tag: Int,
+    b: Box<B>
+}
+
+struct B {
+    tag: Int,
+    a: Box<A>
+}
+
+fn main() {
+    let leaf = B(tag: 2, a: None)
+    let root = A(tag: 1, b: leaf)
+    print(root.tag)
+    print(root.b.tag)
+}
+"#;
+    let rs = run_oxidized(src, "mutual_box.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1\n2");
+}
+
+#[test]
+fn struct_field_with_unknown_type_is_rejected() {
+    let src = r#"
+struct Holder {
+    thing: Nope
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("unknown type `Nope`"), "error was: {err}");
+}
+
+#[test]
+fn boxed_field_of_unknown_type_is_rejected() {
+    let src = r#"
+struct Holder {
+    thing: Box<Nope>
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("unknown type `Nope`"), "error was: {err}");
+}
+
+// Two-pass resolution: a field may name a struct declared later in the file
+// (or the struct being declared), which a single forward pass couldn't see.
+#[test]
+fn e2e_field_may_name_a_struct_declared_later() {
+    let src = r#"
+struct Outer {
+    inner: Box<Inner>
+}
+
+struct Inner {
+    v: Int
+}
+
+fn main() {
+    let i = Inner(v: 5)
+    let o = Outer(inner: i)
+    print(o.inner.v)
+}
+"#;
+    let rs = run_oxidized(src, "forward_field_type.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5");
+}
+
+// A struct field holding a *list* of the same struct isn't a size cycle —
+// the list is its own indirection.
+#[test]
+fn e2e_struct_holding_list_of_itself_is_accepted() {
+    let src = r#"
+struct NodeL {
+    val: Int,
+    kids: List
+}
+
+fn main() {
+    let a = NodeL(val: 1, kids: [])
+    let b = NodeL(val: 2, kids: [a])
+    print(b.val)
+    print(len(b.kids))
+}
+"#;
+    let rs = run_oxidized(src, "list_of_self.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "2\n1");
+}
+
+#[test]
+fn bare_box_without_type_argument_is_rejected() {
+    let src = r#"
+struct Node {
+    next: Box
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("parse error"), "error was: {err}");
+}
+
+#[test]
+fn e2e_recursive_example_file_compiles() {
+    let src = fs::read_to_string("examples/recursive.ox").expect("examples/recursive.ox");
+    let rs = run_oxidized(&src, "recursive_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}

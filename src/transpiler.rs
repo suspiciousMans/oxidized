@@ -21,6 +21,12 @@ pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
             // rather than emitting a nonexistent Rust type name.
             _ => "DynamicValue".into(),
         },
+        // `Box<T>` is indirection at the declaration level only: a struct
+        // value's fields already live behind a heap `Vec` (see
+        // `DynamicValue::Struct`), so a boxed field needs no extra Rust
+        // pointer to keep the generated type finite-sized, and the boxed
+        // and unboxed forms generate identical code.
+        TypeAnn::Boxed(_) => "DynamicValue".into(),
     }
 }
 
@@ -766,9 +772,11 @@ impl Ctx {
             // struct type — `rust_type_for` already maps it to
             // `DynamicValue` since there's no distinct static Rust type for
             // structs, so this is the only place that name survives.
-            if let Some(t @ TypeAnn::Name(n)) = ty {
+            // `Box<Node>` tracks as `Node` — the indirection isn't part of
+            // the struct identity a method call resolves against.
+            if let Some(t) = ty {
                 if rust_type_for(t) == "DynamicValue" {
-                    self.var_struct_types.insert(name.clone(), n.clone());
+                    self.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
         }
@@ -1740,9 +1748,9 @@ fn emit_stmt(
             }
             if let Expr::StructInit { name: sname, .. } = value {
                 ctx.var_struct_types.insert(name.clone(), sname.clone());
-            } else if let Some(t @ TypeAnn::Name(n)) = ty {
+            } else if let Some(t) = ty {
                 if rust_type_for(t) == "DynamicValue" {
-                    ctx.var_struct_types.insert(name.clone(), n.clone());
+                    ctx.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
         }

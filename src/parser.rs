@@ -101,6 +101,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses one type annotation: a plain type name, or `Box<T>` for an
+    /// explicitly indirect one (see `TypeAnn::Boxed`). `what` names the
+    /// grammar position for the error message, e.g. `"type name in
+    /// parameter"`.
+    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        // `Box` is only ever a type constructor, never a type of its own —
+        // `<`/`>` can't start anything else in a type position, so one token
+        // of lookahead is unambiguous here.
+        if name == "Box" {
+            self.expect(Token::Lt)?;
+            let inner = self.parse_type_ann("a type name inside `Box<...>`")?;
+            self.expect(Token::Gt)?;
+            return Ok(TypeAnn::Boxed(Box::new(inner)));
+        }
+        Ok(TypeAnn::Name(name))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         // Semicolons are optional statement separators — skip them before
         // recording the statement's start span.
@@ -170,11 +192,7 @@ impl<'a> Parser<'a> {
         };
         let ty = if self.peek() == Some(&Token::Colon) {
             self.bump();
-            let err_idx = self.pos.saturating_sub(1);
-            match self.bump() {
-                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected type name after `:`, found {:?}{}", other, self.loc_at(err_idx))),
-            }
+            Some(self.parse_type_ann("type name after `:`")?)
         } else {
             None
         };
@@ -195,11 +213,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
             self.bump();
-            let err_idx = self.pos.saturating_sub(1);
-            match self.bump() {
-                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected return type after `->`, found {:?}{}", other, self.loc_at(err_idx))),
-            }
+            Some(self.parse_type_ann("return type after `->`")?)
         } else {
             None
         };
@@ -246,11 +260,7 @@ impl<'a> Parser<'a> {
                 };
                 let ty = if self.peek() == Some(&Token::Colon) {
                     self.bump();
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                        other => return Err(format!("expected type name in parameter, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    Some(self.parse_type_ann("type name in parameter")?)
                 } else {
                     None
                 };
@@ -360,11 +370,7 @@ impl<'a> Parser<'a> {
                 };
                 let ty = if self.peek() == Some(&Token::Colon) {
                     self.bump();
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                        other => return Err(format!("expected type name for field, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    Some(self.parse_type_ann("type name for field")?)
                 } else {
                     None
                 };
@@ -401,11 +407,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     if self.peek() != Some(&Token::RParen) {
                         loop {
-                            let err_idx = self.pos.saturating_sub(1);
-                            match self.bump() {
-                                Token::Ident(ty) => payload.push(TypeAnn::Name(ty.clone())),
-                                other => return Err(format!("expected type name in variant payload, found {:?}{}", other, self.loc_at(err_idx))),
-                            }
+                            payload.push(self.parse_type_ann("type name in variant payload")?);
                             if self.peek() == Some(&Token::Comma) {
                                 self.bump();
                             } else {
@@ -509,11 +511,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
             self.bump();
-            let err_idx = self.pos.saturating_sub(1);
-            match self.bump() {
-                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected return type after `->`, found {:?}{}", other, self.loc_at(err_idx))),
-            }
+            Some(self.parse_type_ann("return type after `->`")?)
         } else {
             None
         };
@@ -739,15 +737,7 @@ impl<'a> Parser<'a> {
                 // `expr as TypeName` — type cast suffix, binds tighter than
                 // binary ops (same precedence tier as `.` field access).
                 self.bump();
-                let err_idx = self.pos.saturating_sub(1);
-                let ty = match self.bump() {
-                    Token::Ident(name) => TypeAnn::Name(name.clone()),
-                    other => return Err(format!(
-                        "expected type name after `as`, found {:?}{}",
-                        other,
-                        self.loc_at(err_idx)
-                    )),
-                };
+                let ty = self.parse_type_ann("type name after `as`")?;
                 expr = Expr::Cast {
                     value: Box::new(expr),
                     ty,
@@ -1917,6 +1907,42 @@ mod tests {
         let src = "impl Rect {\n    fn area(self) -> Float { return self.w }\n}";
         let stmts = parse(src).unwrap();
         assert!(matches!(&stmts[0].kind, StmtKind::ImplBlock { struct_name, .. } if struct_name == "Rect"));
+    }
+
+    #[test]
+    fn parse_boxed_field_type() {
+        let src = "struct Node {\n    val: Int,\n    next: Box<Node>\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::StructDef(sd) => {
+                assert_eq!(sd.fields[0].1, Some(TypeAnn::Name("Int".into())));
+                assert_eq!(
+                    sd.fields[1].1,
+                    Some(TypeAnn::Boxed(Box::new(TypeAnn::Name("Node".into()))))
+                );
+            }
+            other => panic!("expected StructDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_boxed_param_and_return_types() {
+        let src = "fn f(n: Box<Node>) -> Box<Node> { return n }";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
+                let boxed = Some(TypeAnn::Boxed(Box::new(TypeAnn::Name("Node".into()))));
+                assert_eq!(fd.params[0].1, boxed);
+                assert_eq!(fd.return_type, boxed.map(|t| t));
+            }
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_bare_box_is_rejected() {
+        let err = parse("struct Node { next: Box }").unwrap_err();
+        assert!(err.contains("expected Lt"), "error was: {err}");
     }
 
 }

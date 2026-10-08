@@ -143,11 +143,13 @@ impl Scope {
     /// `MethodCall`/`Match` on `name` can resolve its `impl` block or
     /// variants.
     fn track_named_type(&mut self, name: &str, ty: &TypeAnn) {
-        let TypeAnn::Name(n) = ty;
+        // A `Box<Node>`-typed binding holds a `Node` — the indirection
+        // isn't part of the struct identity a method call resolves against.
+        let n = ty.base_name();
         if self.structs.contains_key(n) {
-            self.var_struct_types.insert(name.to_string(), n.clone());
+            self.var_struct_types.insert(name.to_string(), n.to_string());
         } else if self.enums.contains_key(n) {
-            self.var_enum_types.insert(name.to_string(), n.clone());
+            self.var_enum_types.insert(name.to_string(), n.to_string());
         }
     }
 
@@ -209,8 +211,127 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     register_trait_defs(program, &mut scope.traits);
     register_trait_impls(program, &mut scope.trait_impls);
     check_duplicate_defs(program, &mut errors);
+    check_struct_types(program, &scope, &mut errors);
     check_stmts(program, &mut scope, &mut errors);
     errors
+}
+
+/// Resolves every struct field's declared type, then rejects any struct
+/// that would be infinitely large.
+///
+/// This is the second of two passes: `check`'s `register_*` calls have
+/// already collected every declared struct/enum/trait name (pass one), so a
+/// field here may name a struct declared *later* in the file, or the struct
+/// currently being declared — neither of which a single forward pass could
+/// resolve.
+///
+/// A struct that contains itself by value has no finite size, exactly as in
+/// Rust: `struct Node { next: Node }` and the mutual
+/// `struct A { b: B } struct B { a: A }` are both rejected. `Box<T>` makes
+/// the field a reference instead and breaks the cycle — see
+/// `TypeAnn::Boxed` for why that costs nothing in the generated code.
+fn check_struct_types(stmts: &[Stmt], scope: &Scope, errors: &mut Vec<Diagnostic>) {
+    let defs: Vec<(&crate::ast::StructDef, Span)> = stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::StructDef(sd) => Some((sd, stmt.span)),
+            _ => None,
+        })
+        .collect();
+
+    for (sd, span) in &defs {
+        for (fname, fty) in &sd.fields {
+            let Some(fty) = fty else { continue };
+            let base = fty.base_name();
+            // One of the struct's own type params is a legal field type —
+            // it isn't a concrete type to resolve (see `generic_structs`).
+            if sd.type_params.iter().any(|p| p == base) {
+                continue;
+            }
+            if !type_name_is_known(base, scope) {
+                push_diag(errors, *span, format!(
+                    "struct `{}` field `{fname}` has unknown type `{base}`",
+                    sd.name
+                ));
+            }
+        }
+    }
+
+    // One edge per field that holds another struct *by value*; a `Box<...>`
+    // field is a reference and so contributes no edge.
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (sd, _) in &defs {
+        let targets: Vec<&str> = sd
+            .fields
+            .iter()
+            .filter_map(|(_, fty)| fty.as_ref())
+            .filter(|fty| !fty.is_indirect())
+            .map(|fty| fty.base_name())
+            .filter(|base| scope.structs.contains_key(*base))
+            .collect();
+        edges.insert(sd.name.as_str(), targets);
+    }
+
+    let mut reported: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (sd, _) in &defs {
+        if reported.contains(sd.name.as_str()) {
+            continue;
+        }
+        let Some(cycle) = find_struct_cycle(
+            sd.name.as_str(),
+            &edges,
+            &mut Vec::new(),
+            &mut std::collections::HashSet::new(),
+        ) else {
+            continue;
+        };
+        // Report once per cycle, against the struct the cycle closes on
+        // (which isn't necessarily the one the search started from).
+        for n in &cycle {
+            reported.insert(n);
+        }
+        let head = cycle[0];
+        let span = defs
+            .iter()
+            .find(|(d, _)| d.name == head)
+            .map(|(_, sp)| *sp)
+            .unwrap_or_default();
+        push_diag(errors, span, format!(
+            "struct `{head}` is infinitely recursive: {} — a struct can't contain itself by value; \
+             declare one field along that path as `Box<...>` to hold a reference instead",
+            cycle.join(" -> ")
+        ));
+    }
+}
+
+/// Depth-first search for a by-value containment cycle reachable from
+/// `name`, returned as the cycle itself (`["A", "B", "A"]`) rather than the
+/// whole path walked to reach it. `path`/`on_path` are the current DFS
+/// stack, as a list (for the report) and a set (for the O(1) back-edge
+/// test).
+fn find_struct_cycle<'a>(
+    name: &'a str,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    path: &mut Vec<&'a str>,
+    on_path: &mut std::collections::HashSet<&'a str>,
+) -> Option<Vec<&'a str>> {
+    path.push(name);
+    on_path.insert(name);
+    let found = edges.get(name).and_then(|targets| {
+        targets.iter().find_map(|target| {
+            if on_path.contains(target) {
+                let start = path.iter().position(|n| n == target).unwrap_or(0);
+                let mut cycle = path[start..].to_vec();
+                cycle.push(target);
+                Some(cycle)
+            } else {
+                find_struct_cycle(target, edges, path, on_path)
+            }
+        })
+    });
+    path.pop();
+    on_path.remove(name);
+    found
 }
 
 /// Two functions, structs, or enums with the same name in one scope —
@@ -309,7 +430,7 @@ fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>
         push_diag(errors, span, format!(
             "function `{}` is declared to return `{}` but not every path through it returns a value",
             fd.name,
-            match ann { TypeAnn::Name(n) => n },
+            ann,
         ));
     }
 }
@@ -358,10 +479,9 @@ fn register_enum_defs(stmts: &[Stmt], enums: &mut HashMap<String, Vec<(String, V
 /// and a struct name to the same `"DynamicValue"` string; see
 /// `Scope::generic_funcs`.
 fn raw_type_name(ty: &Option<TypeAnn>) -> Option<String> {
-    match ty {
-        Some(TypeAnn::Name(n)) => Some(n.clone()),
-        None => None,
-    }
+    // `Box<T>` resolves to `T` here: indirection doesn't change which type
+    // parameter a position binds.
+    ty.as_ref().map(|t| t.base_name().to_string())
 }
 
 fn register_generic_funcs(
@@ -624,6 +744,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 }
             }
             check_duplicate_defs(&fd.body, errors);
+            check_struct_types(&fd.body, &inner, errors);
             check_return_paths(fd, errors, span);
             check_stmts(&fd.body, &mut inner, errors);
         }
@@ -772,6 +893,7 @@ fn check_impl_methods(
             }
         }
         check_duplicate_defs(&fd.body, errors);
+        check_struct_types(&fd.body, &inner, errors);
         check_return_paths(fd, errors, span);
         check_stmts(&fd.body, &mut inner, errors);
     }
@@ -952,7 +1074,16 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Cast { value, ty } => {
             check_expr(value, scope, errors, span);
-            let TypeAnn::Name(n) = ty;
+            if ty.is_indirect() {
+                // `Box<...>` says how a *declaration* stores a value; a
+                // cast changes what a value is, which indirection never
+                // does.
+                push_diag(errors, span, format!(
+                    "cannot cast to `{ty}` — `Box<...>` is a declaration-level marker, not a target type"
+                ));
+                return;
+            }
+            let n = ty.base_name();
             if rust_type_for(ty) == "DynamicValue" && !scope.structs.contains_key(n) && !scope.enums.contains_key(n) {
                 push_diag(errors, span, format!("cannot cast to unknown type `{n}`"));
             }
@@ -1908,6 +2039,62 @@ assert(true, "ok")"#);
             "trait Shape { fn area(self) -> Float }\n             struct Sq { s: Float }\n             fn main() { let q = Sq(s: 1.0) print(q.area()) }",
         );
         assert!(errors.iter().any(|e| e.contains("trait `Shape` declares `area`")), "{errors:?}");
+    }
+
+    #[test]
+    fn catches_self_recursive_struct_without_indirection() {
+        let errors = check_source("struct Node { val: Int, next: Node }");
+        assert!(
+            errors.iter().any(|e| e.contains("`Node` is infinitely recursive: Node -> Node")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn catches_mutually_recursive_structs_without_indirection() {
+        let errors = check_source("struct A { b: B }\nstruct B { a: A }");
+        assert_eq!(
+            errors.iter().filter(|e| e.contains("infinitely recursive")).count(),
+            1,
+            "a cycle should be reported once: {errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("A -> B -> A")), "{errors:?}");
+    }
+
+    #[test]
+    fn boxed_self_reference_is_accepted() {
+        let errors = check_source("struct Node { val: Int, next: Box<Node> }");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn boxing_one_edge_breaks_a_mutual_cycle() {
+        let errors = check_source("struct A { b: Box<B> }\nstruct B { a: A }");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn field_may_name_a_struct_declared_later() {
+        let errors = check_source("struct A { b: Box<B> }\nstruct B { v: Int }");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_unknown_struct_field_type() {
+        let errors = check_source("struct A { b: Nope }");
+        assert!(errors.iter().any(|e| e.contains("unknown type `Nope`")), "{errors:?}");
+    }
+
+    #[test]
+    fn struct_type_param_is_a_legal_field_type() {
+        let errors = check_source("struct Wrap<T> { inner: T }");
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_cast_to_boxed_type() {
+        let errors = check_source("struct Node { v: Int }\nfn main() { let n = Node(v: 1) let m = n as Box<Node> print(m) }");
+        assert!(errors.iter().any(|e| e.contains("declaration-level marker")), "{errors:?}");
     }
 
 }

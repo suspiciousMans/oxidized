@@ -151,9 +151,25 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Cycle detection (reject infinite recursion like `struct A { b: B } struct B { a: A }`)
   - Handle Rust size/alignment implications (may need `Box` for indirection)
   - Transpiler: generate appropriate Rust types
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Struct system (already in place)
-- **Complexity notes:** Subtle interaction with transpiler output; needs careful handling
+- **Design decisions (as built):**
+  - Indirection is explicit: `Box<T>` (a new `TypeAnn::Boxed`) is the only
+    generic type constructor, legal anywhere a type annotation is, so
+    `struct Node { val: Int, next: Box<Node> }` is the shape that works.
+  - Two-pass resolution: pass one collects every declared struct/enum/trait
+    name, pass two resolves each field's annotation against it — so a field
+    may name a struct declared later in the file, or its own struct. An
+    unresolvable field type is now an error instead of silently dynamic.
+  - Cycle detection follows Rust's rule: a struct that contains itself *by
+    value* (`next: Node`, or the mutual `A { b: B } / B { a: A }`) is
+    rejected, naming the cycle (`A -> B -> A`); a `Box<...>` edge breaks it.
+    Each cycle is reported once.
+  - Codegen needs no actual Rust `Box`: a struct value is a
+    `DynamicValue::Struct` whose fields already live behind a heap `Vec`, so
+    the generated type is finite-sized either way and `Box<T>` maps to
+    `DynamicValue`. The marker is what makes the *declaration* checkable.
+  - `None` terminates a chain and `x != None` tests for the end.
 
 ### 2. Operator overloading
 - **Effort:** 3-4 hours

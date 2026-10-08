@@ -204,8 +204,10 @@ fn qualify_name(name: &mut String, alias: &str, names: &HashSet<String>) {
 }
 
 fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
-    let TypeAnn::Name(n) = ty;
-    qualify_name(n, alias, names);
+    match ty {
+        TypeAnn::Name(n) => qualify_name(n, alias, names),
+        TypeAnn::Boxed(inner) => qualify_type_ann(inner, alias, names),
+    }
 }
 
 fn qualify_fn(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
