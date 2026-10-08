@@ -198,6 +198,80 @@ pub enum UnOp {
     Not,
 }
 
+/// Every overloadable operator method, paired with the exact number of
+/// parameters its declaration must have (`self` included): the binary ones
+/// take `self` plus the right-hand operand, `__neg__` takes just `self`.
+/// Only arithmetic operators are overloadable — comparison and logical
+/// operators keep their built-in meaning for every value, so that `==`,
+/// `<` and `&&` can't be made to lie.
+pub const OPERATOR_METHODS: &[(&str, usize)] = &[
+    ("__add__", 2),
+    ("__sub__", 2),
+    ("__mul__", 2),
+    ("__div__", 2),
+    ("__neg__", 1),
+];
+
+impl BinOp {
+    /// The method a struct defines to overload this operator, or `None`
+    /// when the operator isn't overloadable — see `OPERATOR_METHODS`.
+    pub fn operator_method(&self) -> Option<&'static str> {
+        match self {
+            BinOp::Add => Some("__add__"),
+            BinOp::Sub => Some("__sub__"),
+            BinOp::Mul => Some("__mul__"),
+            BinOp::Div => Some("__div__"),
+            BinOp::Mod
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::Le
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => None,
+        }
+    }
+
+    /// How this operator is written in source, for diagnostics.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Gt => ">",
+            BinOp::Le => "<=",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+impl UnOp {
+    /// The method a struct defines to overload this operator — only unary
+    /// minus is overloadable (`!` is defined for every value by
+    /// truthiness).
+    pub fn operator_method(&self) -> Option<&'static str> {
+        match self {
+            UnOp::Neg => Some("__neg__"),
+            UnOp::Not => None,
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+        }
+    }
+}
+
 /// `struct Name { field: Type, ... }`, or `struct Name<T, ...> { ... }` —
 /// `type_params` is empty for a non-generic struct. The transpiler doesn't
 /// need this to emit a construction expression (which names its own fields

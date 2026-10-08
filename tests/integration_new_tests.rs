@@ -1152,3 +1152,277 @@ fn e2e_recursive_example_file_compiles() {
     let got = run_bin(&bin);
     assert!(!got.is_empty(), "output was empty");
 }
+
+// ===========================
+// Phase 3 #2: Operator overloading
+// ===========================
+
+const VEC2: &str = r#"
+struct Vec2 {
+    x: Int,
+    y: Int
+}
+
+impl Vec2 {
+    fn __add__(self, other: Vec2) -> Vec2 {
+        return Vec2(x: self.x + other.x, y: self.y + other.y)
+    }
+    fn __sub__(self, other: Vec2) -> Vec2 {
+        return Vec2(x: self.x - other.x, y: self.y - other.y)
+    }
+    fn __mul__(self, k: Int) -> Vec2 {
+        return Vec2(x: self.x * k, y: self.y * k)
+    }
+    fn __div__(self, k: Int) -> Vec2 {
+        return Vec2(x: self.x / k, y: self.y / k)
+    }
+    fn __neg__(self) -> Vec2 {
+        return Vec2(x: 0 - self.x, y: 0 - self.y)
+    }
+}
+"#;
+
+#[test]
+fn e2e_operator_overloading_arithmetic() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 1, y: 2)
+    let b = Vec2(x: 10, y: 20)
+
+    let sum = a + b
+    print(sum.x)
+    print(sum.y)
+
+    let diff = b - a
+    print(diff.x)
+
+    let scaled = a * 3
+    print(scaled.y)
+
+    let halved = b / 2
+    print(halved.x)
+
+    let neg = -a
+    print(neg.x)
+    print(neg.y)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_basic.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "11\n22\n9\n6\n5\n-1\n-2");
+}
+
+#[test]
+fn e2e_operator_overloading_chains() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 1, y: 1)
+    let b = Vec2(x: 2, y: 2)
+    let c = Vec2(x: 3, y: 3)
+    let total = a + b + c
+    print(total.x)
+    print(total.y)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_chain.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6\n6");
+}
+
+#[test]
+fn e2e_operator_method_is_also_callable_directly() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 4, y: 5)
+    let b = Vec2(x: 1, y: 1)
+    let viaop = a + b
+    let viamethod = a.__add__(b)
+    print(viaop.x)
+    print(viamethod.x)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_explicit.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5\n5");
+}
+
+// An operator method may just as well arrive through a trait impl — it's
+// the struct's method table that operator dispatch consults.
+#[test]
+fn e2e_operator_overload_from_trait_impl() {
+    let src = r#"
+trait Addable {
+    fn __add__(self, other: Money) -> Money
+}
+
+struct Money {
+    cents: Int
+}
+
+impl Addable for Money {
+    fn __add__(self, other: Money) -> Money {
+        return Money(cents: self.cents + other.cents)
+    }
+}
+
+fn main() {
+    let a = Money(cents: 150)
+    let b = Money(cents: 275)
+    let total = a + b
+    print(total.cents)
+}
+"#;
+    let rs = run_oxidized(src, "operators_trait.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "425");
+}
+
+#[test]
+fn arithmetic_on_struct_without_operator_method_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+fn main() {
+    let a = Point(x: 1)
+    let b = Point(x: 2)
+    print(a + b)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("does not define operator `+`") && err.contains("__add__"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn operator_method_with_wrong_arity_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+impl Point {
+    fn __add__(self) -> Point {
+        return self
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("Point.__add__") && err.contains("exactly 2 parameter"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn unary_operator_method_with_wrong_arity_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+impl Point {
+    fn __neg__(self, k: Int) -> Point {
+        return self
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("Point.__neg__") && err.contains("exactly 1 parameter"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn operator_arg_type_mismatch_is_rejected() {
+    let src = r#"
+struct Scaled {
+    x: Int
+}
+
+impl Scaled {
+    fn __mul__(self, k: Int) -> Scaled {
+        return Scaled(x: self.x * k)
+    }
+}
+
+fn main() {
+    let s = Scaled(x: 2)
+    print(s * "three")
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("expects `i64`") || err.contains("expects `i32`"), "error was: {err}");
+}
+
+// Dispatch is on the left operand only, so a struct on the right of a
+// primitive is rejected rather than silently panicking at runtime.
+#[test]
+fn struct_on_the_right_of_a_primitive_is_rejected() {
+    let src = r#"
+struct Vec1 {
+    x: Int
+}
+
+impl Vec1 {
+    fn __mul__(self, k: Int) -> Vec1 {
+        return Vec1(x: self.x * k)
+    }
+}
+
+fn main() {
+    let v = Vec1(x: 2)
+    let n: Int = 3
+    print(n * v)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("left operand"), "error was: {err}");
+}
+
+#[test]
+fn e2e_unary_minus_on_plain_numbers_is_unaffected() {
+    let src = r#"
+fn main() {
+    let x = 5
+    print(-x)
+    print(-5.5)
+    print(0 - 3)
+}
+"#;
+    let rs = run_oxidized(src, "operators_plain_neg.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "-5\n-5.5\n-3");
+}
+
+#[test]
+fn e2e_operators_example_file_compiles() {
+    let src = fs::read_to_string("examples/operators.ox").expect("examples/operators.ox");
+    let rs = run_oxidized(&src, "operators_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}

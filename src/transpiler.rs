@@ -700,6 +700,11 @@ struct Ctx {
     /// struct name -> method name -> (param Rust types including `self`,
     /// return Rust type) — see `typecheck::Scope::methods`.
     methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    /// struct name -> method name -> the struct type that method returns —
+    /// see `typecheck::Scope::method_return_structs`, which this mirrors;
+    /// it's what lets `struct_type_of` resolve a chained method call or a
+    /// chain of overloaded operators (`a + b + c`).
+    method_return_structs: HashMap<String, HashMap<String, String>>,
     /// Declared enum names — see `Expr::EnumInit`'s codegen arm, which uses
     /// this to tell a real enum construction apart from a qualified
     /// function call that happens to share the same `Name::Other(args)`
@@ -739,6 +744,7 @@ impl Ctx {
             var_struct_types: HashMap::new(),
             funcs: HashMap::new(),
             methods: HashMap::new(),
+            method_return_structs: HashMap::new(),
             enums,
             mutable_captures: HashSet::new(),
             return_type: None,
@@ -1247,8 +1253,42 @@ fn struct_type_of(expr: &Expr, ctx: &Ctx) -> Option<String> {
     match expr {
         Expr::Ident(name) => ctx.var_struct_types.get(name).cloned(),
         Expr::StructInit { name, .. } => Some(name.clone()),
+        // Mirrors `typecheck::struct_type_of`: a method (or overloaded
+        // operator) whose declared return type names a struct resolves to
+        // that struct, which is what makes `a + b + c` nest correctly.
+        Expr::MethodCall { receiver, method, .. } => {
+            method_return_struct(receiver, method, ctx)
+        }
+        Expr::Binary { lhs, op, .. } => method_return_struct(lhs, op.operator_method()?, ctx),
+        Expr::Unary { expr, op } => method_return_struct(expr, op.operator_method()?, ctx),
         _ => None,
     }
+}
+
+/// The struct type `receiver.method(...)` evaluates to — see
+/// `typecheck::method_return_struct`.
+fn method_return_struct(receiver: &Expr, method: &str, ctx: &Ctx) -> Option<String> {
+    let recv_struct = struct_type_of(receiver, ctx)?;
+    let returned = ctx.method_return_structs.get(&recv_struct)?.get(method)?;
+    // Only a *struct* return routes further dispatch; `methods` is keyed by
+    // struct name, so its presence there is the test.
+    ctx.methods.contains_key(returned).then(|| returned.clone())
+}
+
+/// The operator method `operand <op> ...` dispatches to, if the operand's
+/// struct type defines one: `(struct name, method name)`. Dispatch is on
+/// the left operand only, and only arithmetic operators are overloadable —
+/// see `ast::OPERATOR_METHODS` and `typecheck::check_operator_overload`,
+/// which rejects an operator a struct doesn\'t define before codegen runs.
+fn operator_overload<'a>(
+    operand: &Expr,
+    method: Option<&'a str>,
+    ctx: &Ctx,
+) -> Option<(String, &'a str)> {
+    let method = method?;
+    let struct_name = struct_type_of(operand, ctx)?;
+    ctx.methods.get(&struct_name)?.get(method)?;
+    Some((struct_name, method))
 }
 
 /// Converts a call's generated Rust code from its real return type
@@ -1681,6 +1721,17 @@ fn register_impl_methods(struct_name: &str, methods: &[FunctionDef], ctx: &mut C
             .collect();
         entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
     }
+    // The raw name behind a non-builtin return type — `fn_return_type` has
+    // already collapsed it to `DynamicValue`, but operator chains need to
+    // know which struct the result holds.
+    let ret_entry = ctx.method_return_structs.entry(struct_name.to_string()).or_default();
+    for fd in methods {
+        if let Some(ret) = &fd.return_type
+            && rust_type_for(ret) == "DynamicValue"
+        {
+            ret_entry.insert(fd.name.clone(), ret.base_name().to_string());
+        }
+    }
 }
 
 /// Emits one impl block's methods as free `{Struct}_{method}` functions —
@@ -1987,6 +2038,7 @@ fn emit_fn(
     for (k, v) in &parent.methods {
         inner_ctx.methods.insert(k.clone(), v.clone());
     }
+    inner_ctx.method_return_structs = parent.method_return_structs.clone();
     inner_ctx.enums = parent.enums.clone();
     inner_ctx.mutating_methods = parent.mutating_methods.clone();
     inner_ctx.self_is_ref = self_is_ref;
@@ -2109,6 +2161,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 name.clone()
             }
         }
+        Expr::Unary { op, expr } if operator_overload(expr, op.operator_method(), ctx).is_some() => {
+            let (struct_name, method) = operator_overload(expr, op.operator_method(), ctx)
+                .expect("just checked");
+            emit_method_call(&struct_name, method, expr, &[], ctx, expected.as_deref())
+        }
         Expr::Unary { op, expr } => {
             match op {
                 // A concrete numeric `expected` (e.g. `return -x` inside an
@@ -2125,6 +2182,23 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 },
                 UnOp::Not => format!("!({})", emit_bool_expr(expr, ctx)),
             }
+        }
+        // An arithmetic operator whose left operand is a struct that
+        // overloads it becomes an ordinary static method call —
+        // `a + b` emits exactly what `a.__add__(b)` would.
+        Expr::Binary { lhs, op, rhs }
+            if operator_overload(lhs, op.operator_method(), ctx).is_some() =>
+        {
+            let (struct_name, method) = operator_overload(lhs, op.operator_method(), ctx)
+                .expect("just checked");
+            emit_method_call(
+                &struct_name,
+                method,
+                lhs,
+                std::slice::from_ref(rhs.as_ref()),
+                ctx,
+                expected.as_deref(),
+            )
         }
         Expr::Binary { lhs, op, rhs } if matches!(op, BinOp::And | BinOp::Or) => {
             // Short-circuit for real: emit native Rust &&/|| directly over
@@ -2380,6 +2454,7 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     let mut inner_ctx = Ctx::new();
     inner_ctx.funcs = ctx.funcs.clone();
     inner_ctx.methods = ctx.methods.clone();
+    inner_ctx.method_return_structs = ctx.method_return_structs.clone();
     inner_ctx.enums = ctx.enums.clone();
     inner_ctx.mutating_methods = ctx.mutating_methods.clone();
     for name in &free {
@@ -2487,6 +2562,7 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
         arm_ctx.var_struct_types = ctx.var_struct_types.clone();
         arm_ctx.funcs = ctx.funcs.clone();
         arm_ctx.methods = ctx.methods.clone();
+        arm_ctx.method_return_structs = ctx.method_return_structs.clone();
         arm_ctx.enums = ctx.enums.clone();
         arm_ctx.mutable_captures = ctx.mutable_captures.clone();
         arm_ctx.assigned = ctx.assigned.clone();

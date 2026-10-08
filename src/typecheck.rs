@@ -75,6 +75,13 @@ struct Scope {
     /// struct name -> method name -> (param Rust types including `self`,
     /// return Rust type).
     methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    /// struct name -> method name -> the struct type that method returns,
+    /// for the methods whose declared return type names one. `methods`
+    /// can't answer this: `rust_type_for` collapses every struct name to
+    /// `"DynamicValue"`. This is what lets `struct_type_of` see through a
+    /// method call or an overloaded operator (`a + b + c`) to the struct
+    /// the result holds.
+    method_return_structs: HashMap<String, HashMap<String, String>>,
     /// enum name -> its declared variants (name, payload types), in
     /// declaration order.
     enums: HashMap<String, Vec<(String, Vec<TypeAnn>)>>,
@@ -129,6 +136,7 @@ impl Scope {
             funcs: HashMap::new(),
             structs: HashMap::new(),
             methods: HashMap::new(),
+            method_return_structs: HashMap::new(),
             enums,
             generic_funcs: HashMap::new(),
             generic_structs: HashMap::new(),
@@ -204,7 +212,7 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     let mut scope = Scope::new();
     register_fn_signatures(program, &mut scope.funcs);
     register_struct_defs(program, &mut scope.structs);
-    register_methods(program, &mut scope.methods);
+    register_methods(program, &mut scope.methods, &mut scope.method_return_structs);
     register_enum_defs(program, &mut scope.enums);
     register_generic_funcs(program, &mut scope.generic_funcs);
     register_generic_structs(program, &mut scope.generic_structs);
@@ -399,7 +407,7 @@ fn check_duplicate_methods(
 fn check_arg_types(
     what: &str,
     param_types: &[String],
-    args: &[Expr],
+    args: &[&Expr],
     scope: &Scope,
     errors: &mut Vec<Diagnostic>,
     span: Span,
@@ -590,6 +598,7 @@ fn format_signature(name: &str, param_tys: &[String], ret_ty: &str) -> String {
 fn register_methods(
     stmts: &[Stmt],
     methods: &mut HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    return_structs: &mut HashMap<String, HashMap<String, String>>,
 ) {
     for stmt in stmts {
         // A trait impl's methods belong to the struct exactly like an
@@ -605,6 +614,18 @@ fn register_methods(
         let entry = methods.entry(struct_name.clone()).or_default();
         for fd in fns {
             entry.insert(fd.name.clone(), signature_of(fd));
+        }
+        // A declared return type that isn't a builtin is a struct (or enum)
+        // name — recorded raw, since `signature_of` has already collapsed
+        // it to `"DynamicValue"`. Whether it really names a struct is
+        // settled at lookup time (see `struct_type_of`).
+        let ret_entry = return_structs.entry(struct_name.clone()).or_default();
+        for fd in fns {
+            if let Some(ret) = &fd.return_type
+                && rust_type_for(ret) == "DynamicValue"
+            {
+                ret_entry.insert(fd.name.clone(), ret.base_name().to_string());
+            }
         }
     }
 }
@@ -724,6 +745,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
+            inner.method_return_structs = scope.method_return_structs.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -731,7 +753,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.trait_impls = scope.trait_impls.clone();
             register_fn_signatures(&fd.body, &mut inner.funcs);
             register_struct_defs(&fd.body, &mut inner.structs);
-            register_methods(&fd.body, &mut inner.methods);
+            register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs);
             register_enum_defs(&fd.body, &mut inner.enums);
             register_generic_funcs(&fd.body, &mut inner.generic_funcs);
             register_generic_structs(&fd.body, &mut inner.generic_structs);
@@ -867,10 +889,12 @@ fn check_impl_methods(
     span: Span,
 ) {
     for fd in methods {
+        check_operator_method_arity(struct_name, fd, errors, span);
         let mut inner = Scope::new();
         inner.funcs = scope.funcs.clone();
         inner.structs = scope.structs.clone();
         inner.methods = scope.methods.clone();
+        inner.method_return_structs = scope.method_return_structs.clone();
         inner.enums = scope.enums.clone();
         inner.generic_funcs = scope.generic_funcs.clone();
         inner.generic_structs = scope.generic_structs.clone();
@@ -878,7 +902,7 @@ fn check_impl_methods(
         inner.trait_impls = scope.trait_impls.clone();
         register_fn_signatures(&fd.body, &mut inner.funcs);
         register_struct_defs(&fd.body, &mut inner.structs);
-        register_methods(&fd.body, &mut inner.methods);
+        register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs);
         register_enum_defs(&fd.body, &mut inner.enums);
         register_generic_funcs(&fd.body, &mut inner.generic_funcs);
         register_generic_structs(&fd.body, &mut inner.generic_structs);
@@ -1047,11 +1071,45 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 }
             }
         }
-        Expr::Unary { expr, .. } => check_expr(expr, scope, errors, span),
+        Expr::Unary { expr, op } => {
+            check_expr(expr, scope, errors, span);
+            if let Some(method) = op.operator_method()
+                && let Some(struct_name) = struct_type_of(expr, scope)
+            {
+                check_operator_overload(
+                    &struct_name, method, op.symbol(), &[], scope, errors, span,
+                );
+            }
+        }
         Expr::Binary { lhs, op, rhs } => {
             check_expr(lhs, scope, errors, span);
             check_expr(rhs, scope, errors, span);
             use crate::ast::BinOp::*;
+            // A struct on the left of an arithmetic operator dispatches to
+            // the struct's own operator method.
+            if let Some(method) = op.operator_method() {
+                if let Some(struct_name) = struct_type_of(lhs, scope) {
+                    check_operator_overload(
+                        &struct_name, method, op.symbol(), &[rhs], scope, errors, span,
+                    );
+                    return;
+                }
+                // Dispatch only ever looks at the left operand, so a struct
+                // on the right of a value that definitely isn't one can
+                // never resolve — catch it here instead of at runtime.
+                if scope.category_of(lhs) != Ty::Unknown
+                    && let Some(rhs_struct) = struct_type_of(rhs, scope)
+                {
+                    push_diag(errors, span, format!(
+                        "operator `{}` has a `{rhs_struct}` right operand but a {:?} left one — \
+                         operator overloading dispatches on the left operand, so write \
+                         `{rhs_struct}`-first or call the method directly",
+                        op.symbol(),
+                        scope.category_of(lhs)
+                    ));
+                    return;
+                }
+            }
             if matches!(op, Add | Sub | Mul | Div | Mod) {
                 let l = scope.category_of(lhs);
                 let r = scope.category_of(rhs);
@@ -1137,7 +1195,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                                 args.len(),
                                 param_types.len()
                             ));
-                        } else if !check_arg_types(&format!("`{name}`"), param_types, args, scope, errors, span) {
+                        } else if !check_arg_types(
+                            &format!("`{name}`"),
+                            param_types,
+                            &args.iter().collect::<Vec<_>>(),
+                            scope,
+                            errors,
+                            span,
+                        ) {
                             if let Some((type_params, raw_param_types)) = scope.generic_funcs.get(name) {
                                 let positions: Vec<(Option<String>, &Expr)> = raw_param_types
                                     .iter()
@@ -1233,7 +1298,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             check_arg_types(
                                 &format!("method `{struct_name}.{method}`"),
                                 &param_types[1..],
-                                args,
+                                &args.iter().collect::<Vec<_>>(),
                                 scope,
                                 errors,
                                 span,
@@ -1264,6 +1329,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
+            inner.method_return_structs = scope.method_return_structs.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -1274,7 +1340,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.var_enum_types = scope.var_enum_types.clone();
             register_fn_signatures(body, &mut inner.funcs);
             register_struct_defs(body, &mut inner.structs);
-            register_methods(body, &mut inner.methods);
+            register_methods(body, &mut inner.methods, &mut inner.method_return_structs);
             register_enum_defs(body, &mut inner.enums);
             register_generic_funcs(body, &mut inner.generic_funcs);
             register_generic_structs(body, &mut inner.generic_structs);
@@ -1354,6 +1420,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 arm_scope.funcs = scope.funcs.clone();
                 arm_scope.structs = scope.structs.clone();
                 arm_scope.methods = scope.methods.clone();
+                arm_scope.method_return_structs = scope.method_return_structs.clone();
                 arm_scope.enums = scope.enums.clone();
                 arm_scope.generic_funcs = scope.generic_funcs.clone();
                 arm_scope.generic_structs = scope.generic_structs.clone();
@@ -1456,7 +1523,88 @@ fn struct_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
     match expr {
         Expr::Ident(name) => scope.var_struct_types.get(name).cloned(),
         Expr::StructInit { name, .. } => Some(name.clone()),
+        // A method whose declared return type names a struct: that's what
+        // makes `a.scaled(2).x` and a chain of overloaded operators
+        // (`a + b + c`, which nests one `__add__` inside another) resolve.
+        Expr::MethodCall { receiver, method, .. } => {
+            method_return_struct(receiver, method, scope)
+        }
+        Expr::Binary { lhs, op, .. } => {
+            method_return_struct(lhs, op.operator_method()?, scope)
+        }
+        Expr::Unary { expr, op } => method_return_struct(expr, op.operator_method()?, scope),
         _ => None,
+    }
+}
+
+/// The struct type `receiver.method(...)` evaluates to, when `receiver`'s
+/// own struct type is known and that method declares a struct return type.
+fn method_return_struct(receiver: &Expr, method: &str, scope: &Scope) -> Option<String> {
+    let recv_struct = struct_type_of(receiver, scope)?;
+    let returned = scope.method_return_structs.get(&recv_struct)?.get(method)?;
+    scope.structs.contains_key(returned).then(|| returned.clone())
+}
+
+/// Checks one use of an overloadable operator whose left operand is a
+/// struct: the struct has to define the operator's method (dispatch is on
+/// the left operand alone), and the right operand has to fit its declared
+/// parameter type. The method's own declaration is checked where it's
+/// defined — see `check_operator_method_arity`.
+fn check_operator_overload(
+    struct_name: &str,
+    method: &str,
+    symbol: &str,
+    args: &[&Expr],
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    let Some((param_types, _)) = scope.methods.get(struct_name).and_then(|m| m.get(method)) else {
+        let params = if args.is_empty() { "self" } else { "self, other" };
+        push_diag(errors, span, format!(
+            "struct `{struct_name}` does not define operator `{symbol}` — give it a \
+             `fn {method}({params})` method in an `impl {struct_name}` block"
+        ));
+        return;
+    };
+    // `self` occupies param_types[0] but isn't an operand.
+    if param_types.len() != args.len() + 1 {
+        return; // already reported at the declaration
+    }
+    check_arg_types(
+        &format!("operator `{symbol}` (method `{struct_name}.{method}`)"),
+        &param_types[1..],
+        args,
+        scope,
+        errors,
+        span,
+    );
+}
+
+/// An operator method's declaration has a fixed shape: `__add__` and
+/// friends take `self` plus one operand, `__neg__` takes only `self` (see
+/// `ast::OPERATOR_METHODS`). Dispatch has nowhere to put extra operands, so
+/// a wrong count is an error at the declaration rather than at every use.
+fn check_operator_method_arity(
+    struct_name: &str,
+    fd: &crate::ast::FunctionDef,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    let Some((_, want)) = crate::ast::OPERATOR_METHODS
+        .iter()
+        .find(|(name, _)| *name == fd.name)
+    else {
+        return;
+    };
+    if fd.params.len() != *want {
+        push_diag(errors, span, format!(
+            "operator method `{struct_name}.{}` must take exactly {want} parameter(s) \
+             ({}), but takes {}",
+            fd.name,
+            if *want == 1 { "`self`" } else { "`self` and the right-hand operand" },
+            fd.params.len()
+        ));
     }
 }
 
@@ -2095,6 +2243,72 @@ assert(true, "ok")"#);
     fn catches_cast_to_boxed_type() {
         let errors = check_source("struct Node { v: Int }\nfn main() { let n = Node(v: 1) let m = n as Box<Node> print(m) }");
         assert!(errors.iter().any(|e| e.contains("declaration-level marker")), "{errors:?}");
+    }
+
+    const VEC2_IMPL: &str = "struct V { x: Int }\n         impl V {\n           fn __add__(self, other: V) -> V { return V(x: self.x + other.x) }\n           fn __mul__(self, k: Int) -> V { return V(x: self.x * k) }\n           fn __neg__(self) -> V { return V(x: 0 - self.x) }\n         }\n";
+
+    #[test]
+    fn operator_overloads_typecheck_clean() {
+        let errors = check_source(&format!(
+            "{VEC2_IMPL}fn main() {{ let a = V(x: 1) let b = V(x: 2) let c = a + b + a let d = -a * 3 print(c.x) print(d.x) }}"
+        ));
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn catches_arithmetic_on_struct_without_operator_method() {
+        let errors = check_source(
+            "struct P { x: Int }\nfn main() { let a = P(x: 1) let b = P(x: 2) print(a - b) }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("does not define operator `-`")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn catches_operator_method_arity() {
+        let errors = check_source(
+            "struct P { x: Int }\nimpl P { fn __add__(self, a: Int, b: Int) -> P { return self } }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("must take exactly 2 parameter")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn catches_operator_operand_type_mismatch() {
+        let errors = check_source(&format!(
+            "{VEC2_IMPL}fn main() {{ let a = V(x: 1) print(a * \"two\") }}"
+        ));
+        assert!(errors.iter().any(|e| e.contains("operator `*`")), "{errors:?}");
+    }
+
+    #[test]
+    fn catches_struct_on_the_right_of_a_primitive() {
+        let errors = check_source(&format!(
+            "{VEC2_IMPL}fn main() {{ let a = V(x: 1) let n: Int = 2 print(n * a) }}"
+        ));
+        assert!(errors.iter().any(|e| e.contains("left operand")), "{errors:?}");
+    }
+
+    #[test]
+    fn comparison_operators_are_not_overloadable() {
+        // `==` on structs keeps its built-in meaning, so no `__eq__` is
+        // looked for and nothing is reported.
+        let errors = check_source(
+            "struct P { x: Int }\nfn main() { let a = P(x: 1) let b = P(x: 1) print(a == b) }",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn method_call_chain_resolves_through_a_struct_return_type() {
+        let errors = check_source(
+            "struct P { x: Int }\n             impl P { fn twice(self) -> P { return P(x: self.x * 2) } }\n             fn main() { let a = P(x: 1) print(a.twice().twice().x) }",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 
 }

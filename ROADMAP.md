@@ -181,9 +181,26 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Checker: validate operator arity/types
   - Transpiler: route `a + b` to `a.__add__(b)` when `a` has that method
   - Precedence/associativity: inherit from operator, not method
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Method system (already exists)
-- **Design notes:** What operators are overloadable? All? Just arithmetic?
+- **Design decisions (as built):**
+  - **Arithmetic only:** `__add__`, `__sub__`, `__mul__`, `__div__` (binary,
+    `self` + one operand) and `__neg__` (unary, `self` only). `==`, `<`,
+    `&&`, `%` and the rest keep their built-in meaning for every value, so
+    comparison can't be made to lie.
+  - Dispatch is on the **left operand** and fully static: `a + b` emits
+    exactly what `a.__add__(b)` does, so overloaded operators cost nothing
+    over a method call, and an operator method stays callable by name.
+  - Precedence and associativity come from the operator, unchanged — the
+    parser never sees the overload.
+  - Chains work (`a + b + c`): a method's declared struct return type is
+    now tracked, so the inner result's type is known to the outer operator.
+    This also makes ordinary method chains (`p.twice().twice().x`) resolve.
+  - Checker validates both ends: an operator method's declaration must have
+    the exact parameter count, the left operand's struct must actually
+    define the operator, the right operand must fit the declared parameter
+    type, and a struct on the right of a known primitive is rejected rather
+    than left to panic at runtime.
 
 ### 3. Const evaluation
 - **Effort:** 4-6 hours
