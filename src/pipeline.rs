@@ -338,19 +338,6 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
                 qualify_fn(fd, alias, names);
             }
         }
-        StmtKind::TraitDef { name, methods } => {
-            qualify_name(name, alias, names);
-            for fd in methods {
-                qualify_fn(fd, alias, names);
-            }
-        }
-        StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
-            qualify_name(trait_name, alias, names);
-            qualify_name(struct_name, alias, names);
-            for fd in methods {
-                qualify_fn(fd, alias, names);
-            }
-        }
         StmtKind::FieldAssign { value, .. } => {
             qualify_expr(value, alias, names);
         }
