@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 
+[dev-dependencies]
+rand = "0.8"
+
 [[bin]]
 name = "oxidized"
 path = "src/main.rs"
