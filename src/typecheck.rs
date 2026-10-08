@@ -427,6 +427,8 @@ const BUILTIN_FNS: &[&str] = &[
     "sqrt",
     "pow",
     "floor",
+    "args",
+    "read_line",
     "ceil",
     "round",
     "upper",
