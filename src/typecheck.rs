@@ -468,8 +468,16 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 let expected = category_from_type_name(t);
                 let actual = scope.category_of(value);
                 if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual {
+                    let found = match actual {
+                        Ty::Int => "Int",
+                        Ty::Float => "Float",
+                        Ty::Str => "String",
+                        Ty::Bool => "Bool",
+                        Ty::List => "List",
+                        Ty::Unknown => "unknown",
+                    };
                     push_diag(errors, span, format!(
-                        "type mismatch: `{name}` is annotated `{t}` but assigned a value of a different type"
+                        "type mismatch: `{name}` expected `{t}` but found `{found}`"
                     ));
                 }
             }
@@ -487,7 +495,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             if !scope.vars.contains_key(name) {
-                push_diag(errors, span, format!("assignment to undeclared variable `{name}`"));
+                push_diag(errors, span, format!("cannot assign to undeclared variable `{name}` — declare it first with `let {name} = ...`"));
             }
         }
         StmtKind::Fn(fd) => {
@@ -626,7 +634,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             && !scope.funcs.contains_key(name)
             && !BUILTIN_FNS.contains(&name.as_str()) =>
         {
-            push_diag(errors, span, format!("undefined variable `{name}`"));
+            push_diag(errors, span, format!("undefined variable `{name}` — did you mean to declare it with `let {name} = ...`?"));
         }
         Expr::Ident(name) => {
             // A bare function name used as a value (not as a direct call —
@@ -1001,9 +1009,13 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         .filter(|v| !covered.contains(v))
                         .collect();
                     if !missing.is_empty() {
+                        let suggestions: Vec<String> = missing.iter()
+                            .map(|v| format!("  {name}::{v}(...) => ..."))
+                            .collect();
                         push_diag(errors, span, format!(
-                            "match on `{name}` is not exhaustive — missing variant(s): {}",
-                            missing.join(", ")
+                            "match on `{name}` is not exhaustive — missing variant(s): {}\nhelp: add arms for: {}",
+                            missing.join(", "),
+                            suggestions.join("\n")
                         ));
                     }
                 }
