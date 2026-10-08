@@ -55,6 +55,7 @@ pub enum Token {
     PipePipe,  // ||
     Bang,      // !
     Dot,       // .
+    DotDot,    // ..
     ColonColon, // ::
     FatArrow,  // =>
     // Special
@@ -281,7 +282,11 @@ fn read_number(chars: &[char], pos: &mut usize) -> Result<Token, String> {
 
 fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, String> {
     // pos is at '.' — either the start of a float like .5, or a lone `.`
-    // for field access (`expr.field`).
+    // for field access (`expr.field`), or `..` for ranges.
+    if *pos + 1 < chars.len() && chars[*pos + 1] == '.' {
+        *pos += 2; // consume both dots
+        return Ok(Token::DotDot);
+    }
     if *pos + 1 < chars.len() && chars[*pos + 1].is_ascii_digit() {
         let start = *pos;
         *pos += 1; // consume '.'

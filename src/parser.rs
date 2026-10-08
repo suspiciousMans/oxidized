@@ -528,7 +528,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_add_sub()?;
+        let mut lhs = self.parse_range()?;
         loop {
             let op = match self.peek() {
                 Some(Token::Eq) => Some(crate::ast::BinOp::Eq),
@@ -544,11 +544,26 @@ impl<'a> Parser<'a> {
             }
             let op = op.unwrap();
             self.bump();
-            let rhs = self.parse_add_sub()?;
+            let rhs = self.parse_range()?;
             lhs = Expr::Binary {
                 lhs: Box::new(lhs),
                 op,
                 rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_range(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add_sub()?;
+        while self.peek() == Some(&Token::DotDot) {
+            self.bump();
+            let rhs = self.parse_add_sub()?;
+            // Desugar `a..b` to `range(a, b)` immediately — the transpiler and
+            // typechecker already know how to handle `range()` calls.
+            lhs = Expr::Call {
+                callee: Box::new(Expr::Ident("range".to_string())),
+                args: vec![lhs, rhs],
             };
         }
         Ok(lhs)
