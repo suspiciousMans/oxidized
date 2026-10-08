@@ -301,6 +301,15 @@ pub struct FunctionDef {
     pub params: Vec<(String, Option<TypeAnn>)>,
     pub return_type: Option<TypeAnn>,
     pub body: Vec<Stmt>,
+    /// `const fn name(...)` — the function is restricted to a pure,
+    /// side-effect-free subset (see `consteval`) so the compiler may
+    /// evaluate a call to it with literal arguments and replace that call
+    /// with the resulting literal. It stays an ordinary function in the
+    /// generated Rust: the folding is an optimization, and any call the
+    /// compiler can't evaluate (a non-literal argument, an overflow, a loop
+    /// that outruns the evaluator's budget) is simply left to run at
+    /// runtime.
+    pub is_const: bool,
 }
 
 /// A statement paired with the source location it starts at — see `Span`.

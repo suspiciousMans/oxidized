@@ -1426,3 +1426,323 @@ fn e2e_operators_example_file_compiles() {
     let got = run_bin(&bin);
     assert!(!got.is_empty(), "output was empty");
 }
+
+// ===========================
+// Phase 3 #3: Const evaluation
+// ===========================
+
+fn compiled_rust(src: &str, name: &str) -> String {
+    let rs = run_oxidized(src, name);
+    fs::read_to_string(&rs).unwrap()
+}
+
+#[test]
+fn e2e_const_fn_call_is_folded_to_a_literal() {
+    let src = r#"
+const fn square(n: Int) -> Int {
+    return n * n
+}
+
+fn main() {
+    print(square(8))
+}
+"#;
+    let rs = run_oxidized(src, "const_square.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(64)"), "not folded:\n{rust}");
+    assert_eq!(
+        rust.matches("square(").count(),
+        1,
+        "the only `square(` left should be its own declaration"
+    );
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "64");
+}
+
+#[test]
+fn e2e_const_fn_with_a_loop_folds() {
+    let src = r#"
+const fn fact(n: Int) -> Int {
+    let acc = 1
+    let i = 1
+    while i <= n {
+        acc = acc * i
+        i = i + 1
+    }
+    return acc
+}
+
+fn main() {
+    print(fact(10))
+}
+"#;
+    let rs = run_oxidized(src, "const_fact.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("3628800"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "3628800");
+}
+
+#[test]
+fn e2e_const_fn_calling_another_const_fn_folds() {
+    let src = r#"
+const fn double(n: Int) -> Int {
+    return n * 2
+}
+
+const fn quad(n: Int) -> Int {
+    return double(double(n))
+}
+
+fn main() {
+    print(quad(5))
+}
+"#;
+    let rs = run_oxidized(src, "const_nested.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(20)"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "20");
+}
+
+#[test]
+fn e2e_const_fn_with_branches_and_recursion_folds() {
+    let src = r#"
+const fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    print(fib(15))
+}
+"#;
+    let rs = run_oxidized(src, "const_fib.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(610)"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "610");
+}
+
+#[test]
+fn e2e_const_fn_float_math_folds() {
+    let src = r#"
+const fn area(r: Float) -> Float {
+    return 3.0 * r * r
+}
+
+fn main() {
+    print(area(2.0))
+}
+"#;
+    let rs = run_oxidized(src, "const_float.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("12f64"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "12.0");
+}
+
+#[test]
+fn e2e_const_fn_with_non_literal_argument_falls_back_to_runtime() {
+    let src = r#"
+const fn double(n: Int) -> Int {
+    return n * 2
+}
+
+fn main() {
+    let x = 21
+    print(double(x))
+}
+"#;
+    let rust = compiled_rust(src, "const_dynamic_arg.ox");
+    assert_eq!(
+        rust.matches("double(").count(),
+        2,
+        "a non-literal argument must stay a runtime call:\n{rust}"
+    );
+    let rs = run_oxidized(src, "const_dynamic_arg.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "42");
+}
+
+// Const evaluation that can't produce a value leaves the call alone rather
+// than failing the build — the program still compiles and panics (or not)
+// exactly as it would have. (Both const fns here are left untyped on
+// purpose: a statically typed `n / 0` or literal overflow is rejected by
+// `rustc`'s own deny-by-default lints on the *generated* code, with or
+// without `const`, which would hide the fallback being tested.)
+#[test]
+fn const_fn_division_by_zero_falls_back_to_runtime() {
+    let src = r#"
+const fn bad(n) {
+    return n / 0
+}
+
+fn main() {
+    print(bad(1))
+}
+"#;
+    let rs = run_oxidized(src, "const_div_zero.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert_eq!(rust.matches("bad(").count(), 2, "should not be folded:\n{rust}");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "division by zero should still panic at runtime");
+}
+
+#[test]
+fn const_fn_overflow_falls_back_to_runtime() {
+    let src = r#"
+const fn big() {
+    return 9223372036854775807 + 1
+}
+
+fn main() {
+    print(big())
+}
+"#;
+    let rs = run_oxidized(src, "const_overflow.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert_eq!(rust.matches("big(").count(), 2, "should not be folded:\n{rust}");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "overflow should still panic at runtime");
+}
+
+#[test]
+fn const_fn_that_never_terminates_falls_back_to_runtime() {
+    let src = r#"
+const fn spin() -> Int {
+    while true {
+        let x = 1
+    }
+    return 0
+}
+
+fn main() {
+    print(spin())
+}
+"#;
+    // Compiles (the evaluator gives up on its step budget) rather than
+    // hanging the compiler; the generated program keeps the call.
+    let rust = pipeline::compile(src).expect("should still compile");
+    assert_eq!(rust.matches("spin(").count(), 2, "should not be folded");
+}
+
+#[test]
+fn const_fn_doing_io_is_rejected() {
+    let src = r#"
+const fn noisy(n: Int) -> Int {
+    print(n)
+    return n
+}
+
+fn main() {
+    print(noisy(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `noisy`") && err.contains("print"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_calling_a_runtime_fn_is_rejected() {
+    let src = r#"
+fn helper(n: Int) -> Int {
+    return n + 1
+}
+
+const fn wrapped(n: Int) -> Int {
+    return helper(n)
+}
+
+fn main() {
+    print(wrapped(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("const fn `wrapped`") && err.contains("helper"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn const_fn_building_a_struct_is_rejected() {
+    let src = r#"
+struct P {
+    x: Int
+}
+
+const fn make(n: Int) -> P {
+    return P(x: n)
+}
+
+fn main() {
+    print(make(1).x)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `make`"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_using_a_list_is_rejected() {
+    let src = r#"
+const fn first() -> Int {
+    let xs = [1, 2, 3]
+    return xs[0]
+}
+
+fn main() {
+    print(first())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `first`"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_reading_an_undeclared_name_is_rejected() {
+    let src = r#"
+const fn leaky(n: Int) -> Int {
+    return n + outside
+}
+
+fn main() {
+    print(leaky(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `leaky`"), "error was: {err}");
+}
+
+#[test]
+fn e2e_const_fn_in_a_typed_context_folds() {
+    let src = r#"
+const fn limit() -> Int {
+    return 40 + 2
+}
+
+fn main() {
+    let n: Int = limit()
+    print(n)
+}
+"#;
+    let rs = run_oxidized(src, "const_typed_ctx.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("42i64"), "not folded into the typed context:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "42");
+}
+
+#[test]
+fn e2e_const_eval_example_file_compiles() {
+    let src = fs::read_to_string("examples/const_eval.ox").expect("examples/const_eval.ox");
+    let rs = run_oxidized(&src, "const_eval_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}

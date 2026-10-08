@@ -70,7 +70,12 @@ fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
 /// Full front end: tokenize -> parse -> typecheck -> transpile. Used by
 /// `oxidized build`/`run` and by the e2e tests.
 pub fn compile(source: &str) -> Result<String, String> {
-    let program = parse_and_check(source)?;
+    let mut program = parse_and_check(source)?;
+    // Compile-time evaluation runs between typecheck and codegen: the AST
+    // is known-good by then, and every call it folds away is one the
+    // transpiler never has to emit. A call it can't evaluate is left
+    // untouched to run at runtime — see `consteval::fold`.
+    crate::consteval::fold(&mut program);
     Ok(transpile(&program))
 }
 
@@ -355,8 +360,9 @@ pub fn compile_file(path: &Path) -> Result<String, String> {
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
-    let program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
     check_program(&program)?;
+    crate::consteval::fold(&mut program);
     Ok(transpile(&program))
 }
 

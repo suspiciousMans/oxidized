@@ -138,6 +138,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Let) => self.parse_let(),
             Some(Token::Fn) => self.parse_fn(),
+            Some(Token::Const) => self.parse_const_fn(),
             Some(Token::Return) => self.parse_return(),
             Some(Token::If) => self.parse_if(),
             Some(Token::While) => self.parse_while(),
@@ -201,6 +202,28 @@ impl<'a> Parser<'a> {
         Ok(StmtKind::Let { name, ty, value })
     }
 
+    /// `const fn ...` — an ordinary function declaration restricted to the
+    /// const-evaluable subset (see `ast::FunctionDef::is_const`). `const` is
+    /// only a prefix on `fn`; there are no `const` *variables* (and so no
+    /// mutable globals for a const fn to read).
+    fn parse_const_fn(&mut self) -> Result<StmtKind, String> {
+        self.bump(); // consume `const`
+        if self.peek() != Some(&Token::Fn) {
+            return Err(format!(
+                "expected `fn` after `const`, found {:?}{}",
+                self.peek().unwrap_or(&Token::Eof),
+                self.loc()
+            ));
+        }
+        match self.parse_fn()? {
+            StmtKind::Fn(mut fd) => {
+                fd.is_const = true;
+                Ok(StmtKind::Fn(fd))
+            }
+            _ => unreachable!("parse_fn always returns StmtKind::Fn"),
+        }
+    }
+
     fn parse_fn(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
@@ -218,7 +241,7 @@ impl<'a> Parser<'a> {
             None
         };
         let body = self.parse_block()?;
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_const: false }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a
@@ -461,6 +484,12 @@ impl<'a> Parser<'a> {
     fn parse_method_block(&mut self) -> Result<Vec<crate::ast::FunctionDef>, String> {
         self.expect(Token::LBrace)?;
         let mut methods = Vec::new();
+        if self.peek() == Some(&Token::Const) {
+            return Err(format!(
+                "a method can't be `const` — compile-time evaluation applies to top-level                  `const fn` declarations only{}",
+                self.loc()
+            ));
+        }
         while self.peek() == Some(&Token::Fn) {
             match self.parse_fn()? {
                 StmtKind::Fn(fd) => methods.push(fd),
@@ -522,7 +551,7 @@ impl<'a> Parser<'a> {
                 self.loc()
             ));
         }
-        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new() })
+        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new(), is_const: false })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {

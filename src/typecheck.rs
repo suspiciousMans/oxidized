@@ -220,8 +220,32 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     register_trait_impls(program, &mut scope.trait_impls);
     check_duplicate_defs(program, &mut errors);
     check_struct_types(program, &scope, &mut errors);
+    check_const_fns(program, &mut errors);
     check_stmts(program, &mut scope, &mut errors);
     errors
+}
+
+/// Rejects a `const fn` whose body steps outside the subset the compiler
+/// can evaluate — I/O, aggregates, calls to runtime functions, reads of
+/// anything but its own parameters and locals. The rules themselves live in
+/// `consteval::violations`, next to the evaluator that relies on them, so
+/// the two can't drift; a const fn the evaluator would always refuse is a
+/// mistake worth reporting at the declaration rather than silently never
+/// folding.
+fn check_const_fns(stmts: &[Stmt], errors: &mut Vec<Diagnostic>) {
+    let const_fns = crate::consteval::const_fn_names(stmts);
+    if const_fns.is_empty() {
+        return;
+    }
+    for stmt in stmts {
+        if let StmtKind::Fn(fd) = &stmt.kind
+            && fd.is_const
+        {
+            for message in crate::consteval::violations(fd, &const_fns) {
+                push_diag(errors, stmt.span, message);
+            }
+        }
+    }
 }
 
 /// Resolves every struct field's declared type, then rejects any struct

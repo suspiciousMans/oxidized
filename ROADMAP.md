@@ -212,12 +212,32 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Separate evaluator that runs at compile time
   - Fold results into AST (compile-time values become literals)
   - Restrict side effects (no I/O, limited builtins)
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard, but interacts with type system
-- **Design notes:** 
-  - Decide Rust-like restrictions (what can/can't be in const fns?)
-  - When to evaluate? All calls, or marked `const` calls?
-  - Error handling: what if const evaluation fails?
+- **Design decisions (as built):**
+  - Syntax: `const fn name(...) { ... }` — `const` is only a prefix on a
+    top-level `fn`. There are no `const` *variables*, and the language has
+    no globals at all, so "no mutable globals" holds by construction; a
+    const fn additionally can't read any name it didn't declare.
+  - The const subset: parameters and locals, arithmetic/comparison/logical
+    operators, `if`, `while`, `break`/`continue`, `return`, scalar casts,
+    and calls to other `const fn`s. Calling a non-const function is
+    rejected, which is what rules out every builtin and with it all I/O.
+    Violations are reported at the *declaration* (`consteval::violations`,
+    called from the checker), not silently ignored.
+  - When: every call whose arguments are **all literals** is evaluated,
+    bottom-up, so nested calls collapse in one pass. A call with a runtime
+    argument is left alone and runs as before.
+  - Failure always falls back to runtime, never errors: an overflow, a
+    division by zero, a 2M-step budget overrun (a non-terminating const fn
+    costs ~0.25s and then gives up), or a depth-128 recursion overrun just
+    leaves the call in the AST.
+  - Semantics are pinned to the runtime's: same-kind operands only
+    (mixed `Int`/`Float` arithmetic panics at runtime, so it isn't folded),
+    `checked_*` arithmetic, the runtime's 1e-9 float equality and its
+    `is_truthy` rule. Folding may move work earlier, never change a result.
+  - A `const fn` is still an ordinary function in the generated Rust, so
+    it stays callable at runtime.
 
 ### 4. Traits / Interfaces
 - **Effort:** 6-8 hours
@@ -323,6 +343,8 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 - **Parser:** `src/parser.rs` — grammar, AST building
 - **AST:** `src/ast.rs` — type definitions
 - **Typecheck:** `src/typecheck.rs` — static analysis
+- **Const eval:** `src/consteval.rs` — the `const fn` subset rules and the
+  compile-time evaluator that folds const calls into literals
 - **Transpiler:** `src/transpiler.rs` — Rust codegen
 - **Pipeline:** `src/pipeline.rs` — orchestration
 - **Tests:** `tests/integration_new_tests.rs` — end-to-end tests
@@ -353,8 +375,15 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 - `rustc` generates warnings about generated code style (harmless, not errors)
 
 ### Design Unknowns
-- For Opus items: semantics of const evaluation, trait dispatch strategy, operator overloading syntax
-- These should be designed *before* implementation to avoid rework
+- Resolved for every Phase 3 item — see each item's "Design decisions (as
+  built)" above: static-only trait dispatch, `Box<T>` as explicit struct
+  indirection, `__add__`-style arithmetic-only operator methods dispatched
+  on the left operand, and literal-argument-only const folding that falls
+  back to runtime on any failure.
+- Still open (deliberately out of scope): dynamic dispatch / trait objects,
+  trait bounds on generics, default trait method implementations,
+  overloadable comparison operators, and const folding through
+  non-literal-but-known values.
 
 ---
 
