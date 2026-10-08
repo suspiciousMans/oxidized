@@ -122,6 +122,7 @@ impl<'a> Parser<'a> {
             Some(Token::For) => self.parse_for(),
             Some(Token::Struct) => self.parse_struct_def(),
             Some(Token::Enum) => self.parse_enum_def(),
+            Some(Token::Trait) => self.parse_trait_def(),
             Some(Token::Impl) => self.parse_impl_block(),
             Some(Token::Import) => self.parse_import(),
             Some(Token::Break) => {
@@ -427,12 +428,35 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
-        self.bump();
+        self.bump(); // consume `impl`
         let err_idx = self.pos.saturating_sub(1);
-        let struct_name = match self.bump() {
+        let first_name = match self.bump() {
             Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected struct name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
+            other => return Err(format!("expected struct or trait name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        // One token of lookahead separates `impl Trait for Struct { ... }`
+        // from a plain inherent `impl Struct { ... }`; `for` can't start
+        // anything else in this grammar position.
+        if self.peek() == Some(&Token::For) {
+            self.bump(); // consume `for`
+            let err_idx = self.pos.saturating_sub(1);
+            let struct_name = match self.bump() {
+                Token::Ident(name) => name.clone(),
+                other => return Err(format!("expected struct name after `for`, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            let methods = self.parse_method_block()?;
+            Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
+        } else {
+            let methods = self.parse_method_block()?;
+            Ok(StmtKind::ImplBlock { struct_name: first_name, methods })
+        }
+    }
+
+    /// `{ fn ... { ... } fn ... { ... } }` — the shared body of an inherent
+    /// `impl Struct` block and an `impl Trait for Struct` block, whose
+    /// methods are written identically (a trait impl carries no syntax of
+    /// its own beyond the header).
+    fn parse_method_block(&mut self) -> Result<Vec<crate::ast::FunctionDef>, String> {
         self.expect(Token::LBrace)?;
         let mut methods = Vec::new();
         while self.peek() == Some(&Token::Fn) {
@@ -442,7 +466,65 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::ImplBlock { struct_name, methods })
+        Ok(methods)
+    }
+
+    /// `trait Name { fn method(self, ...) -> Ret ... }` — the methods are
+    /// signatures only (bodyless; see `parse_trait_method_sig`), so a trait
+    /// is a pure contract with no default implementations.
+    fn parse_trait_def(&mut self) -> Result<StmtKind, String> {
+        self.bump(); // consume `trait`
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected trait name after `trait`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::LBrace)?;
+        let mut methods = Vec::new();
+        while self.peek() == Some(&Token::Fn) {
+            methods.push(self.parse_trait_method_sig(&name)?);
+            // An optional `;` after a signature — same leniency as
+            // `parse_stmt`'s statement separators.
+            while self.peek() == Some(&Token::Semicolon) {
+                self.bump();
+            }
+        }
+        self.expect(Token::RBrace)?;
+        Ok(StmtKind::TraitDef { name, methods })
+    }
+
+    /// One bodyless `fn name(params) -> Ret` inside a `trait` block. The
+    /// resulting `FunctionDef` has an empty `body`, which is what marks it
+    /// as a signature; a `{` here is a default implementation, which this
+    /// language deliberately doesn't support (see `StmtKind::TraitDef`).
+    fn parse_trait_method_sig(&mut self, trait_name: &str) -> Result<crate::ast::FunctionDef, String> {
+        self.bump(); // consume `fn`
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected method name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        let type_params = self.parse_optional_type_params()?;
+        self.expect(Token::LParen)?;
+        let params = self.parse_fn_params()?;
+        let return_type = if self.peek() == Some(&Token::RArrow) {
+            self.bump();
+            let err_idx = self.pos.saturating_sub(1);
+            match self.bump() {
+                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
+                other => return Err(format!("expected return type after `->`, found {:?}{}", other, self.loc_at(err_idx))),
+            }
+        } else {
+            None
+        };
+        if self.peek() == Some(&Token::LBrace) {
+            return Err(format!(
+                "trait method `{trait_name}.{name}` has a default implementation, which isn't supported — \
+                 declare the signature only and implement it in each `impl {trait_name} for ...` block{}",
+                self.loc()
+            ));
+        }
+        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new() })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {
@@ -1791,4 +1873,50 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("line 2"), "error was: {err}");
     }
+    #[test]
+    fn parse_trait_def_with_bodyless_signatures() {
+        let src = "trait Shape {\n    fn area(self) -> Float\n    fn scaled(self, k: Float) -> Float;\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::TraitDef { name, methods } => {
+                assert_eq!(name, "Shape");
+                assert_eq!(methods.len(), 2);
+                assert_eq!(methods[0].name, "area");
+                assert!(methods[0].body.is_empty());
+                assert_eq!(methods[1].params.len(), 2);
+                assert_eq!(&methods[1].params[1].1, &Some(TypeAnn::Name("Float".into())));
+            }
+            other => panic!("expected TraitDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_trait_method_body_is_rejected() {
+        let src = "trait Shape {\n    fn area(self) -> Float { return 0.0 }\n}";
+        let err = parse(src).unwrap_err();
+        assert!(err.contains("default implementation"), "error was: {err}");
+    }
+
+    #[test]
+    fn parse_impl_trait_for_struct() {
+        let src = "impl Shape for Rect {\n    fn area(self) -> Float { return self.w }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
+                assert_eq!(trait_name, "Shape");
+                assert_eq!(struct_name, "Rect");
+                assert_eq!(methods.len(), 1);
+                assert_eq!(methods[0].body.len(), 1);
+            }
+            other => panic!("expected ImplTraitFor, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_plain_impl_block_still_works() {
+        let src = "impl Rect {\n    fn area(self) -> Float { return self.w }\n}";
+        let stmts = parse(src).unwrap();
+        assert!(matches!(&stmts[0].kind, StmtKind::ImplBlock { struct_name, .. } if struct_name == "Rect"));
+    }
+
 }

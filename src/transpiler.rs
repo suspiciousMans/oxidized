@@ -929,8 +929,11 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             StmtKind::EnumDef { .. } => {}
             // Each method gets its own `emit_fn` call (with its own
             // `count_uses` pass over its body) when the impl block itself is
-            // emitted — see `emit_stmt`'s `ImplBlock` arm.
-            StmtKind::ImplBlock { .. } => {}
+            // emitted — see `emit_stmt`'s `ImplBlock` arm. A `trait`
+            // declaration holds nothing but bodyless signatures.
+            StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. } => {}
             StmtKind::FieldAssign { target, value, .. } => {
                 count_in_expr(target, counts);
                 count_in_expr(value, counts);
@@ -1171,6 +1174,8 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
             | StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. }
             | StmtKind::Import { .. } => {}
         }
     }
@@ -1585,6 +1590,8 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
             | StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. }
             | StmtKind::Import { .. } => {}
         }
     }
@@ -1619,24 +1626,12 @@ pub fn transpile(program: &[Stmt]) -> String {
                 };
                 ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
             }
-            StmtKind::ImplBlock { struct_name, methods } => {
-                ctx.mutating_methods
-                    .entry(struct_name.clone())
-                    .or_default()
-                    .extend(mutating_methods_of(methods));
-                let entry = ctx.methods.entry(struct_name.clone()).or_default();
-                for fd in methods {
-                    let param_tys: Vec<String> = fd
-                        .params
-                        .iter()
-                        .map(|(_, ty)| {
-                            ty.as_ref()
-                                .map(|t| rust_type_for(t))
-                                .unwrap_or_else(|| "DynamicValue".into())
-                        })
-                        .collect();
-                    entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
-                }
+            // A trait impl's methods are registered exactly like an
+            // inherent impl's: dispatch is static either way, so each
+            // struct has one flat method table (see `register_impl_methods`).
+            StmtKind::ImplBlock { struct_name, methods }
+            | StmtKind::ImplTraitFor { struct_name, methods, .. } => {
+                register_impl_methods(struct_name, methods, &mut ctx);
             }
             StmtKind::EnumDef { name, .. } => {
                 ctx.enums.insert(name.clone());
@@ -1655,6 +1650,58 @@ pub fn transpile(program: &[Stmt]) -> String {
     }
 
     format!("{header}\n{body}\n")
+}
+
+/// Registers one impl block's methods (inherent or trait — they're
+/// indistinguishable once resolved, since dispatch is static) in `ctx`,
+/// along with which of them mutate their receiver.
+fn register_impl_methods(struct_name: &str, methods: &[FunctionDef], ctx: &mut Ctx) {
+    ctx.mutating_methods
+        .entry(struct_name.to_string())
+        .or_default()
+        .extend(mutating_methods_of(methods));
+    let entry = ctx.methods.entry(struct_name.to_string()).or_default();
+    for fd in methods {
+        let param_tys: Vec<String> = fd
+            .params
+            .iter()
+            .map(|(_, ty)| {
+                ty.as_ref()
+                    .map(|t| rust_type_for(t))
+                    .unwrap_or_else(|| "DynamicValue".into())
+            })
+            .collect();
+        entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
+    }
+}
+
+/// Emits one impl block's methods as free `{Struct}_{method}` functions —
+/// the whole of static method dispatch, for both `impl Struct` and
+/// `impl Trait for Struct`.
+fn emit_impl_methods(
+    struct_name: &str,
+    methods: &[FunctionDef],
+    ctx: &mut Ctx,
+    out: &mut String,
+    indent: &str,
+) {
+    ctx.mutating_methods
+        .entry(struct_name.to_string())
+        .or_default()
+        .extend(mutating_methods_of(methods));
+    for fd in methods {
+        let mut method_fd = fd.clone();
+        method_fd.name = format!("{struct_name}_{}", fd.name);
+        // `self` is a Rust keyword and can't name a free function's plain
+        // parameter, so it's renamed (param + every reference in the body)
+        // before this reuses the ordinary `emit_fn` path used for top-level
+        // functions.
+        if let Some((self_name, _)) = method_fd.params.first().cloned() {
+            rename_ident_in_stmts(&mut method_fd.body, &self_name, "self_val");
+            method_fd.params[0].0 = "self_val".to_string();
+        }
+        emit_fn(&method_fd, out, indent, ctx, Some(struct_name));
+    }
 }
 
 fn emit_stmt(
@@ -1785,25 +1832,16 @@ fn emit_stmt(
         // fields, so nothing needs to be emitted for the declaration itself.
         StmtKind::StructDef(_) => {}
         StmtKind::EnumDef { .. } => {}
-        StmtKind::ImplBlock { struct_name, methods } => {
-            ctx.mutating_methods
-                .entry(struct_name.clone())
-                .or_default()
-                .extend(mutating_methods_of(methods));
-            for fd in methods {
-                let mut method_fd = fd.clone();
-                method_fd.name = format!("{struct_name}_{}", fd.name);
-                // `self` is a Rust keyword and can't name a free function's
-                // plain parameter, so it's renamed (param + every reference
-                // in the body) before this reuses the ordinary `emit_fn`
-                // path used for top-level functions.
-                if let Some((self_name, _)) = method_fd.params.first().cloned() {
-                    rename_ident_in_stmts(&mut method_fd.body, &self_name, "self_val");
-                    method_fd.params[0].0 = "self_val".to_string();
-                }
-                emit_fn(&method_fd, out, indent, ctx, Some(struct_name));
-            }
+        // Both impl forms emit the same thing — one free
+        // `{Struct}_{method}` function per method (see `emit_impl_methods`);
+        // a trait impl adds no codegen of its own because dispatch is
+        // static. A `trait` declaration is purely a checker-level contract
+        // (bodyless signatures), so it emits nothing at all.
+        StmtKind::ImplBlock { struct_name, methods }
+        | StmtKind::ImplTraitFor { struct_name, methods, .. } => {
+            emit_impl_methods(struct_name, methods, ctx, out, indent);
         }
+        StmtKind::TraitDef { .. } => {}
         // Resolved (spliced away) before transpile ever runs — see
         // `StmtKind::Import`'s doc comment in ast.rs.
         StmtKind::Import { .. } => {}

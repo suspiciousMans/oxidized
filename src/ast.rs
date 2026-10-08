@@ -247,6 +247,28 @@ pub enum StmtKind {
         struct_name: String,
         methods: Vec<FunctionDef>,
     },
+    /// `trait TraitName { fn method(self, ...) -> RetTy ... }` — a contract
+    /// a struct can implement. Every method is a bodyless *signature*: its
+    /// `FunctionDef::body` is always empty (the parser rejects a `{` there),
+    /// since there are no default implementations in v1. Purely a
+    /// checker-level declaration — it emits no code (see
+    /// `transpiler::emit_stmt`).
+    TraitDef {
+        name: String,
+        methods: Vec<FunctionDef>,
+    },
+    /// `impl TraitName for StructName { ... }` — binds a trait's methods to
+    /// a concrete struct. Dispatch is static, exactly as for `ImplBlock`:
+    /// the methods join the struct's one flat method table and transpile to
+    /// `{StructName}_{method}` free functions, so there's no vtable and no
+    /// `TraitName`-typed value. `typecheck::check_trait_impl` enforces that
+    /// the block defines every method the trait declares, with a matching
+    /// signature, and nothing else.
+    ImplTraitFor {
+        trait_name: String,
+        struct_name: String,
+        methods: Vec<FunctionDef>,
+    },
     /// `import "path.ox"` (`alias: None`) or `import "path.ox" as name`
     /// (`alias: Some("name")`) — resolved by `pipeline::compile_file` via
     /// textual inclusion (the imported file's top-level statements are

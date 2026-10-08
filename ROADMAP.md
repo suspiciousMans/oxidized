@@ -36,7 +36,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Fix parsing of `-5.0` — currently likely fails as a grammar edge case
 - **Why:** Common literal form, easy test case
 - **Implementation:** Test case first, then fix parser or transpiler's unary minus + float handling
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ### 2. Typecheck error spans (PRIORITY)
 - **Effort:** 1 hour
@@ -44,7 +44,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Wire line/col information through to checker diagnostics so errors report *where* they are
 - **Why:** Unblocks better error messages everywhere; lexer/parser already compute positions
 - **Implementation:** Add `span` field to diagnostic struct, thread through checker, format in output
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Unlocks:** Phase 2 item #3 (Better error messages)
 
 ### 3. Transpiler output quality
@@ -53,7 +53,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Remove unnecessary parentheses, reduce defensive cloning in generated Rust
 - **Why:** Every generated file has 3+ rustc warnings; improves readability without changing semantics
 - **Implementation:** Search `src/transpiler.rs` for paren/clone generation patterns, apply targeted rewrites
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Notes:** This is cosmetic but real — current output is functionally correct but syntactically noisy
 
 ### 4. WASM CLI args + stdin
@@ -62,7 +62,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Add `args()` and `read_line()` builtins for WebAssembly programs under Node WASI
 - **Why:** Makes WASM programs less of toys, more practically useful
 - **Implementation:** Add builtins to transpiler runtime header, test under Node with WASI
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** WASM support (already implemented)
 
 ### 5. Benchmark suite
@@ -71,7 +71,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Harness for measuring transpile speed, binary size, runtime performance
 - **Why:** Establish baseline, catch regressions, inform optimization priorities
 - **Implementation:** Write representative `.ox` programs, measure via `time` and `size`, track in CI
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ### 6. Fuzz testing
 - **Effort:** 1-2 hours (initial), ongoing
@@ -79,7 +79,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Use cargo-fuzz to find crashes on random lexer/parser/transpiler input
 - **Why:** Robustness; catch edge cases before they become real bugs
 - **Implementation:** Target lexer, parser, and transpiler with fuzzer, add to CI
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ---
 
@@ -98,7 +98,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Lexer: recognize `{}` inside strings as special
   - Parser: build expression tree inside braces
   - Transpiler: generate Rust string concatenation
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard; works standalone
 - **Unlocks:** Sets foundation for template-like string work
 
@@ -113,7 +113,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Typecheck: validate tuple construction and destructuring
   - Transpiler: emit Rust tuples
   - Patterns: extend match to destructure tuples
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Pattern matching (already exists for enums, reuse)
 - **Notes:** Good foundation feature; enables cleaner multi-value returns
 
@@ -127,7 +127,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Add source context (show the line, underline the problem)
   - Write suggestions for common mistakes (e.g., "did you mean X?")
   - Use spans from Phase 1 item #2
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Typecheck error spans (Phase 1 #2)
 - **Examples:**
   - Instead of: `type mismatch: 'x' is annotated 'i32' but assigned String`
@@ -197,13 +197,25 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Typecheck: enforce trait method signatures
   - Transpiler: static or dynamic dispatch? (decide based on design)
   - Pattern: struct method dispatch already exists; extend it
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard, but big change to type system
-- **Design notes:**
-  - Static dispatch only (like current methods) or dynamic (vtables)?
-  - Trait bounds on generics? (e.g., `fn foo<T: Printable>(x: T)`)
-  - Default implementations?
-  - Multiple trait implementation per type?
+- **Design decisions (as built):**
+  - **Static dispatch only** — a trait impl's methods join the struct's one
+    flat method table and transpile to `{Struct}_{method}` free functions,
+    exactly like inherent methods. No vtables, and no trait-typed values:
+    a method call still needs a receiver whose struct type is statically
+    known, so a trait name can't be used as an "any Shape" parameter type.
+  - **No trait bounds on generics** — out of scope; generics stay the
+    existing lenient consistency check.
+  - **No default implementations** — a trait method is a bodyless
+    signature; a `{` after one is a parse error.
+  - **Multiple traits per struct: yes**, and they can coexist with an
+    inherent `impl Struct` block. Two definitions of the same method name
+    for one struct (in any combination of blocks) are rejected, since both
+    would emit the same Rust function.
+  - Checker enforces: trait/struct both declared, every declared method
+    implemented with a matching signature, no extra methods in the impl
+    block, no duplicate `impl T for S`.
 
 ---
 

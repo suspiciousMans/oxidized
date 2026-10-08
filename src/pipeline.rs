@@ -32,10 +32,12 @@ fn check_program(program: &[Stmt]) -> Result<(), String> {
                 | StmtKind::StructDef(_)
                 | StmtKind::EnumDef { .. }
                 | StmtKind::ImplBlock { .. }
+                | StmtKind::TraitDef { .. }
+                | StmtKind::ImplTraitFor { .. }
                 | StmtKind::Import { .. }
         ) {
             return Err(format!(
-                "type error: statements aren't allowed at the top level — only fn/struct/enum/impl/import \
+                "type error: statements aren't allowed at the top level — only fn/struct/enum/trait/impl/import \
                  declarations are; put code inside `fn main() {{ ... }}` at line {}, col {}",
                 stmt.span.line, stmt.span.col
             ));
@@ -90,6 +92,7 @@ fn top_level_name(stmt: &Stmt) -> Option<&str> {
         StmtKind::Fn(fd) => Some(fd.name.as_str()),
         StmtKind::StructDef(sd) => Some(sd.name.as_str()),
         StmtKind::EnumDef { name, .. } => Some(name.as_str()),
+        StmtKind::TraitDef { name, .. } => Some(name.as_str()),
         _ => None,
     }
 }
@@ -317,6 +320,32 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
             }
         }
         StmtKind::ImplBlock { struct_name, methods } => {
+            qualify_name(struct_name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::TraitDef { name, methods } => {
+            qualify_name(name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
+            qualify_name(trait_name, alias, names);
+            qualify_name(struct_name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::TraitDef { name, methods } => {
+            qualify_name(name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
+            qualify_name(trait_name, alias, names);
             qualify_name(struct_name, alias, names);
             for fd in methods {
                 qualify_fn(fd, alias, names);

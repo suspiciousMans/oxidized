@@ -563,3 +563,338 @@ fn main() {
     let got = run_bin(&bin);
     assert_eq!(got, "42");
 }
+
+// ===========================
+// Phase 3 #4: Traits / interfaces (static dispatch)
+// ===========================
+
+#[test]
+fn e2e_trait_impl_methods_are_callable() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+}
+
+struct Circle {
+    r: Float
+}
+
+impl Shape for Circle {
+    fn area(self) -> Float {
+        return 3.0 * self.r * self.r
+    }
+    fn name(self) -> String {
+        return "circle"
+    }
+}
+
+fn main() {
+    let c = Circle(r: 2.0)
+    print(c.name())
+    print(c.area())
+}
+"#;
+    let rs = run_oxidized(src, "trait_basic.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "circle\n12.0");
+}
+
+#[test]
+fn e2e_trait_impl_alongside_inherent_impl() {
+    let src = r#"
+trait Describable {
+    fn describe(self) -> String
+}
+
+struct Point {
+    x: Int,
+    y: Int
+}
+
+impl Point {
+    fn sum(self) -> Int {
+        return self.x + self.y
+    }
+}
+
+impl Describable for Point {
+    fn describe(self) -> String {
+        return "point"
+    }
+}
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p.describe())
+    print(p.sum())
+}
+"#;
+    let rs = run_oxidized(src, "trait_with_inherent.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "point\n3");
+}
+
+#[test]
+fn e2e_two_structs_implement_same_trait() {
+    let src = r#"
+trait Greeter {
+    fn greet(self) -> String
+}
+
+struct En {
+    who: String
+}
+
+struct Fr {
+    who: String
+}
+
+impl Greeter for En {
+    fn greet(self) -> String {
+        return "hello " + self.who
+    }
+}
+
+impl Greeter for Fr {
+    fn greet(self) -> String {
+        return "bonjour " + self.who
+    }
+}
+
+fn main() {
+    let a = En(who: "world")
+    let b = Fr(who: "monde")
+    print(a.greet())
+    print(b.greet())
+}
+"#;
+    let rs = run_oxidized(src, "trait_two_impls.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "hello world\nbonjour monde");
+}
+
+#[test]
+fn trait_impl_missing_method_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("does not implement") && err.contains("name"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn trait_impl_signature_mismatch_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn scaled(self, k: Float) -> Float
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn scaled(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.scaled())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("signature"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_return_type_mismatch_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn label(self) -> String
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn label(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.label())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("signature"), "error was: {err}");
+}
+
+#[test]
+fn impl_of_undefined_trait_is_rejected() {
+    let src = r#"
+struct Sq {
+    s: Float
+}
+
+impl Nope for Sq {
+    fn area(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("undefined trait"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_for_undefined_struct_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+}
+
+impl Shape for Ghost {
+    fn area(self) -> Float {
+        return 1.0
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("undefined struct"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_extra_method_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+    fn extra(self) -> Float {
+        return 0.0
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("is not a method of trait"), "error was: {err}");
+}
+
+#[test]
+fn trait_method_with_default_body_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float {
+        return 0.0
+    }
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("default implementation") || err.contains("parse error"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn e2e_trait_method_with_arguments() {
+    let src = r#"
+trait Scalable {
+    fn scale(self, k: Int) -> Int
+}
+
+struct Box2 {
+    w: Int
+}
+
+impl Scalable for Box2 {
+    fn scale(self, k: Int) -> Int {
+        return self.w * k
+    }
+}
+
+fn main() {
+    let b = Box2(w: 5)
+    print(b.scale(3))
+}
+"#;
+    let rs = run_oxidized(src, "trait_args.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "15");
+}
+
+#[test]
+fn e2e_traits_example_file_compiles() {
+    let src = fs::read_to_string("examples/traits.ox").expect("examples/traits.ox");
+    let rs = run_oxidized(&src, "traits_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}
