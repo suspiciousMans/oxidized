@@ -615,6 +615,51 @@ pub fn parse_float(s: DynamicValue) -> DynamicValue {
     }
 }
 
+/// `int(x)` — cast to Int via `as i64`. Equivalent to `x as Int`.
+pub fn __ox_int(v: DynamicValue) -> DynamicValue {
+    v.cast_to("i64")
+}
+
+/// `float(x)` — cast to Float via `as f64`. Equivalent to `x as Float`.
+pub fn __ox_float(v: DynamicValue) -> DynamicValue {
+    v.cast_to("f64")
+}
+
+/// `str(x)` — cast to String via `.to_string()`. Equivalent to `x as String`.
+pub fn __ox_str(v: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(v.to_string())
+}
+
+/// `bool(x)` — cast to Bool. Int → `!= 0`, Float → `!= 0.0`, Str → `!is_empty()`.
+pub fn __ox_bool(v: DynamicValue) -> DynamicValue {
+    match v {
+        DynamicValue::Bool(b) => DynamicValue::Bool(b),
+        DynamicValue::Int(n) => DynamicValue::Bool(n != 0),
+        DynamicValue::Float(f) => DynamicValue::Bool(f != 0.0),
+        DynamicValue::Str(s) => DynamicValue::Bool(!s.is_empty()),
+        _ => panic!("type error: bool() expects Int, Float, String, or Bool, got {:?}", v),
+    }
+}
+
+// WASI/CLI builtins: expose std::env::args and stdin::read_line as first-class
+// functions so oxidized programs can access them.
+pub fn __ox_args() -> DynamicValue {
+    let args: Vec<DynamicValue> = std::env::args()
+        .map(DynamicValue::Str)
+        .collect();
+    DynamicValue::List(args)
+}
+
+pub fn __ox_read_line() -> DynamicValue {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    match stdin.lock().read_line(&mut line) {
+        Ok(_) => DynamicValue::Str(line.trim_end().to_string()),
+        Err(e) => panic!("type error: read_line() failed: {}", e),
+    }
+}
+
 pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     let is_zero = match &b {
         DynamicValue::Int(0) => true,
@@ -2186,6 +2231,29 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "\"assert\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
+            } else if callee_str == "args" {
+                if !args.is_empty() {
+                    panic!("type error: args() takes no arguments");
+                }
+                "__ox_args()".to_string()
+            } else if callee_str == "read_line" {
+                if !args.is_empty() {
+                    panic!("type error: read_line() takes no arguments");
+                }
+                "__ox_read_line()".to_string()
+            } else if callee_str == "int" || callee_str == "float" || callee_str == "str" || callee_str == "bool" {
+                if args.len() != 1 {
+                    panic!("type error: {}() takes exactly 1 argument", callee_str);
+                }
+                let arg = emit_expr_typed(&args[0], ctx, Some("DynamicValue".into()));
+                let builtin = match callee_str.as_str() {
+                    "int" => "__ox_int",
+                    "float" => "__ox_float",
+                    "str" => "__ox_str",
+                    "bool" => "__ox_bool",
+                    _ => unreachable!(),
+                };
+                format!("{}({})", builtin, arg)
             } else if callee_name.is_some_and(|n| ctx.vars.contains_key(n) && !ctx.funcs.contains_key(n)) {
                 // `callee` names a local variable holding a function value
                 // (not a declared function) — dispatch through
