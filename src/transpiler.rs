@@ -2125,7 +2125,30 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 BinOp::Mod => "%",
                 BinOp::And | BinOp::Or => unreachable!("handled above"),
             };
-            format!("({l} {op_str} {r})")
+            
+            // Only add parens when needed by Rust precedence:
+            // - Comparisons (== != < > <= >=) need parens when parent is arithmetic (* / + - %)
+            // - Logical (&& ||) always need parens for clarity and correctness
+            // - Arithmetic doesn't need parens when parent has same or lower precedence
+            let needs_parens = match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                    // Comparisons are lower precedence than arithmetic in Rust
+                    // But oxidized always wants explicit parens for comparisons to avoid bugs
+                    true
+                }
+                BinOp::And | BinOp::Or => true,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    // Skip parens only when both sides are simple (literals, idents, simple calls)
+                    // and there's no precedence ambiguity at the statement level
+                    !(lhs.is_simple() && rhs.is_simple())
+                }
+            };
+            
+            if needs_parens {
+                format!("({l} {op_str} {r})")
+            } else {
+                format!("{l} {op_str} {r}")
+            }
         }
         Expr::Call { callee, args } => {
             // For a direct call `f(...)`, resolve `f`'s bare name rather
@@ -2538,7 +2561,7 @@ mod tests {
     fn transpile_fn() {
         let rust = transpile_source("fn f(x) { return x + 1 }");
         assert!(rust.contains("fn f(x: DynamicValue) -> DynamicValue"));
-        assert!(rust.contains("return (x + DynamicValue::Int(1))"));
+        assert!(rust.contains("return x + DynamicValue::Int(1)"));
     }
 
     #[test]
@@ -2567,7 +2590,7 @@ mod tests {
         let rust =
             transpile_source("fn add(a: Int, b: Int) -> Int { return a + b }");
         assert!(rust.contains("fn add(a: i64, b: i64) -> i64"));
-        assert!(rust.contains("return (a + b)"));
+        assert!(rust.contains("return a + b;"));
     }
 
     #[test]

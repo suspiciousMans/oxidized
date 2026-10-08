@@ -263,3 +263,21 @@ pub enum StmtKind {
     },
     ExprStmt(Expr),
 }
+
+impl Expr {
+    /// Returns true if this expression is "simple" (literal, identifier, or
+    /// call with simple args) — used by the transpiler to decide whether
+    /// parenthesization is needed for precedence.
+    pub fn is_simple(&self) -> bool {
+        match self {
+            Expr::Literal(_) | Expr::Ident(_) => true,
+            Expr::Call { callee, args } => {
+                callee.is_simple() && args.iter().all(|a| a.is_simple())
+            }
+            Expr::Binary { .. } | Expr::Unary { .. } | Expr::Index { .. } 
+            | Expr::FieldAccess { .. } | Expr::List(_) => false,
+            // StructInit, MethodCall, Lambda, EnumInit — not simple, need parens
+            _ => false,
+        }
+    }
+}
