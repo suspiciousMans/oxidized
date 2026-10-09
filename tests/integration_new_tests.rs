@@ -2235,7 +2235,11 @@ fn e2e_new_examples_run() {
 
 #[test]
 fn generated_rust_for_the_examples_compiles_without_warnings() {
-    for file in std::fs::read_dir("examples").unwrap().flatten().map(|e| e.path()) {
+    let files = ["examples", "tests/programs"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+        .collect::<Vec<_>>();
+    for file in files {
         if file.extension().and_then(|e| e.to_str()) != Some("ox") {
             continue;
         }

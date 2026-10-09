@@ -1131,6 +1131,8 @@ fn in_place_push_item<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a 
 }
 
 fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
+    let val = strip_outer_parens(val.to_string());
+    let val = val.as_str();
     if ctx.mutable_captures.contains(name) {
         format!("{indent}let __ox_tmp = {val};\n{indent}*{name}.borrow_mut() = __ox_tmp;\n")
     } else if name == "self_val" && ctx.self_is_ref {
@@ -2061,7 +2063,7 @@ fn emit_stmt(
             // the call), which makes a push loop quadratic. Since the result
             // is assigned straight back, append in place instead.
             if let Some(item) = in_place_push_item(name, value, ctx) {
-                let item = emit_expr_typed(item, ctx, Some("DynamicValue".into()));
+                let item = strip_outer_parens(emit_expr_typed(item, ctx, Some("DynamicValue".into())));
                 out.push_str(&format!(
                     "{indent}{{\n{indent}    let __ox_item = {item};\n{indent}    match &mut {name} {{\n{indent}        DynamicValue::List(items) => items.push(__ox_item),\n{indent}        other => panic!(\"type error: push() expects a List, got {{:?}}\", other),\n{indent}    }}\n{indent}}}\n"
                 ));
@@ -2168,7 +2170,7 @@ fn emit_stmt(
             let Expr::Ident(name) = target.as_ref() else {
                 unreachable!("typecheck only allows `variable.field = ...`")
             };
-            let val = emit_expr_typed(value, ctx, Some("DynamicValue".into()));
+            let val = strip_outer_parens(emit_expr_typed(value, ctx, Some("DynamicValue".into())));
             let recv = if ctx.mutable_captures.contains(name) {
                 format!("{name}.borrow_mut()")
             } else {
@@ -2271,7 +2273,7 @@ fn emit_fn(
         })
         .collect();
     out.push_str(&format!(
-        "{indent}#[allow(non_snake_case, unused_variables, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
+        "{indent}#[allow(non_snake_case, unused_variables, unused_mut, unreachable_code, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
         name = user_fn_ident(&fd.name, parent),
         params = params.join(", "),
     ));
@@ -2688,7 +2690,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
         }
         Expr::Index { target, index } => {
             let t = emit_expr(target, ctx);
-            let i = emit_expr_typed(index, ctx, Some("i64".into()));
+            let i = strip_outer_parens(emit_expr_typed(index, ctx, Some("i64".into())));
             let code = format!("{t}.index({i})");
             match expected.as_deref() {
                 None | Some("DynamicValue") => code,
