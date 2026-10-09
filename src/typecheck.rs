@@ -1312,6 +1312,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Unary { expr, op } => {
             check_expr(expr, scope, errors, span);
+            if *op == crate::ast::UnOp::Neg && matches!(scope.category_of(expr), Ty::Str | Ty::Bool | Ty::List) {
+                push_diag(errors, span, format!("cannot negate a {:?} with unary `-`", scope.category_of(expr)));
+            }
             if let Some(method) = op.operator_method()
                 && let Some(struct_name) = struct_type_of(expr, scope)
             {

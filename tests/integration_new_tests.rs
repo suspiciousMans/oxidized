@@ -2365,3 +2365,11 @@ fn builtins_called_with_the_wrong_argument_count_are_type_errors() {
     assert!(pipeline::compile("fn main() { print(1, 2) }").is_ok());
     assert!(pipeline::compile("fn main() { assert(1 == 1, \"m\") }").is_ok());
 }
+
+#[test]
+fn negating_a_non_number_is_a_type_error() {
+    for src in ["fn main() { let x: Int = -\"hello\" }", "fn main() { print(-true) }", "fn main() { print(-[1]) }"] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("cannot negate"), "{src}: {err:?}");
+    }
+}
