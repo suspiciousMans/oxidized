@@ -2407,3 +2407,48 @@ fn main() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "2\n99\n5\n4\n2");
 }
+
+/// Every `tests/programs/NAME.ox` must compile, run, and print exactly
+/// `tests/programs/NAME.expected`. Realistic multi-feature programs are the
+/// best defence against codegen bugs the feature-sized tests miss (e.g.
+/// moves of values read inside loops).
+#[test]
+fn e2e_program_corpus() {
+    let mut names: Vec<_> = fs::read_dir("tests/programs")
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ox"))
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    let mut failures = Vec::new();
+    for path in names {
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let expected = fs::read_to_string(path.with_extension("expected")).unwrap();
+        let src = fs::read_to_string(&path).unwrap();
+        let rust = match pipeline::compile(&src) {
+            Ok(r) => r,
+            Err(e) => {
+                failures.push(format!("{stem}: does not compile: {e}"));
+                continue;
+            }
+        };
+        let rs = work_dir().join(format!("corpus_{stem}.rs"));
+        fs::write(&rs, rust).unwrap();
+        let bin = work_dir().join(format!("_ox_bin_corpus_{stem}"));
+        match pipeline::rustc_compile(&rs, &bin) {
+            Ok(s) if s.success() => {}
+            _ => {
+                failures.push(format!("{stem}: rustc rejected the generated code"));
+                continue;
+            }
+        }
+        let out = pipeline::run_captured(&bin).expect("run");
+        let got = String::from_utf8_lossy(&out.stdout);
+        if got.trim() != expected.trim() {
+            failures.push(format!("{stem}: output differs\n--- got ---\n{got}\n--- expected ---\n{expected}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

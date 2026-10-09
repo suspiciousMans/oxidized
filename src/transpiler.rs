@@ -961,43 +961,52 @@ fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut V
 /// so `ident_ref` knows when a non-Copy value needs `.clone()` to avoid a
 /// use-after-move (e.g. a loop variable read in more than one statement).
 fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
-    fn count_in_expr(expr: &Expr, counts: &mut HashMap<String, usize>) {
+    count_uses_weighted(stmts, counts, 1);
+}
+
+/// `count_uses` with a per-read weight. Code inside a loop runs many times, so
+/// a single textual read there is a read *per iteration*: a value read once
+/// in a loop body must be cloned, or the first iteration moves it away. Loop
+/// conditions and bodies therefore count each read twice (anything above 1
+/// means "clone").
+fn count_uses_weighted(stmts: &[Stmt], counts: &mut HashMap<String, usize>, w: usize) {
+    fn count_in_expr(expr: &Expr, counts: &mut HashMap<String, usize>, w: usize) {
         match expr {
             Expr::Literal(_) => {}
             Expr::Ident(name) => {
-                *counts.entry(name.clone()).or_insert(0) += 1;
+                *counts.entry(name.clone()).or_insert(0) += w;
             }
-            Expr::Unary { expr, .. } => count_in_expr(expr, counts),
+            Expr::Unary { expr, .. } => count_in_expr(expr, counts, w),
             Expr::Binary { lhs, rhs, .. } => {
-                count_in_expr(lhs, counts);
-                count_in_expr(rhs, counts);
+                count_in_expr(lhs, counts, w);
+                count_in_expr(rhs, counts, w);
             }
             Expr::Call { callee, args } => {
-                count_in_expr(callee, counts);
+                count_in_expr(callee, counts, w);
                 for a in args {
-                    count_in_expr(a, counts);
+                    count_in_expr(a, counts, w);
                 }
             }
             Expr::List(items) | Expr::Tuple(items) => {
                 for i in items {
-                    count_in_expr(i, counts);
+                    count_in_expr(i, counts, w);
                 }
             }
             Expr::Index { target, index } => {
-                count_in_expr(target, counts);
-                count_in_expr(index, counts);
+                count_in_expr(target, counts, w);
+                count_in_expr(index, counts, w);
             }
-            Expr::Cast { value, .. } => count_in_expr(value, counts),
-            Expr::FieldAccess { target, .. } => count_in_expr(target, counts),
+            Expr::Cast { value, .. } => count_in_expr(value, counts, w),
+            Expr::FieldAccess { target, .. } => count_in_expr(target, counts, w),
             Expr::StructInit { fields, .. } => {
                 for (_, v) in fields {
-                    count_in_expr(v, counts);
+                    count_in_expr(v, counts, w);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                count_in_expr(receiver, counts);
+                count_in_expr(receiver, counts, w);
                 for a in args {
-                    count_in_expr(a, counts);
+                    count_in_expr(a, counts, w);
                 }
             }
             // A capture reads the outer variable once (at closure
@@ -1005,12 +1014,12 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             // the lambda body — count it as one outer-scope read.
             Expr::Lambda { params, body } => {
                 for name in free_vars_raw(params, body) {
-                    *counts.entry(name).or_insert(0) += 1;
+                    *counts.entry(name).or_insert(0) += w;
                 }
             }
             Expr::EnumInit { args, .. } => {
                 for a in args {
-                    count_in_expr(a, counts);
+                    count_in_expr(a, counts, w);
                 }
             }
             // Pattern bindings are scoped to (and always cloned within)
@@ -1018,9 +1027,9 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             // comment — so they never need the reuse-based clone heuristic
             // this counts map drives.
             Expr::Match { scrutinee, arms } => {
-                count_in_expr(scrutinee, counts);
+                count_in_expr(scrutinee, counts, w);
                 for (_, body) in arms {
-                    count_in_expr(body, counts);
+                    count_in_expr(body, counts, w);
                 }
             }
         }
@@ -1028,31 +1037,31 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
 
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Let { value, .. } => count_in_expr(value, counts),
-            StmtKind::Assign { value, .. } => count_in_expr(value, counts),
-            StmtKind::Return(Some(e)) => count_in_expr(e, counts),
+            StmtKind::Let { value, .. } => count_in_expr(value, counts, w),
+            StmtKind::Assign { value, .. } => count_in_expr(value, counts, w),
+            StmtKind::Return(Some(e)) => count_in_expr(e, counts, w),
             StmtKind::Return(None) => {}
             StmtKind::If {
                 cond,
                 then_block,
                 else_block,
             } => {
-                count_in_expr(cond, counts);
-                count_uses(then_block, counts);
+                count_in_expr(cond, counts, w);
+                count_uses_weighted(then_block, counts, w);
                 if let Some(eb) = else_block {
-                    count_uses(eb, counts);
+                    count_uses_weighted(eb, counts, w);
                 }
             }
             StmtKind::While { cond, body } => {
-                count_in_expr(cond, counts);
-                count_uses(body, counts);
+                count_in_expr(cond, counts, 2);
+                count_uses_weighted(body, counts, 2);
             }
             StmtKind::For { iterable, body, .. } => {
-                count_in_expr(iterable, counts);
-                count_uses(body, counts);
+                count_in_expr(iterable, counts, w);
+                count_uses_weighted(body, counts, 2);
             }
             StmtKind::Break | StmtKind::Continue => {}
-            StmtKind::ExprStmt(e) => count_in_expr(e, counts),
+            StmtKind::ExprStmt(e) => count_in_expr(e, counts, w),
             StmtKind::Fn(_) => {}
             StmtKind::StructDef(_) => {}
             StmtKind::EnumDef { .. } => {}
@@ -1064,8 +1073,8 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             | StmtKind::ImplTraitFor { .. }
             | StmtKind::TraitDef { .. } => {}
             StmtKind::FieldAssign { target, value, .. } => {
-                count_in_expr(target, counts);
-                count_in_expr(value, counts);
+                count_in_expr(target, counts, w);
+                count_in_expr(value, counts, w);
             }
             // Resolved (spliced away) before transpile ever runs — see
             // `StmtKind::Import`'s doc comment in ast.rs.
@@ -2325,6 +2334,8 @@ pub(crate) fn cli_builtin_arity(name: &str) -> Option<usize> {
 }
 
 fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
+    // An unannotated parameter's type is recorded as "": no expectation at all.
+    let expected = expected.filter(|e| !e.is_empty());
     match expr {
         Expr::Literal(lit) => match lit {
             Literal::Int(n) => match expected.as_deref() {
