@@ -563,3 +563,187 @@ fn main() {
     let got = run_bin(&bin);
     assert_eq!(got, "42");
 }
+
+// ===========================
+// `fn native` — host (Rust) FFI
+// ===========================
+//
+// A `fn native name(...);` declaration introduces a function implemented by
+// the embedder rather than in oxidized. These tests cover the two halves of
+// that contract separately, because they fail for different reasons:
+//
+//  * the typecheck/transpile half — a native's signature is registered so
+//    call sites resolve, and no Rust definition is emitted for it (an
+//    emitted one would be a duplicate symbol against the host's);
+//  * the linking half — a program using natives only compiles when the
+//    host actually provides them, which is what makes the feature a real
+//    two-way boundary rather than a silent no-op.
+
+/// Typechecks: a native declaration is a valid declaration, and calls to it
+/// resolve (previously `call to undefined function`).
+#[test]
+fn e2e_native_decl_and_call_typechecks() {
+    let src = r#"
+fn native engine_spawn(x: Float, y: Float);
+
+fn main() {
+    engine_spawn(1.0, 2.0)
+}
+"#;
+    let dir = work_dir();
+    let ox = dir.join("native_ok.ox");
+    fs::write(&ox, src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("check")
+        .arg(&ox)
+        .output()
+        .expect("failed to run oxidized");
+    assert!(
+        out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A native returning a concrete type must NOT trip the "not every path
+/// returns a value" check — it has no body to return from.
+#[test]
+fn e2e_native_with_return_type_typechecks() {
+    let src = r#"
+fn native world_seed() -> Int;
+
+fn main() {
+    print(world_seed())
+}
+"#;
+    let dir = work_dir();
+    let ox = dir.join("native_ret.ox");
+    fs::write(&ox, src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("check")
+        .arg(&ox)
+        .output()
+        .expect("failed to run oxidized");
+    assert!(
+        out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The transpiler must NOT emit a Rust `fn` for a native declaration —
+/// that would collide with the host's own definition at link time. The
+/// call site, on the other hand, must name the function directly.
+#[test]
+fn e2e_native_emits_no_definition_but_calls_directly() {
+    let src = r#"
+fn native monster_think(hp: Float) -> Int;
+
+fn main() {
+    print(monster_think(0.5))
+}
+"#;
+    let rs = run_oxidized(src, "native_emit.ox");
+    let code = fs::read_to_string(&rs).unwrap();
+    assert!(
+        !code.contains("fn monster_think"),
+        "native declaration must not be emitted as a Rust fn:\n{code}"
+    );
+    assert!(
+        code.contains("monster_think(0.5f64)"),
+        "call site should be a direct Rust call:\n{code}"
+    );
+    assert!(
+        code.contains("use crate::__oxidized_natives::*;"),
+        "generated file should import the host's natives:\n{code}"
+    );
+}
+
+/// Arity is still checked against the declared signature.
+#[test]
+fn e2e_native_wrong_arity_is_a_type_error() {
+    let src = r#"
+fn native spawn(x: Float, y: Float);
+
+fn main() {
+    spawn(1.0)
+}
+"#;
+    let dir = work_dir();
+    let ox = dir.join("native_arity.ox");
+    fs::write(&ox, src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("check")
+        .arg(&ox)
+        .output()
+        .expect("failed to run oxidized");
+    assert!(!out.status.success(), "wrong arity should be rejected");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("argument"),
+        "expected an arity diagnostic, got: {stderr}"
+    );
+}
+
+/// The real thing: an oxidized program and a Rust host, each calling into
+/// the other, compiled and executed together.
+#[test]
+fn e2e_native_two_way_ffi_runs() {
+    let src = r#"
+fn native engine_add(a: Float, b: Float) -> Float;
+fn native engine_choose(n: Int) -> Int;
+
+fn ox_double(n: Int) -> Int {
+    return engine_choose(n) * 2
+}
+
+fn main() {
+    print(engine_add(1.5, 2.25))
+    print(ox_double(4))
+}
+"#;
+    let rs = run_oxidized(src, "native_two_way.ox");
+    let dir = work_dir();
+
+    // Expose the generated program as a module the host can call back into.
+    let generated = fs::read_to_string(&rs).unwrap();
+    let mod_rs = dir.join("native_two_way_mod.rs");
+    // Expose every private generated fn, and rename `main` (which a module
+    // can't have) so the host can invoke the oxidized entry point.
+    let body = generated
+        .replace("\nfn main(", "\npub fn ox_main(")
+        .replace("\nfn ", "\npub fn ");
+    fs::write(&mod_rs, body).unwrap();
+
+    let host = dir.join("native_host.rs");
+    fs::write(
+        &host,
+        r#"
+pub fn engine_add(a: f64, b: f64) -> f64 { a + b }
+pub fn engine_choose(n: i64) -> i64 { n + 1 }
+
+pub mod __oxidized_natives {
+    pub use super::{engine_add, engine_choose};
+}
+
+pub mod ox { include!("native_two_way_mod.rs"); }
+
+fn main() {
+    println!("{}", ox::ox_double(10));
+    ox::ox_main();
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = dir.join("_ox_bin_native_host");
+    let status = pipeline::rustc_compile(&host, &bin).expect("rustc failed to spawn");
+    if !status.success() {
+        panic!("host compile failed:\n{}", fs::read_to_string(&host).unwrap());
+    }
+    let out = pipeline::run_captured(&bin).expect("binary failed to run");
+    let got = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = got.trim().lines().collect();
+    // host -> oxidized, then oxidized -> host twice
+    assert_eq!(lines, vec!["22", "3.75", "10"], "unexpected output: {got}");
+}

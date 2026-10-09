@@ -1590,6 +1590,15 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
     }
 }
 
+/// Whether any top-level declaration is `fn native` — decides whether the
+/// generated file needs the `__oxidized_natives` import (see `transpile`).
+fn has_natives(program: &[Stmt]) -> bool {
+    program.iter().any(|s| match &s.kind {
+        StmtKind::Fn(fd) => fd.is_native,
+        _ => false,
+    })
+}
+
 pub fn transpile(program: &[Stmt]) -> String {
     let header = runtime_header();
     let mut ctx = Ctx::new();
@@ -1654,7 +1663,20 @@ pub fn transpile(program: &[Stmt]) -> String {
         emit_stmt(stmt, &mut ctx, &mut body, "");
     }
 
-    format!("{header}\n{body}\n")
+    // When the program declares any `fn native`, its generated code calls
+    // those names directly, so they have to be in scope. Rather than
+    // guessing, the host is required to expose them under one documented
+    // path: a `pub mod __oxidized_natives` that re-exports the engine
+    // functions. Emitting the `use` unconditionally keeps the generated
+    // file self-describing, and `#[allow(unused_imports)]` means a program
+    // with no natives pays nothing for it.
+    let natives_use = if has_natives(program) {
+        "#[allow(unused_imports)]\nuse crate::__oxidized_natives::*;\n"
+    } else {
+        ""
+    };
+
+    format!("{header}\n{natives_use}\n{body}\n")
 }
 
 fn emit_stmt(
@@ -1715,7 +1737,15 @@ fn emit_stmt(
             // real parameter/return types instead of falling back to
             // DynamicValue for everything.
             ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
-            emit_fn(fd, out, indent, ctx, None);
+            // A `fn native` declaration is a signature only — the body is
+            // implemented by the host crate, so emitting anything here
+            // would be a duplicate definition at link time. Calls already
+            // work: `register` above put this signature in `ctx.funcs`, so
+            // `Expr::Call`'s direct-call path names the function with the
+            // declared param/return types.
+            if !fd.is_native {
+                emit_fn(fd, out, indent, ctx, None);
+            }
         }
         StmtKind::Assign { name, value } => {
             let expected = ctx.vars.get(name).cloned().flatten();
