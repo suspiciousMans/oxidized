@@ -168,6 +168,20 @@ impl Scope {
         }
     }
 
+    /// The category an operator expression evaluates to when its left operand
+    /// is a struct whose operator method declares a primitive return type;
+    /// `Unknown` for built-in arithmetic or a struct-returning overload.
+    fn operator_result_category(&self, operand: &Expr, method: Option<&str>) -> Ty {
+        let (Some(method), Some(struct_name)) = (method, struct_type_of(operand, self)) else {
+            return Ty::Unknown;
+        };
+        self.methods
+            .get(&struct_name)
+            .and_then(|m| m.get(method))
+            .map(|(_, ret)| category_from_type_name(ret))
+            .unwrap_or(Ty::Unknown)
+    }
+
     fn category_of(&self, expr: &Expr) -> Ty {
         match expr {
             Expr::Literal(lit) => literal_category(lit),
@@ -178,6 +192,11 @@ impl Scope {
                 .map(category_from_type_name)
                 .unwrap_or(Ty::Unknown),
             Expr::Cast { ty, .. } => category_from_type_name(&rust_type_for(ty)),
+            // `a..b` desugars to `range(a, b)`, which is always a list.
+            Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if n == "range" && !self.funcs.contains_key("range")) => Ty::List,
+            // An overloaded operator evaluates to whatever its method declares.
+            Expr::Binary { lhs, op, .. } => self.operator_result_category(lhs, op.operator_method()),
+            Expr::Unary { expr, op } => self.operator_result_category(expr, op.operator_method()),
             _ => Ty::Unknown,
         }
     }
@@ -1182,6 +1201,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         scope.category_of(lhs)
                     ));
                     return;
+                }
+            }
+            // Ordering a list against a non-list can never be meaningful
+            // (`a < 1..3` parses as `a < range(1, 3)`).
+            if matches!(op, Lt | Gt | Le | Ge) {
+                let (l, r) = (scope.category_of(lhs), scope.category_of(rhs));
+                if (l == Ty::List) != (r == Ty::List) && l != Ty::Unknown && r != Ty::Unknown {
+                    push_diag(errors, span, format!("cannot order a {l:?} against a {r:?} with `{}`", op.symbol()));
                 }
             }
             if matches!(op, Add | Sub | Mul | Div | Mod) {

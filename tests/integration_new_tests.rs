@@ -2087,3 +2087,41 @@ fn e2e_assert_without_message_compiles() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "ok");
 }
+
+#[test]
+fn e2e_push_in_a_loop_appends_in_place() {
+    let src = r#"
+fn main() {
+    let xs = [0]
+    let i = 0
+    while i < 5 {
+        xs = push(xs, len(xs) * 10)
+        i = i + 1
+    }
+    print(xs)
+    print(len(xs))
+}
+"#;
+    let rs = run_oxidized(src, "push_in_place.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("items.push(__ox_item)"), "expected in-place push:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "[0, 10, 20, 30, 40, 50]\n6");
+}
+
+#[test]
+fn operator_chain_through_a_primitive_returning_overload_is_a_type_error() {
+    let src = r#"
+struct V { x: Int }
+impl V { fn __add__(self, o: V) -> Int { return self.x + o.x } }
+fn main() { let a = V(x: 1); print(a + a + a) }
+"#;
+    let err = pipeline::compile(src).expect_err("Int + V should be rejected");
+    assert!(format!("{err:?}").contains("right operand"), "got: {err:?}");
+}
+
+#[test]
+fn ordering_an_int_against_a_range_is_a_type_error() {
+    let err = pipeline::compile("fn main() { let a: Int = 1; print(a < 1..3) }").expect_err("rejected");
+    assert!(format!("{err:?}").contains("cannot order"), "got: {err:?}");
+}

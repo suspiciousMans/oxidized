@@ -1030,6 +1030,28 @@ fn scalar_ref(name: &str, ctx: &Ctx) -> String {
 /// borrowed") — Rust doesn't drop the LHS's active borrow until the whole
 /// assignment statement completes, so `val` has to be fully evaluated,
 /// independently of that borrow, before it starts.
+/// For `name = push(name, item)` on a plain dynamically-typed local, the
+/// `item` expression — the statement can then append in place. `None` when
+/// the shape differs or `push` might not mean the builtin here (a user
+/// function named `push`, a struct-typed receiver with its own `push`
+/// method, a captured or by-reference variable).
+fn in_place_push_item<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a Expr> {
+    let Expr::Call { callee, args } = value else { return None };
+    let Expr::Ident(callee_name) = callee.as_ref() else { return None };
+    if callee_name != "push" || args.len() != 2 || ctx.funcs.contains_key("push") {
+        return None;
+    }
+    if !matches!(&args[0], Expr::Ident(n) if n == name) {
+        return None;
+    }
+    let dynamic = matches!(ctx.vars.get(name), Some(None) | Some(Some(_)))
+        && matches!(ctx.vars.get(name).cloned().flatten().as_deref(), None | Some("DynamicValue"));
+    let plain = !ctx.mutable_captures.contains(name)
+        && !(name == "self_val" && ctx.self_is_ref)
+        && struct_type_of(&args[0], ctx).is_none();
+    (dynamic && plain).then_some(&args[1])
+}
+
 fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
     if ctx.mutable_captures.contains(name) {
         format!("{indent}let __ox_tmp = {val};\n{indent}*{name}.borrow_mut() = __ox_tmp;\n")
@@ -1939,6 +1961,17 @@ fn emit_stmt(
             }
         }
         StmtKind::Assign { name, value } => {
+            // `xs = push(xs, v)` rebuilds the list on every call when it goes
+            // through the by-value `push` (the old list is cloned to survive
+            // the call), which makes a push loop quadratic. Since the result
+            // is assigned straight back, append in place instead.
+            if let Some(item) = in_place_push_item(name, value, ctx) {
+                let item = emit_expr_typed(item, ctx, Some("DynamicValue".into()));
+                out.push_str(&format!(
+                    "{indent}{{\n{indent}    let __ox_item = {item};\n{indent}    match &mut {name} {{\n{indent}        DynamicValue::List(items) => items.push(__ox_item),\n{indent}        other => panic!(\"type error: push() expects a List, got {{:?}}\", other),\n{indent}    }}\n{indent}}}\n"
+                ));
+                return;
+            }
             let expected = ctx.vars.get(name).cloned().flatten();
             let val = emit_expr_typed(value, ctx, expected);
             out.push_str(&assign_target(indent, name, &val, ctx));
