@@ -1,1 +1,3 @@
-target/\n*.rs.bk\nhello.rs
+/target
+*.rs.bk
+hello.rs
