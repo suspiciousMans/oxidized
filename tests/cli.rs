@@ -197,3 +197,38 @@ fn cli_build_wasm_with_static_types() {
     let bytes = fs::read(&wasm).unwrap();
     assert_eq!(&bytes[..4], b"\0asm", "output should start with the wasm magic number");
 }
+
+#[test]
+fn cli_errors_show_a_source_excerpt_with_a_caret() {
+    let dir = std::env::temp_dir().join(format!("ox_cli_ctx_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bad.ox");
+    std::fs::write(&file, "fn main() {\n    let x: Int = \"hello\"\n}\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .args(["check", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("expected `Int` but found `String` at line 2, col 5"), "{err}");
+    assert!(err.contains("--> 2:5"), "{err}");
+    assert!(err.contains("2 |     let x: Int = \"hello\""), "{err}");
+    assert!(err.contains("|     ^^^"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cli_lex_errors_are_located_with_an_excerpt() {
+    let dir = std::env::temp_dir().join(format!("ox_cli_lex_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("lex.ox");
+    std::fs::write(&file, "fn main() {\n    print(\"unterminated)\n}\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .args(["check", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unterminated string at line 2, col 11"), "{err}");
+    assert!(err.contains("2 |     print(\"unterminated)"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}

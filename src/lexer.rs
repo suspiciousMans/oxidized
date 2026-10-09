@@ -99,10 +99,9 @@ pub fn tokenize_with_spans(source: &str) -> Result<Vec<(Token, usize, usize)>, S
             tokens.push((Token::Eof, line, col));
             return Ok(tokens);
         }
-        let tok = next_token(&chars, &mut pos).map_err(|e| {
-            let (err_line, err_col) = line_col_at(&chars, pos);
-            format!("{e} (line {err_line}, col {err_col})")
-        })?;
+        // Locate a lexing error at the token's start, in the same
+        // `at line L, col C` shape every other diagnostic uses.
+        let tok = next_token(&chars, &mut pos).map_err(|e| format!("{e} at line {line}, col {col}"))?;
         tokens.push((tok, line, col));
     }
 }

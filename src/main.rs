@@ -55,6 +55,16 @@ fn read_source(input: &str) -> String {
     }
 }
 
+/// Prints a failed compile, with a source excerpt under each located error.
+/// `input` is the file path (or `-` for stdin, whose text is `stdin_source`).
+fn report_error(e: &str, input: &str, stdin_source: Option<&str>) {
+    let source = match stdin_source {
+        Some(s) => s.to_string(),
+        None => fs::read_to_string(input).unwrap_or_default(),
+    };
+    eprintln!(" oxidized: {}", pipeline::with_source_context(e, &source));
+}
+
 fn cmd_build(args: &[String]) {
     let (wasm, args) = take_wasm_flag(args);
     if args.is_empty() {
@@ -76,13 +86,13 @@ fn cmd_build(args: &[String]) {
         (Some(format!("{}.{}", stem, default_ext)), false)
     };
 
-    let result = if input == "-" {
-        pipeline::compile(&read_source(input))
-    } else {
-        pipeline::compile_file(std::path::Path::new(input))
+    let stdin_source = (input == "-").then(|| read_source(input));
+    let result = match &stdin_source {
+        Some(src) => pipeline::compile(src),
+        None => pipeline::compile_file(std::path::Path::new(input)),
     };
     let rust_source = result.unwrap_or_else(|e| {
-        eprintln!(" oxidized: {}", e);
+        report_error(&e, input, stdin_source.as_deref());
         process::exit(1);
     });
 
@@ -156,16 +166,17 @@ fn cmd_run(args: &[String]) {
     }
     let input = &args[0];
     let work_dir = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
+    let stdin_source = (input == "-").then(|| read_source(input));
     let result = match (input.as_str(), wasm) {
-        ("-", false) => pipeline::compile_and_run_source(&read_source(input), &work_dir, "program"),
-        ("-", true) => pipeline::compile_and_run_source_wasm(&read_source(input), &work_dir, "program"),
+        ("-", false) => pipeline::compile_and_run_source(stdin_source.as_deref().unwrap(), &work_dir, "program"),
+        ("-", true) => pipeline::compile_and_run_source_wasm(stdin_source.as_deref().unwrap(), &work_dir, "program"),
         (_, false) => pipeline::compile_and_run_file(std::path::Path::new(input), &work_dir),
         (_, true) => pipeline::compile_and_run_file_wasm(std::path::Path::new(input), &work_dir),
     };
     match result {
         Ok(status) => process::exit(status.code().unwrap_or(1)),
         Err(e) => {
-            eprintln!(" oxidized: {}", e);
+            report_error(&e, input, stdin_source.as_deref());
             process::exit(1);
         }
     }
@@ -177,15 +188,15 @@ fn cmd_check(args: &[String]) {
         process::exit(1);
     }
     let input = &args[0];
-    let result = if input == "-" {
-        pipeline::check_only(&read_source(input))
-    } else {
-        pipeline::check_file(std::path::Path::new(input))
+    let stdin_source = (input == "-").then(|| read_source(input));
+    let result = match &stdin_source {
+        Some(src) => pipeline::check_only(src),
+        None => pipeline::check_file(std::path::Path::new(input)),
     };
     match result {
         Ok(()) => println!(" oxidized: no errors"),
         Err(e) => {
-            eprintln!(" oxidized: {}", e);
+            report_error(&e, input, stdin_source.as_deref());
             process::exit(1);
         }
     }

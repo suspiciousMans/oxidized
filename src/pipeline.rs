@@ -502,3 +502,89 @@ pub fn compile_and_run_file_wasm(path: &Path, work_dir: &Path) -> Result<ExitSta
     let rust_source = compile_file(path)?;
     write_compile_and_run_wasm(&rust_source, work_dir, name)
 }
+
+/// Appends a source excerpt with a caret under the offending token to every
+/// diagnostic line in `err` that carries an `at line L, col C` location:
+///
+/// ```text
+/// type error: type mismatch: `x` expected `Int` but found `String` at line 2, col 5
+///   --> 2:5
+///    |
+///  2 |     let x: Int = "hello"
+///    |     ^^^
+/// ```
+///
+/// `source` is the program the error came from; a diagnostic that names a
+/// different file (` — in path`, from an import) is looked up there instead.
+/// Lines without a location pass through untouched, so this is purely
+/// additive on top of the existing message text.
+pub fn with_source_context(err: &str, source: &str) -> String {
+    let mut out = String::new();
+    for line in err.lines() {
+        out.push_str(line);
+        out.push('\n');
+        let Some((ln, col)) = parse_location(line) else { continue };
+        let file_source;
+        let text = match line.rsplit_once(" — in ") {
+            Some((_, path)) => match std::fs::read_to_string(path.trim()) {
+                Ok(s) => {
+                    file_source = s;
+                    file_source.as_str()
+                }
+                Err(_) => continue,
+            },
+            None => source,
+        };
+        let Some(src_line) = text.lines().nth(ln.saturating_sub(1)) else { continue };
+        let width = ln.to_string().len();
+        let pad = " ".repeat(width);
+        let indent: String = src_line
+            .chars()
+            .take(col.saturating_sub(1))
+            .map(|c| if c == '\t' { '\t' } else { ' ' })
+            .collect();
+        let token_len = src_line
+            .chars()
+            .skip(col.saturating_sub(1))
+            .take_while(|c| !c.is_whitespace() && !"({[,;".contains(*c))
+            .count()
+            .max(1);
+        out.push_str(&format!("  {pad}--> {ln}:{col}\n"));
+        out.push_str(&format!("  {pad} |\n"));
+        out.push_str(&format!("  {ln} | {src_line}\n"));
+        out.push_str(&format!("  {pad} | {indent}{}\n", "^".repeat(token_len)));
+    }
+    out.trim_end().to_string()
+}
+
+/// `(line, col)` from a diagnostic's `at line L, col C` marker, if present.
+fn parse_location(line: &str) -> Option<(usize, usize)> {
+    let rest = &line[line.rfind("at line ")? + "at line ".len()..];
+    let (ln, rest) = rest.split_once(", col ")?;
+    let col: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((ln.trim().parse().ok()?, col.parse().ok()?))
+}
+
+#[cfg(test)]
+mod source_context_tests {
+    use super::*;
+
+    #[test]
+    fn adds_an_excerpt_with_a_caret() {
+        let src = "fn main() {\n    let x: Int = \"hi\"\n}";
+        let got = with_source_context("type error: nope at line 2, col 5", src);
+        assert!(got.contains("--> 2:5"), "{got}");
+        assert!(got.contains("2 |     let x: Int = \"hi\""), "{got}");
+        assert!(got.contains("|     ^^^"), "{got}");
+    }
+
+    #[test]
+    fn lines_without_a_location_pass_through() {
+        assert_eq!(with_source_context("rustc failed", "x"), "rustc failed");
+    }
+
+    #[test]
+    fn out_of_range_lines_are_ignored() {
+        assert_eq!(with_source_context("bad at line 9, col 1", "x"), "bad at line 9, col 1");
+    }
+}
