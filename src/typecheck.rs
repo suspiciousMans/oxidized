@@ -487,6 +487,16 @@ fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>
     if fd.is_native {
         return;
     }
+    // A bare `return` is only legal in a function that returns nothing; it
+    // can't coexist with `return <value>` (untyped) or a declared return type.
+    let (mut has_value, mut has_bare) = (false, false);
+    collect_returns(&fd.body, &mut has_value, &mut has_bare);
+    if has_bare && (has_value || (fd.return_type.is_some() && fd.name != "main")) {
+        push_diag(errors, span, format!(
+            "function `{}` returns a value elsewhere, so a bare `return` (without a value) isn't allowed",
+            fd.name
+        ));
+    }
     let Some(ann) = &fd.return_type else { return };
     let ty = rust_type_for(ann);
     if fd.name != "main" && ty != "DynamicValue" && !always_returns(&fd.body) {
@@ -789,6 +799,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
     match &stmt.kind {
         StmtKind::Let { name, ty, value } => {
             check_expr(value, scope, errors, span);
+            if is_unit_call(value, scope) {
+                push_diag(errors, span, format!("`{name}` can't hold the result of `print`/`assert`: it produces no value"));
+            }
             if let (Some(crate::ast::TypeAnn::Tuple(want)), Expr::Tuple(have)) = (ty.as_ref(), value) {
                 if want.len() != have.len() {
                     push_diag(errors, span, format!(
@@ -797,6 +810,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                         have.len()
                     ));
                 }
+            }
+            if let Some(t) = ty {
+                check_type_ann(t, &[], &format!("`{name}`"), scope, errors, span);
             }
             let ann_ty = ty.as_ref().map(rust_type_for);
             if let Some(t) = &ann_ty {
@@ -834,6 +850,14 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
         }
         StmtKind::Fn(fd) => {
+            for (pname, pty) in &fd.params {
+                if let Some(t) = pty {
+                    check_type_ann(t, &fd.type_params, &format!("parameter `{pname}` of `{}`", fd.name), scope, errors, span);
+                }
+            }
+            if let Some(t) = &fd.return_type {
+                check_type_ann(t, &fd.type_params, &format!("the return type of `{}`", fd.name), scope, errors, span);
+            }
             let mut inner = Scope::new();
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
@@ -983,7 +1007,21 @@ fn check_impl_methods(
     span: Span,
 ) {
     for fd in methods {
+        if fd.params.first().map(|(n, _)| n.as_str()) != Some("self") {
+            push_diag(errors, span, format!(
+                "method `{}` in `impl {struct_name}` must take `self` as its first parameter",
+                fd.name
+            ));
+        }
         check_operator_method_arity(struct_name, fd, errors, span);
+        for (pname, pty) in &fd.params {
+            if let Some(t) = pty {
+                check_type_ann(t, &fd.type_params, &format!("parameter `{pname}` of `{struct_name}.{}`", fd.name), scope, errors, span);
+            }
+        }
+        if let Some(t) = &fd.return_type {
+            check_type_ann(t, &fd.type_params, &format!("the return type of `{struct_name}.{}`", fd.name), scope, errors, span);
+        }
         let mut inner = Scope::new();
         inner.funcs = scope.funcs.clone();
         inner.structs = scope.structs.clone();
@@ -1022,8 +1060,35 @@ fn check_impl_methods(
 /// `rust_type_for` maps to a concrete Rust type, or a declared
 /// struct/enum/trait. Anything else is a typo (or a generic type param,
 /// which trait methods don't get — see `check_trait_def`).
+/// Reports every type name in `ty` that is neither built in, declared by the
+/// program, nor one of the in-scope generic `type_params`. Without this an
+/// unknown name silently degrades to a dynamic value, and the mistake only
+/// surfaces later as a confusing `rustc` error.
+fn check_type_ann(
+    ty: &TypeAnn,
+    type_params: &[String],
+    what: &str,
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    match ty {
+        TypeAnn::Name(n) => {
+            if !type_params.iter().any(|p| p == n) && !type_name_is_known(n, scope) {
+                push_diag(errors, span, format!("{what} has unknown type `{n}`"));
+            }
+        }
+        TypeAnn::Boxed(inner) => check_type_ann(inner, type_params, what, scope, errors, span),
+        TypeAnn::Tuple(items) => items
+            .iter()
+            .for_each(|t| check_type_ann(t, type_params, what, scope, errors, span)),
+    }
+}
+
 fn type_name_is_known(name: &str, scope: &Scope) -> bool {
     rust_type_for(&TypeAnn::Name(name.to_string())) != "DynamicValue"
+        // Accepted spellings that are carried as dynamic values at runtime.
+        || matches!(name, "Bool" | "Map")
         || scope.structs.contains_key(name)
         || scope.enums.contains_key(name)
         || scope.traits.contains_key(name)
@@ -1176,6 +1241,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Unary { expr, op } => {
             check_expr(expr, scope, errors, span);
+            if is_unit_call(expr, scope) {
+                push_diag(errors, span, "a call to `print`/`assert` produces no value and can't be an operand".to_string());
+            }
             if let Some(method) = op.operator_method()
                 && let Some(struct_name) = struct_type_of(expr, scope)
             {
@@ -1187,6 +1255,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Binary { lhs, op, rhs } => {
             check_expr(lhs, scope, errors, span);
             check_expr(rhs, scope, errors, span);
+            if is_unit_call(lhs, scope) || is_unit_call(rhs, scope) {
+                push_diag(errors, span, "a call to `print`/`assert` produces no value and can't be an operand".to_string());
+            }
             use crate::ast::BinOp::*;
             // A struct on the left of an arithmetic operator dispatches to
             // the struct's own operator method.
@@ -1317,6 +1388,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     return;
                 }
                 if scope.vars.contains_key(name) {
+                    if scope.category_of(callee) != Ty::Unknown {
+                        push_diag(errors, span, format!(
+                            "cannot call `{name}`: it is a {:?}, not a function", scope.category_of(callee)
+                        ));
+                    }
                     // Calling a function value held in a variable — arity
                     // isn't statically known here.
                     return;
@@ -1431,7 +1507,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         } else {
                             check_arg_types(
                                 &format!("method `{struct_name}.{method}`"),
-                                &param_types[1..],
+                                param_types.get(1..).unwrap_or(&[]),
                                 &args.iter().collect::<Vec<_>>(),
                                 scope,
                                 errors,
@@ -1744,7 +1820,7 @@ fn check_operator_overload(
     }
     check_arg_types(
         &format!("operator `{symbol}` (method `{struct_name}.{method}`)"),
-        &param_types[1..],
+        param_types.get(1..).unwrap_or(&[]),
         args,
         scope,
         errors,
@@ -2552,4 +2628,33 @@ fn pattern_is_irrefutable(pattern: &Pattern) -> bool {
         Pattern::Tuple(items) => items.iter().all(pattern_is_irrefutable),
         Pattern::Literal(_) | Pattern::EnumVariant { .. } => false,
     }
+}
+
+/// Whether `stmts` (not descending into nested `fn`s) contain a
+/// `return <value>` and/or a bare `return`.
+fn collect_returns(stmts: &[Stmt], has_value: &mut bool, has_bare: &mut bool) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Return(Some(_)) => *has_value = true,
+            StmtKind::Return(None) => *has_bare = true,
+            StmtKind::If { then_block, else_block, .. } => {
+                collect_returns(then_block, has_value, has_bare);
+                if let Some(eb) = else_block {
+                    collect_returns(eb, has_value, has_bare);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_returns(body, has_value, has_bare)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A call to a builtin that produces no value (`print`, `assert`): using its
+/// result in an expression can only fail later, inside `rustc`.
+fn is_unit_call(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+        if matches!(callee.as_ref(), Expr::Ident(n)
+            if matches!(n.as_str(), "print" | "assert" | "assert_expr") && !scope.funcs.contains_key(n)))
 }

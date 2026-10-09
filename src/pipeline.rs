@@ -70,7 +70,27 @@ fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
 /// Full front end: tokenize -> parse -> typecheck -> transpile. Used by
 /// `oxidized build`/`run` and by the e2e tests.
 pub fn compile(source: &str) -> Result<String, String> {
+    compile_impl(source, false)
+}
+
+/// An error unless the program declares `fn main` — what `run` needs and
+/// `rustc` would otherwise report as a bare "`main` function not found".
+fn require_main(program: &[Stmt]) -> Result<(), String> {
+    let has_main = program
+        .iter()
+        .any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main"));
+    if has_main {
+        Ok(())
+    } else {
+        Err("type error: the program has no `fn main()` — there is nothing to run".to_string())
+    }
+}
+
+fn compile_impl(source: &str, need_main: bool) -> Result<String, String> {
     let mut program = parse_and_check(source)?;
+    if need_main {
+        require_main(&program)?;
+    }
     // Compile-time evaluation runs between typecheck and codegen: the AST
     // is known-good by then, and every call it folds away is one the
     // transpiler never has to emit. A call it can't evaluate is left
@@ -357,12 +377,19 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
 /// Like `compile`, but for a real file on disk: resolves `import`
 /// statements relative to `path`'s directory before typechecking.
 pub fn compile_file(path: &Path) -> Result<String, String> {
+    compile_file_impl(path, false)
+}
+
+fn compile_file_impl(path: &Path, need_main: bool) -> Result<String, String> {
     let mut visited = HashSet::new();
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
     let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
     check_program(&program)?;
+    if need_main {
+        require_main(&program)?;
+    }
     crate::consteval::fold(&mut program);
     Ok(transpile(&program))
 }
@@ -468,7 +495,7 @@ fn write_compile_and_run(rust_source: &str, work_dir: &Path, name: &str) -> Resu
 /// The full `run` pipeline for a source string with no file context (e.g.
 /// piped in on stdin) — `import` isn't supported here, see `compile`.
 pub fn compile_and_run_source(source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
-    let rust_source = compile(source)?;
+    let rust_source = compile_impl(source, true)?;
     write_compile_and_run(&rust_source, work_dir, name)
 }
 
@@ -479,7 +506,7 @@ pub fn compile_and_run_file(path: &Path, work_dir: &Path) -> Result<ExitStatus, 
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("program");
-    let rust_source = compile_file(path)?;
+    let rust_source = compile_file_impl(path, true)?;
     write_compile_and_run(&rust_source, work_dir, name)
 }
 
@@ -502,7 +529,7 @@ fn write_compile_and_run_wasm(rust_source: &str, work_dir: &Path, name: &str) ->
 /// The full WASM `run` pipeline for a source string with no file context
 /// — see `compile_and_run_source`.
 pub fn compile_and_run_source_wasm(source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
-    let rust_source = compile(source)?;
+    let rust_source = compile_impl(source, true)?;
     write_compile_and_run_wasm(&rust_source, work_dir, name)
 }
 
@@ -513,7 +540,7 @@ pub fn compile_and_run_file_wasm(path: &Path, work_dir: &Path) -> Result<ExitSta
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("program");
-    let rust_source = compile_file(path)?;
+    let rust_source = compile_file_impl(path, true)?;
     write_compile_and_run_wasm(&rust_source, work_dir, name)
 }
 

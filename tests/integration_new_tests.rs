@@ -2253,3 +2253,37 @@ fn generated_rust_for_the_examples_compiles_without_warnings() {
         assert!(!stderr.contains("warning"), "{file:?} produced warnings:\n{stderr}");
     }
 }
+
+#[test]
+fn impl_method_without_self_is_a_type_error_not_a_panic() {
+    let src = "struct R { w: Int }\nimpl R {\n    fn p() -> Int { return 1 }\n}\nfn main() { let r = R(w: 1)\n print(r.p()) }";
+    let err = pipeline::compile(src).expect_err("rejected");
+    assert!(format!("{err:?}").contains("must take `self`"), "{err:?}");
+}
+
+#[test]
+fn checker_catches_programs_rustc_would_reject() {
+    for (src, want) in [
+        ("fn f(a: Int) -> Int { if a > 0 { return } return 1 }\nfn main() { print(f(1)) }", "bare `return`"),
+        ("fn f(a) { if a > 0 { return } return 1 }\nfn main() { print(f(1)) }", "bare `return`"),
+        ("fn d(n: IntInt) -> Int { return 10 / n }\nfn main() { print(d(1)) }", "unknown type `IntInt`"),
+        ("fn f(n: Int) -> Int { return n(1, 2) }\nfn main() { print(f(3)) }", "cannot call `n`"),
+        ("fn main() { print(print(1) == [1]) }", "produces no value"),
+        ("fn main() { let x = print(1) }", "produces no value"),
+        ("fn main() { let t: Foo = 1 }", "unknown type `Foo`"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn running_a_program_without_main_is_a_clear_error() {
+    let dir = std::env::temp_dir().join(format!("ox_nomain_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("nomain.ox");
+    fs::write(&f, "fn helper() -> Int { return 1 }\n").unwrap();
+    let err = pipeline::compile_and_run_file(&f, &dir).expect_err("no main");
+    assert!(err.contains("no `fn main()`"), "{err}");
+    fs::remove_dir_all(&dir).ok();
+}
