@@ -1422,7 +1422,7 @@ fn emit_method_call(
     let arg_codes: Vec<String> = args
         .iter()
         .enumerate()
-        .map(|(i, a)| emit_expr_typed(a, ctx, param_types.get(i + 1).cloned()))
+        .map(|(i, a)| emit_arg(a, ctx, param_types.get(i + 1).cloned()))
         .collect();
     let mutating = ctx.mutating_methods.get(struct_name).is_some_and(|m| m.contains(method));
     let call = if mutating {
@@ -2007,7 +2007,7 @@ fn emit_stmt(
                 return;
             }
             let expected = ctx.vars.get(name).cloned().flatten();
-            let val = emit_expr_typed(value, ctx, expected);
+            let val = strip_outer_parens(emit_expr_typed(value, ctx, expected));
             out.push_str(&assign_target(indent, name, &val, ctx));
         }
         StmtKind::Return(expr) => {
@@ -2027,7 +2027,7 @@ fn emit_stmt(
         } => {
             out.push_str(&format!(
                 "{indent}if {cond} {{\n",
-                cond = emit_bool_expr(cond, ctx)
+                cond = strip_outer_parens(emit_bool_expr(cond, ctx))
             ));
             for s in then_block {
                 emit_stmt(s, ctx, out, &format!("{indent}    "));
@@ -2043,7 +2043,7 @@ fn emit_stmt(
         StmtKind::While { cond, body: wb } => {
             out.push_str(&format!(
                 "{indent}while {cond} {{\n",
-                cond = emit_bool_expr(cond, ctx)
+                cond = strip_outer_parens(emit_bool_expr(cond, ctx))
             ));
             for s in wb {
                 emit_stmt(s, ctx, out, &format!("{indent}    "));
@@ -2202,7 +2202,7 @@ fn emit_fn(
         })
         .collect();
     out.push_str(&format!(
-        "{indent}fn {name}({params}) -> {return_type} {{\n",
+        "{indent}#[allow(non_snake_case, unused_variables, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
         name = rust_ident(&fd.name),
         params = params.join(", "),
     ));
@@ -2383,7 +2383,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     if expected.as_deref() == Some("bool") {
                         rendered
                     } else {
-                        format!("DynamicValue::Bool({rendered})")
+                        format!("DynamicValue::Bool({})", strip_outer_parens(rendered))
                     }
                 }
             }
@@ -2417,7 +2417,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             if expected.as_deref() == Some("bool") {
                 rendered
             } else {
-                format!("DynamicValue::Bool({rendered})")
+                format!("DynamicValue::Bool({})", strip_outer_parens(rendered))
             }
         }
         // `String + String` doesn't compile in Rust — only `String + &str`
@@ -2469,7 +2469,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
             );
             if is_comparison && expected.as_deref() != Some("bool") {
-                format!("DynamicValue::Bool({rendered})")
+                format!("DynamicValue::Bool({})", strip_outer_parens(rendered))
             } else {
                 rendered
             }
@@ -2508,7 +2508,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             } else if callee_str == "print" {
                 let args_str: Vec<String> = args
                     .iter()
-                    .map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
+                    .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
                     .collect();
                 // Multi-arg print: format! each arg to String, then join with space
                 if args_str.len() == 1 {
@@ -2560,7 +2560,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 let name = callee_name.unwrap();
                 let args_str: Vec<String> = args
                     .iter()
-                    .map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
+                    .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
                     .collect();
                 let var_ty = ctx.vars.get(name).cloned().flatten();
                 let recv = ident_ref(name, &var_ty, ctx);
@@ -2581,7 +2581,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 let args_str: Vec<String> = args
                     .iter()
                     .zip(param_types.iter())
-                    .map(|(a, pt)| emit_expr_typed(a, ctx, Some(pt.clone())))
+                    .map(|(a, pt)| emit_arg(a, ctx, Some(pt.clone())))
                     .collect();
                 let call = format!("{}({})", rust_ident(&callee_str), args_str.join(", "));
                 convert_call_result(&call, &ret_ty, expected.as_deref())
@@ -2653,7 +2653,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     let args_str: Vec<String> = args
                         .iter()
                         .zip(param_types.iter())
-                        .map(|(a, pt)| emit_expr_typed(a, ctx, Some(pt.clone())))
+                        .map(|(a, pt)| emit_arg(a, ctx, Some(pt.clone())))
                         .collect();
                     let call = format!("{}({})", rust_ident(&qualified), args_str.join(", "));
                     return convert_call_result(&call, &ret_ty, expected.as_deref());
@@ -2661,7 +2661,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             }
             let args_str: Vec<String> = args
                 .iter()
-                .map(|a| emit_expr_typed(a, ctx, Some("DynamicValue".into())))
+                .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
                 .collect();
             format!(
                 "DynamicValue::Enum(\"{enum_name}\".to_string(), \"{variant}\".to_string(), vec![{}])",
@@ -2851,7 +2851,7 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
             // than once in that one expression.
             arm_ctx.use_counts.insert(name.clone(), 2);
         }
-        let body_code = emit_expr_typed(body, &arm_ctx, expected.map(|s| s.to_string()));
+        let body_code = strip_outer_parens(emit_expr_typed(body, &arm_ctx, expected.map(|s| s.to_string())));
 
         chain.push_str(&format!("if {test} {{\n{prelude}{body_code}\n}} else "));
     }
@@ -2863,6 +2863,12 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
 /// Removes one pair of parentheses that wraps the *whole* of `code`, if any
 /// (`(a + b)` -> `a + b`; `(a) + (b)` and `(x).foo()` are left alone). Only
 /// safe where the result isn't spliced into a larger expression.
+/// Emits one call argument. Arguments sit between commas, so the outermost
+/// parentheses of a binary expression are redundant (and rustc warns).
+fn emit_arg(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
+    strip_outer_parens(emit_expr_typed(expr, ctx, expected))
+}
+
 fn strip_outer_parens(code: String) -> String {
     if !(code.starts_with('(') && code.ends_with(')')) {
         return code;
@@ -2964,7 +2970,7 @@ mod tests {
     #[test]
     fn transpile_if() {
         let rust = transpile_source("if (x > 0) { let y = 1 } else { let y = 2 }");
-        assert!(rust.contains("if (x > DynamicValue::Int(0)) {"));
+        assert!(rust.contains("if x > DynamicValue::Int(0) {"));
         assert!(rust.contains("let y = DynamicValue::Int(1)"));
     }
 

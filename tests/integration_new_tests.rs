@@ -2232,3 +2232,24 @@ fn e2e_new_examples_run() {
         assert!(run_bin(&bin).starts_with(first), "{file}");
     }
 }
+
+#[test]
+fn generated_rust_for_the_examples_compiles_without_warnings() {
+    for file in std::fs::read_dir("examples").unwrap().flatten().map(|e| e.path()) {
+        if file.extension().and_then(|e| e.to_str()) != Some("ox") {
+            continue;
+        }
+        let src = fs::read_to_string(&file).unwrap();
+        let name = format!("warn_{}", file.file_name().unwrap().to_str().unwrap());
+        let rs = run_oxidized(&src, &name);
+        let out = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "bin", "-o"])
+            .arg(rs.with_extension("bin"))
+            .arg(&rs)
+            .output()
+            .expect("rustc");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{file:?}: {stderr}");
+        assert!(!stderr.contains("warning"), "{file:?} produced warnings:\n{stderr}");
+    }
+}
