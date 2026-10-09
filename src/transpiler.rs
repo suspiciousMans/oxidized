@@ -1930,6 +1930,18 @@ fn emit_impl_methods(
     }
 }
 
+/// Runs `f` as a nested Rust block: names first bound inside it (a `let`, or
+/// a `for` variable) go out of scope when it ends, exactly as the generated
+/// braces make them, so a later `let` of the same name declares afresh
+/// instead of assigning to a binding that no longer exists.
+fn in_block_scope(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx)) {
+    let vars_before: HashSet<String> = ctx.vars.keys().cloned().collect();
+    let structs_before: HashSet<String> = ctx.var_struct_types.keys().cloned().collect();
+    f(ctx);
+    ctx.vars.retain(|k, _| vars_before.contains(k));
+    ctx.var_struct_types.retain(|k, _| structs_before.contains(k));
+}
+
 fn emit_stmt(
     stmt: &Stmt,
     ctx: &mut Ctx,
@@ -2033,14 +2045,18 @@ fn emit_stmt(
                 "{indent}if {cond} {{\n",
                 cond = strip_outer_parens(emit_bool_expr(cond, ctx))
             ));
-            for s in then_block {
-                emit_stmt(s, ctx, out, &format!("{indent}    "));
-            }
+            in_block_scope(ctx, |ctx| {
+                for s in then_block {
+                    emit_stmt(s, ctx, out, &format!("{indent}    "));
+                }
+            });
             out.push_str(&format!("{indent}    }} else {{\n"));
             if let Some(eb) = else_block {
-                for s in eb {
-                    emit_stmt(s, ctx, out, &format!("{indent}        "));
-                }
+                in_block_scope(ctx, |ctx| {
+                    for s in eb {
+                        emit_stmt(s, ctx, out, &format!("{indent}        "));
+                    }
+                });
             }
             out.push_str(&format!("{indent}    }}\n"));
         }
@@ -2049,9 +2065,11 @@ fn emit_stmt(
                 "{indent}while {cond} {{\n",
                 cond = strip_outer_parens(emit_bool_expr(cond, ctx))
             ));
-            for s in wb {
-                emit_stmt(s, ctx, out, &format!("{indent}    "));
-            }
+            in_block_scope(ctx, |ctx| {
+                for s in wb {
+                    emit_stmt(s, ctx, out, &format!("{indent}    "));
+                }
+            });
             out.push_str(&format!("{indent}}}\n"));
         }
         StmtKind::For { var, iterable, body } => {
@@ -2061,10 +2079,12 @@ fn emit_stmt(
             out.push_str(&format!(
                 "{indent}for {mut_kw}{var} in ({iter_code}).into_list() {{\n"
             ));
-            ctx.vars.insert(var.clone(), None);
-            for s in body {
-                emit_stmt(s, ctx, out, &format!("{indent}    "));
-            }
+            in_block_scope(ctx, |ctx| {
+                ctx.vars.insert(var.clone(), None);
+                for s in body {
+                    emit_stmt(s, ctx, out, &format!("{indent}    "));
+                }
+            });
             out.push_str(&format!("{indent}}}\n"));
         }
         StmtKind::Break => {

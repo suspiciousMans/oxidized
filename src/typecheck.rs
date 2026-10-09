@@ -27,6 +27,14 @@ enum Ty {
     Unknown,
 }
 
+/// The category of a written type annotation (`Bool` is spelled both ways).
+fn ann_category(ann: &TypeAnn) -> Ty {
+    match ann {
+        TypeAnn::Name(n) if n == "Bool" => Ty::Bool,
+        other => category_from_type_name(&rust_type_for(other)),
+    }
+}
+
 fn category_from_type_name(name: &str) -> Ty {
     match name {
         "i32" | "i64" => Ty::Int,
@@ -195,7 +203,8 @@ impl Scope {
                 .and_then(|t| t.as_deref())
                 .map(category_from_type_name)
                 .unwrap_or(Ty::Unknown),
-            Expr::Cast { ty, .. } => category_from_type_name(&rust_type_for(ty)),
+            Expr::List(_) => Ty::List,
+            Expr::Cast { ty, .. } => ann_category(ty),
             // `a..b` desugars to `range(a, b)`, which is always a list.
             Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if n == "range" && !self.funcs.contains_key("range")) => Ty::List,
             // Comparisons and logical operators always yield a Bool.
@@ -798,9 +807,36 @@ const BUILTIN_FNS: &[&str] = &[
     "unwrap_or",
 ];
 
+/// Fixed argument counts of the runtime-library builtins (`print` and
+/// `assert` are variadic and handled separately). Kept in step with the
+/// signatures in `transpiler::runtime_header` by a unit test below.
+const BUILTIN_ARITY: &[(&str, usize)] = &[
+    ("range", 2), ("len", 1), ("push", 2), ("slice", 3), ("map_new", 0), ("map_set", 3),
+    ("map_get", 2), ("map_has", 2), ("map_remove", 2), ("map_keys", 1), ("map_values", 1),
+    ("abs", 1), ("min", 2), ("max", 2), ("sqrt", 1), ("pow", 2), ("floor", 1), ("ceil", 1),
+    ("round", 1), ("upper", 1), ("lower", 1), ("trim", 1), ("split", 2), ("join", 2),
+    ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("replace", 3), ("parse_int", 1),
+    ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1),
+    ("unwrap", 1), ("unwrap_or", 2),
+];
+
 /// The collection builtins that generalize to a user struct's own
 /// same-named method — see `Expr::Call`'s arm.
 const COLLECTION_FNS: &[&str] = &["push", "slice", "len"];
+
+/// Runs `f` for a nested block: names first bound inside it stop existing
+/// when it ends (the generated Rust scopes them the same way), so using one
+/// afterwards is reported here rather than by `rustc`.
+fn in_block_scope(scope: &mut Scope, f: impl FnOnce(&mut Scope)) {
+    use std::collections::HashSet;
+    let vars: HashSet<String> = scope.vars.keys().cloned().collect();
+    let structs: HashSet<String> = scope.var_struct_types.keys().cloned().collect();
+    let enums: HashSet<String> = scope.var_enum_types.keys().cloned().collect();
+    f(scope);
+    scope.vars.retain(|k, _| vars.contains(k));
+    scope.var_struct_types.retain(|k, _| structs.contains(k));
+    scope.var_enum_types.retain(|k, _| enums.contains(k));
+}
 
 fn check_stmts(stmts: &[Stmt], scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
     for stmt in stmts {
@@ -873,7 +909,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 check_type_ann(t, &fd.type_params, &format!("the return type of `{}`", fd.name), scope, errors, span);
             }
             let mut inner = Scope::new();
-            inner.ret_category = fd.return_type.as_ref().map(|t| category_from_type_name(&rust_type_for(t))).unwrap_or(Ty::Unknown);
+            inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
@@ -939,6 +975,11 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::Return(Some(e)) => {
             check_expr(e, scope, errors, span);
+            if scope.ret_category != Ty::Unknown && matches!(e, Expr::Literal(Literal::None)) {
+                push_diag(errors, span, format!(
+                    "this function is declared to return a {:?}, so `return None` isn't allowed", scope.ret_category
+                ));
+            }
             let (want, got) = (scope.ret_category, scope.category_of(e));
             let numeric = |t: Ty| matches!(t, Ty::Int | Ty::Float);
             if want != Ty::Unknown && got != Ty::Unknown && want != got && !(numeric(want) && numeric(got)) {
@@ -954,23 +995,27 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             else_block,
         } => {
             check_expr(cond, scope, errors, span);
-            check_stmts(then_block, scope, errors);
+            in_block_scope(scope, |scope| check_stmts(then_block, scope, errors));
             if let Some(eb) = else_block {
-                check_stmts(eb, scope, errors);
+                in_block_scope(scope, |scope| check_stmts(eb, scope, errors));
             }
         }
         StmtKind::While { cond, body } => {
             check_expr(cond, scope, errors, span);
-            scope.loop_depth += 1;
-            check_stmts(body, scope, errors);
-            scope.loop_depth -= 1;
+            in_block_scope(scope, |scope| {
+                scope.loop_depth += 1;
+                check_stmts(body, scope, errors);
+                scope.loop_depth -= 1;
+            });
         }
         StmtKind::For { var, iterable, body } => {
             check_expr(iterable, scope, errors, span);
-            scope.vars.insert(var.clone(), None);
-            scope.loop_depth += 1;
-            check_stmts(body, scope, errors);
-            scope.loop_depth -= 1;
+            in_block_scope(scope, |scope| {
+                scope.vars.insert(var.clone(), None);
+                scope.loop_depth += 1;
+                check_stmts(body, scope, errors);
+                scope.loop_depth -= 1;
+            });
         }
         StmtKind::Break => {
             if scope.loop_depth == 0 {
@@ -1047,7 +1092,7 @@ fn check_impl_methods(
             check_type_ann(t, &fd.type_params, &format!("the return type of `{struct_name}.{}`", fd.name), scope, errors, span);
         }
         let mut inner = Scope::new();
-            inner.ret_category = fd.return_type.as_ref().map(|t| category_from_type_name(&rust_type_for(t))).unwrap_or(Ty::Unknown);
+            inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
         inner.funcs = scope.funcs.clone();
         inner.structs = scope.structs.clone();
         inner.methods = scope.methods.clone();
@@ -1409,6 +1454,28 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         ));
                     }
                     return;
+                }
+                if !shadowed
+                    && !scope.funcs.contains_key(name)
+                    && !scope.vars.contains_key(name)
+                {
+                    let want = BUILTIN_ARITY.iter().find(|(n, _)| n == name).map(|(_, a)| *a);
+                    let bad = match (name.as_str(), want) {
+                        (_, Some(w)) => args.len() != w,
+                        ("print", _) => args.is_empty(),
+                        ("assert" | "assert_expr", _) => !(1..=2).contains(&args.len()),
+                        _ => false,
+                    };
+                    if bad {
+                        let expected = match (name.as_str(), want) {
+                            (_, Some(w)) => format!("{w}"),
+                            ("print", _) => "at least 1".to_string(),
+                            _ => "1 or 2".to_string(),
+                        };
+                        push_diag(errors, span, format!(
+                            "builtin `{name}` takes {expected} argument(s), but {} were given", args.len()
+                        ));
+                    }
                 }
                 if !shadowed && BUILTIN_FNS.contains(&name.as_str()) {
                     return;
@@ -2731,5 +2798,25 @@ fn forbid_unit_operands(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod builtin_arity_tests {
+    use super::*;
+
+    /// `BUILTIN_ARITY` must agree with the runtime library's real signatures.
+    #[test]
+    fn arity_table_matches_the_runtime_header() {
+        let header = crate::transpiler::runtime_header();
+        for (name, arity) in BUILTIN_ARITY {
+            let sig = header
+                .lines()
+                .find(|l| l.starts_with(&format!("pub fn {name}(")))
+                .unwrap_or_else(|| panic!("`{name}` is not a runtime function"));
+            let params = sig.split_once('(').unwrap().1.split_once(')').unwrap().0.trim();
+            let declared = if params.is_empty() { 0 } else { params.matches(':').count() };
+            assert_eq!(declared, *arity, "arity of `{name}` drifted from the runtime header");
+        }
     }
 }

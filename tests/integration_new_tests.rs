@@ -2332,3 +2332,36 @@ fn returning_the_wrong_kind_of_value_is_a_type_error() {
     // Int <-> Float returns are converted, not rejected.
     assert!(pipeline::compile("fn f() -> Float { return 1 }\nfn main() { print(f()) }").is_ok());
 }
+
+#[test]
+fn names_bound_inside_a_block_do_not_outlive_it() {
+    for src in [
+        "fn main() { let c = true\n if c { let y = 1 }\n print(y) }",
+        "fn main() { for i in 0..2 { print(i) }\n print(i) }",
+        "fn main() { let n = 0\n while n < 1 { let z = 5\n n = n + 1 }\n print(z) }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("undefined variable"), "{src}: {err:?}");
+    }
+    // ...and a later `let` of the same name is a fresh declaration.
+    let src = "fn main() {\n    let c = true\n    if c { let y = 1\n print(y) }\n    let y = 2\n    print(y)\n    for i in 0..2 { print(i) }\n    let i = 9\n    print(i)\n}";
+    let rs = run_oxidized(src, "block_scope.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "1\n2\n0\n1\n9");
+}
+
+#[test]
+fn builtins_called_with_the_wrong_argument_count_are_type_errors() {
+    for src in [
+        "fn main() { print(len()) }",
+        "fn main() { print(push([1])) }",
+        "fn main() { print(abs(1, 2)) }",
+        "fn main() { print() }",
+        "fn main() { assert() }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("argument(s)"), "{src}: {err:?}");
+    }
+    assert!(pipeline::compile("fn main() { print(1, 2) }").is_ok());
+    assert!(pipeline::compile("fn main() { assert(1 == 1, \"m\") }").is_ok());
+}
