@@ -360,6 +360,48 @@ fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {
                 c => return Err(format!("bad string escape '\\{}'", c)),
             }
             *pos += 1;
+        } else if chars[*pos] == '{' && chars.get(*pos + 1) != Some(&'{') {
+            // An interpolation `{expr}`: copy it through verbatim — nested
+            // string literals (`"{m["k"]}"`) and their escapes included — for
+            // the parser to lex as an expression. Braces nest.
+            let mut depth = 0usize;
+            while *pos < chars.len() {
+                let c = chars[*pos];
+                s.push(c);
+                *pos += 1;
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    '"' => {
+                        // a nested string literal, escapes kept as written
+                        while *pos < chars.len() && chars[*pos] != '"' {
+                            if chars[*pos] == '\\' && *pos + 1 < chars.len() {
+                                s.push(chars[*pos]);
+                                *pos += 1;
+                            }
+                            s.push(chars[*pos]);
+                            *pos += 1;
+                        }
+                        if *pos < chars.len() {
+                            s.push('"');
+                            *pos += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth > 0 {
+                return Err("unclosed `{` in string interpolation (write `{{` for a literal brace)".into());
+            }
+        } else if chars[*pos] == '{' {
+            // `{{` — a literal brace, resolved by the parser along with `}}`.
+            s.push_str("{{");
+            *pos += 2;
         } else {
             s.push(chars[*pos]);
             *pos += 1;

@@ -2456,3 +2456,17 @@ fn e2e_program_corpus() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn e2e_interpolation_may_contain_string_literals() {
+    let src = r#"
+fn main() {
+    let m = map_set(map_new(), "k", 7)
+    print("v={map_get(m, "k")} s={upper("a{1}")}!")
+    print("{{}} {len("héllo")}")
+}
+"#;
+    let rs = run_oxidized(src, "interp_nested_strings.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "v=7 s=A1!\n{} 5");
+}

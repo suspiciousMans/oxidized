@@ -320,18 +320,16 @@ fn check_struct_types(stmts: &[Stmt], scope: &Scope, errors: &mut Vec<Diagnostic
     for (sd, span) in &defs {
         for (fname, fty) in &sd.fields {
             let Some(fty) = fty else { continue };
-            let base = fty.base_name();
             // One of the struct's own type params is a legal field type —
             // it isn't a concrete type to resolve (see `generic_structs`).
-            if sd.type_params.iter().any(|p| p == base) {
-                continue;
-            }
-            if !type_name_is_known(base, scope) {
-                push_diag(errors, *span, format!(
-                    "struct `{}` field `{fname}` has unknown type `{base}`",
-                    sd.name
-                ));
-            }
+            check_type_ann(
+                fty,
+                &sd.type_params,
+                &format!("struct `{}` field `{fname}`", sd.name),
+                scope,
+                errors,
+                *span,
+            );
         }
     }
 
