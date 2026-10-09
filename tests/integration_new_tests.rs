@@ -747,3 +747,27 @@ fn main() {
     // host -> oxidized, then oxidized -> host twice
     assert_eq!(lines, vec!["22", "3.75", "10"], "unexpected output: {got}");
 }
+
+#[test]
+fn e2e_arithmetic_precedence_survives_paren_elision() {
+    let src = r#"
+fn main() {
+    let a = 7
+    let b = 3
+    let c = 2
+    print((a + b) * c)
+    print(a - (b - c))
+    print(a / (b * c))
+    print(-(a + b))
+    print(100 / (a - 2) % 7)
+    let k = a - (b - 1)
+    print(k)
+    let x: Float = 1.5
+    let y: Float = 2.0
+    print(x - (y - 1.0))
+}
+"#;
+    let rs = run_oxidized(src, "paren_precedence.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "20\n6\n1\n-10\n6\n5\n0.5");
+}

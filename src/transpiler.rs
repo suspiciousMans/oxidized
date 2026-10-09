@@ -1691,7 +1691,7 @@ fn emit_stmt(
                 .as_ref()
                 .map(|t| rust_type_for(t))
                 .or_else(|| infer_type(value, ctx));
-            let val = emit_expr_typed(value, ctx, rust_ty.clone());
+            let val = strip_outer_parens(emit_expr_typed(value, ctx, rust_ty.clone()));
             let already_declared = ctx.vars.contains_key(name);
             if already_declared {
                 // The variable already has a binding in this function's flat
@@ -1756,7 +1756,7 @@ fn emit_stmt(
             if let Some(e) = expr {
                 out.push_str(&format!(
                     "{indent}return {val};\n",
-                    val = emit_expr_typed(e, ctx, ctx.return_type.clone())
+                    val = strip_outer_parens(emit_expr_typed(e, ctx, ctx.return_type.clone()))
                 ));
             } else {
                 out.push_str(&format!("{indent}return;\n"));
@@ -2155,30 +2155,12 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 BinOp::Mod => "%",
                 BinOp::And | BinOp::Or => unreachable!("handled above"),
             };
-            
-            // Only add parens when needed by Rust precedence:
-            // - Comparisons (== != < > <= >=) need parens when parent is arithmetic (* / + - %)
-            // - Logical (&& ||) always need parens for clarity and correctness
-            // - Arithmetic doesn't need parens when parent has same or lower precedence
-            let needs_parens = match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                    // Comparisons are lower precedence than arithmetic in Rust
-                    // But oxidized always wants explicit parens for comparisons to avoid bugs
-                    true
-                }
-                BinOp::And | BinOp::Or => true,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    // Skip parens only when both sides are simple (literals, idents, simple calls)
-                    // and there's no precedence ambiguity at the statement level
-                    !(lhs.is_simple() && rhs.is_simple())
-                }
-            };
-            
-            if needs_parens {
-                format!("({l} {op_str} {r})")
-            } else {
-                format!("{l} {op_str} {r}")
-            }
+            // Every binary expression is parenthesised: an operand's text is
+            // spliced into its parent verbatim, so dropping parens here would
+            // change precedence (`(a + b) * c` must not become `a + b * c`).
+            // Redundant outermost parens are stripped at statement level
+            // instead, where no parent can be affected — see `strip_outer_parens`.
+            format!("({l} {op_str} {r})")
         }
         Expr::Call { callee, args } => {
             // For a direct call `f(...)`, resolve `f`'s bare name rather
@@ -2514,6 +2496,29 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
     chain.push_str("{ panic!(\"no match arm matched the scrutinee\") }");
 
     format!("{{\nlet __match_scrutinee = {scrutinee_code};\n{chain}\n}}")
+}
+
+/// Removes one pair of parentheses that wraps the *whole* of `code`, if any
+/// (`(a + b)` -> `a + b`; `(a) + (b)` and `(x).foo()` are left alone). Only
+/// safe where the result isn't spliced into a larger expression.
+fn strip_outer_parens(code: String) -> String {
+    if !(code.starts_with('(') && code.ends_with(')')) {
+        return code;
+    }
+    let mut depth = 0usize;
+    for (i, c) in code.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i != code.len() - 1 {
+                    return code;
+                }
+            }
+            _ => {}
+        }
+    }
+    code[1..code.len() - 1].to_string()
 }
 
 fn emit_expr(expr: &Expr, ctx: &Ctx) -> String {
