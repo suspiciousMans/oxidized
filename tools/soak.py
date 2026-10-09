@@ -3,7 +3,7 @@
 ACCEPTS but `rustc` then rejects (a checker gap), or that makes the compiler
 panic. Mutants the compiler rejects cleanly are fine and ignored.
 
-    cargo build --release && python3 tools/soak.py [seconds] [seed]
+    cargo build --release && python3 tools/soak.py [seconds] [seed] [extra-corpus-dir ...]
 """
 import glob, os, random, re, subprocess, sys, tempfile, time
 
@@ -36,7 +36,8 @@ def mutate(rng, src):
 
 def main():
     rng = random.Random(SEED)
-    corpus = [open(f).read() for f in glob.glob(os.path.join(ROOT, "examples", "*.ox"))]
+    dirs = [os.path.join(ROOT, "examples")] + sys.argv[3:]   # extra corpus directories
+    corpus = [open(f).read() for d in dirs for f in glob.glob(os.path.join(d, "*.ox"))]
     work = tempfile.mkdtemp(prefix="ox_soak_")
     ox, rs, meta = (os.path.join(work, n) for n in ("m.ox", "m.rs", "m.rmeta"))
     found, tried, accepted = {}, 0, 0

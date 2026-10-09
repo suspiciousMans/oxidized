@@ -1780,11 +1780,12 @@ pub fn transpile(program: &[Stmt]) -> String {
                 let ret_ty = if fd.name == "main" {
                     "()".into()
                 } else {
-                    fd
-                        .return_type
-                        .as_ref()
-                        .map(|t| rust_type_for(t))
-                        .unwrap_or_else(|| "".into())
+                    match &fd.return_type {
+                        Some(t) => rust_type_for(t),
+                        // No annotation and no `return <value>`: a unit function.
+                        None if !body_returns_value(&fd.body) => "()".into(),
+                        None => "".into(),
+                    }
                 };
                 ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
             }
@@ -2353,11 +2354,15 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 let arg_exprs: Vec<String> = (0..param_types.len())
                     .map(|i| format!("args[{i}].clone()"))
                     .collect();
-                format!(
-                    "DynamicValue::Function(OxFn::new(move |args: Vec<DynamicValue>| {}({})))",
-                    rust_ident(name),
-                    arg_exprs.join(", ")
-                )
+                let call = format!("{}({})", rust_ident(name), arg_exprs.join(", "));
+                // A function that returns nothing still has to hand the
+                // closure a value back: `None`.
+                let body = if ctx.funcs.get(name).is_some_and(|(_, ret)| ret == "()") {
+                    format!("{{ {call}; DynamicValue::None }}")
+                } else {
+                    call
+                };
+                format!("DynamicValue::Function(OxFn::new(move |args: Vec<DynamicValue>| {body}))")
             } else {
                 name.clone()
             }

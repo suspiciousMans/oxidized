@@ -1291,6 +1291,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     push_diag(errors, span, format!("cannot order a {l:?} against a {r:?} with `{}`", op.symbol()));
                 }
             }
+            if matches!(op, Add | Sub | Mul | Div | Mod)
+                && (matches!(lhs.as_ref(), Expr::Literal(Literal::None)) || matches!(rhs.as_ref(), Expr::Literal(Literal::None)))
+            {
+                push_diag(errors, span, format!("`None` can't be used with the arithmetic operator `{}`", op.symbol()));
+            }
             if matches!(op, Add | Sub | Mul | Div | Mod) {
                 let l = scope.category_of(lhs);
                 let r = scope.category_of(rhs);
