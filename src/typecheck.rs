@@ -490,7 +490,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                         Ty::Unknown => "unknown",
                     };
                     push_diag(errors, span, format!(
-                        "type mismatch: `{name}` expected `{t}` but found `{found}`"
+                        "type mismatch: `{name}` expected `{}` but found `{found}`", oxidized_type_name(t)
                     ));
                 }
             }
@@ -656,6 +656,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             // Vec<DynamicValue> -> DynamicValue runtime closure when every
             // param and the return are dynamically typed; a statically
             // typed function's real Rust signature doesn't fit that shape.
+            if BUILTIN_FNS.contains(&name.as_str())
+                && !scope.funcs.contains_key(name)
+                && !scope.vars.contains_key(name)
+            {
+                push_diag(errors, span, format!(
+                    "builtin `{name}` cannot be used as a value — call it directly, or wrap it in a function of your own"
+                ));
+            }
             if let Some((param_types, ret_ty)) = scope.funcs.get(name) {
                 let all_dynamic =
                     ret_ty == "DynamicValue" && param_types.iter().all(|t| t == "DynamicValue");
@@ -736,6 +744,16 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 // shadows it; fall through to the ordinary function checks.
                 let shadowed = crate::transpiler::is_cli_builtin(name)
                     && (scope.funcs.contains_key(name) || scope.vars.contains_key(name));
+                // `range(a, b)` (and so `a..b`) counts whole numbers.
+                if name == "range" && !scope.funcs.contains_key(name) {
+                    for a in args {
+                        if matches!(scope.category_of(a), Ty::Float | Ty::Str | Ty::Bool) {
+                            push_diag(errors, span, format!(
+                                "range bounds must be Int, found {:?}", scope.category_of(a)
+                            ));
+                        }
+                    }
+                }
                 if !shadowed && let Some(want) = crate::transpiler::cli_builtin_arity(name) {
                     if args.len() != want {
                         push_diag(errors, span, format!(
@@ -1613,5 +1631,17 @@ assert(true, "ok")"#);
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].span, Some(Span { line: 4, col: 1 }));
+    }
+}
+
+/// The user-facing name for a Rust type produced by `rust_type_for`, so
+/// diagnostics speak oxidized (`Int`) rather than Rust (`i64`).
+fn oxidized_type_name(rust_ty: &str) -> &str {
+    match rust_ty {
+        "i32" | "i64" => "Int",
+        "f32" | "f64" => "Float",
+        "bool" => "Bool",
+        "Vec<DynamicValue>" => "List",
+        other => other,
     }
 }

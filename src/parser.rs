@@ -217,6 +217,11 @@ impl<'a> Parser<'a> {
         let body = if is_native && self.peek() == Some(&Token::Semicolon) {
             self.bump();
             Vec::new()
+        } else if is_native {
+            return Err(format!(
+                "`fn native {name}` is implemented by the host and can't have a body — end the signature with `;`{}",
+                self.loc_at(self.pos.saturating_sub(1))
+            ));
         } else {
             self.parse_block()?
         };
@@ -576,6 +581,12 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(&Token::DotDot) {
             self.bump();
             let rhs = self.parse_add_sub()?;
+            if self.peek() == Some(&Token::DotDot) {
+                return Err(format!(
+                    "ranges can't be chained (`a..b..c`) — a range has exactly two bounds{}",
+                    self.loc_at(self.pos.saturating_sub(1))
+                ));
+            }
             // Desugar `a..b` to `range(a, b)` immediately — the transpiler and
             // typechecker already know how to handle `range()` calls.
             lhs = Expr::Call {

@@ -812,3 +812,18 @@ fn cli_builtin_wrong_arity_is_a_type_error_not_a_panic() {
         assert!(format!("{err:?}").contains(&format!("builtin `{name}`")), "{call}: {err:?}");
     }
 }
+
+#[test]
+fn malformed_ranges_and_natives_are_rejected_cleanly() {
+    let cases = [
+        ("fn main() { for i in 0..2..4 { print(i) } }", "can't be chained"),
+        ("fn main() { for i in 0.5..3 { print(i) } }", "range bounds must be Int"),
+        ("fn native f() -> Int { return 1 }\nfn main() { print(f()) }", "can't have a body"),
+        ("fn main() { let f = int; print(f(\"3\")) }", "cannot be used as a value"),
+        ("fn main() { let x: Int = \"s\"; print(x) }", "expected `Int` but found `String`"),
+    ];
+    for (src, want) in cases {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
