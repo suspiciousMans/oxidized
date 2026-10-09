@@ -2318,3 +2318,17 @@ fn main() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "1\n2\n3\none");
 }
+
+#[test]
+fn returning_the_wrong_kind_of_value_is_a_type_error() {
+    for src in [
+        "fn f(a: String) -> String { return a == \"x\" }\nfn main() { print(f(\"x\")) }",
+        "fn f(a: Int) -> Int { if a > 0 { return \"pos\" } return 1 }\nfn main() { print(f(1)) }",
+        "fn f(a: Int) -> Bool { return [a] }\nfn main() { print(f(1)) }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("this `return` gives"), "{src}: {err:?}");
+    }
+    // Int <-> Float returns are converted, not rejected.
+    assert!(pipeline::compile("fn f() -> Float { return 1 }\nfn main() { print(f()) }").is_ok());
+}

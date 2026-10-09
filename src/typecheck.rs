@@ -55,6 +55,9 @@ fn literal_category(lit: &Literal) -> Ty {
 type MethodSig = (String, Vec<String>, String);
 
 struct Scope {
+    /// Category of the enclosing function's declared return type, when it
+    /// has a primitive one — what a `return <value>` is checked against.
+    ret_category: Ty,
     /// name -> Rust type string (as `rust_type_for` would emit it), or
     /// `None` when the variable's type isn't statically known.
     vars: HashMap<String, Option<String>>,
@@ -144,6 +147,7 @@ impl Scope {
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
             method_operand_types: HashMap::new(),
+            ret_category: Ty::Unknown,
             enums,
             generic_funcs: HashMap::new(),
             generic_structs: HashMap::new(),
@@ -194,6 +198,13 @@ impl Scope {
             Expr::Cast { ty, .. } => category_from_type_name(&rust_type_for(ty)),
             // `a..b` desugars to `range(a, b)`, which is always a list.
             Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if n == "range" && !self.funcs.contains_key("range")) => Ty::List,
+            // Comparisons and logical operators always yield a Bool.
+            Expr::Binary {
+                op: crate::ast::BinOp::Eq | crate::ast::BinOp::Ne | crate::ast::BinOp::Lt | crate::ast::BinOp::Gt
+                    | crate::ast::BinOp::Le | crate::ast::BinOp::Ge | crate::ast::BinOp::And | crate::ast::BinOp::Or,
+                ..
+            } => Ty::Bool,
+            Expr::Unary { op: crate::ast::UnOp::Not, .. } => Ty::Bool,
             // An overloaded operator evaluates to whatever its method declares.
             Expr::Binary { lhs, op, .. } => self.operator_result_category(lhs, op.operator_method()),
             Expr::Unary { expr, op } => self.operator_result_category(expr, op.operator_method()),
@@ -862,6 +873,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 check_type_ann(t, &fd.type_params, &format!("the return type of `{}`", fd.name), scope, errors, span);
             }
             let mut inner = Scope::new();
+            inner.ret_category = fd.return_type.as_ref().map(|t| category_from_type_name(&rust_type_for(t))).unwrap_or(Ty::Unknown);
             inner.funcs = scope.funcs.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
@@ -925,7 +937,16 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             check_trait_impl(trait_name, struct_name, methods, scope, errors, span);
             check_impl_methods(struct_name, methods, scope, errors, span);
         }
-        StmtKind::Return(Some(e)) => check_expr(e, scope, errors, span),
+        StmtKind::Return(Some(e)) => {
+            check_expr(e, scope, errors, span);
+            let (want, got) = (scope.ret_category, scope.category_of(e));
+            let numeric = |t: Ty| matches!(t, Ty::Int | Ty::Float);
+            if want != Ty::Unknown && got != Ty::Unknown && want != got && !(numeric(want) && numeric(got)) {
+                push_diag(errors, span, format!(
+                    "this function is declared to return a {want:?} but this `return` gives a {got:?}"
+                ));
+            }
+        }
         StmtKind::Return(None) => {}
         StmtKind::If {
             cond,
@@ -1026,6 +1047,7 @@ fn check_impl_methods(
             check_type_ann(t, &fd.type_params, &format!("the return type of `{struct_name}.{}`", fd.name), scope, errors, span);
         }
         let mut inner = Scope::new();
+            inner.ret_category = fd.return_type.as_ref().map(|t| category_from_type_name(&rust_type_for(t))).unwrap_or(Ty::Unknown);
         inner.funcs = scope.funcs.clone();
         inner.structs = scope.structs.clone();
         inner.methods = scope.methods.clone();
