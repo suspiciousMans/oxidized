@@ -101,6 +101,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses one type annotation: a plain type name, or `Box<T>` for an
+    /// explicitly indirect one (see `TypeAnn::Boxed`). `what` names the
+    /// grammar position for the error message, e.g. `"type name in
+    /// parameter"`.
+    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        // `Box` is only ever a type constructor, never a type of its own —
+        // `<`/`>` can't start anything else in a type position, so one token
+        // of lookahead is unambiguous here.
+        if name == "Box" {
+            self.expect(Token::Lt)?;
+            let inner = self.parse_type_ann("a type name inside `Box<...>`")?;
+            self.expect(Token::Gt)?;
+            return Ok(TypeAnn::Boxed(Box::new(inner)));
+        }
+        Ok(TypeAnn::Name(name))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         // Semicolons are optional statement separators — skip them before
         // recording the statement's start span.
@@ -116,12 +138,14 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Let) => self.parse_let(),
             Some(Token::Fn) => self.parse_fn(),
+            Some(Token::Const) => self.parse_const_fn(),
             Some(Token::Return) => self.parse_return(),
             Some(Token::If) => self.parse_if(),
             Some(Token::While) => self.parse_while(),
             Some(Token::For) => self.parse_for(),
             Some(Token::Struct) => self.parse_struct_def(),
             Some(Token::Enum) => self.parse_enum_def(),
+            Some(Token::Trait) => self.parse_trait_def(),
             Some(Token::Impl) => self.parse_impl_block(),
             Some(Token::Import) => self.parse_import(),
             Some(Token::Break) => {
@@ -169,17 +193,35 @@ impl<'a> Parser<'a> {
         };
         let ty = if self.peek() == Some(&Token::Colon) {
             self.bump();
-            let err_idx = self.pos.saturating_sub(1);
-            match self.bump() {
-                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected type name after `:`, found {:?}{}", other, self.loc_at(err_idx))),
-            }
+            Some(self.parse_type_ann("type name after `:`")?)
         } else {
             None
         };
         self.expect(Token::Assign)?;
         let value = self.parse_expr()?;
         Ok(StmtKind::Let { name, ty, value })
+    }
+
+    /// `const fn ...` — an ordinary function declaration restricted to the
+    /// const-evaluable subset (see `ast::FunctionDef::is_const`). `const` is
+    /// only a prefix on `fn`; there are no `const` *variables* (and so no
+    /// mutable globals for a const fn to read).
+    fn parse_const_fn(&mut self) -> Result<StmtKind, String> {
+        self.bump(); // consume `const`
+        if self.peek() != Some(&Token::Fn) {
+            return Err(format!(
+                "expected `fn` after `const`, found {:?}{}",
+                self.peek().unwrap_or(&Token::Eof),
+                self.loc()
+            ));
+        }
+        match self.parse_fn()? {
+            StmtKind::Fn(mut fd) => {
+                fd.is_const = true;
+                Ok(StmtKind::Fn(fd))
+            }
+            _ => unreachable!("parse_fn always returns StmtKind::Fn"),
+        }
     }
 
     fn parse_fn(&mut self) -> Result<StmtKind, String> {
@@ -206,11 +248,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
             self.bump();
-            let err_idx = self.pos.saturating_sub(1);
-            match self.bump() {
-                Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                other => return Err(format!("expected return type after `->`, found {:?}{}", other, self.loc_at(err_idx))),
-            }
+            Some(self.parse_type_ann("return type after `->`")?)
         } else {
             None
         };
@@ -225,7 +263,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_block()?
         };
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native, is_const: false }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a
@@ -267,11 +305,7 @@ impl<'a> Parser<'a> {
                 };
                 let ty = if self.peek() == Some(&Token::Colon) {
                     self.bump();
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                        other => return Err(format!("expected type name in parameter, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    Some(self.parse_type_ann("type name in parameter")?)
                 } else {
                     None
                 };
@@ -381,11 +415,7 @@ impl<'a> Parser<'a> {
                 };
                 let ty = if self.peek() == Some(&Token::Colon) {
                     self.bump();
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(ann) => Some(TypeAnn::Name(ann.clone())),
-                        other => return Err(format!("expected type name for field, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    Some(self.parse_type_ann("type name for field")?)
                 } else {
                     None
                 };
@@ -422,11 +452,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     if self.peek() != Some(&Token::RParen) {
                         loop {
-                            let err_idx = self.pos.saturating_sub(1);
-                            match self.bump() {
-                                Token::Ident(ty) => payload.push(TypeAnn::Name(ty.clone())),
-                                other => return Err(format!("expected type name in variant payload, found {:?}{}", other, self.loc_at(err_idx))),
-                            }
+                            payload.push(self.parse_type_ann("type name in variant payload")?);
                             if self.peek() == Some(&Token::Comma) {
                                 self.bump();
                             } else {
@@ -449,14 +475,43 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
-        self.bump();
+        self.bump(); // consume `impl`
         let err_idx = self.pos.saturating_sub(1);
-        let struct_name = match self.bump() {
+        let first_name = match self.bump() {
             Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected struct name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
+            other => return Err(format!("expected struct or trait name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        // One token of lookahead separates `impl Trait for Struct { ... }`
+        // from a plain inherent `impl Struct { ... }`; `for` can't start
+        // anything else in this grammar position.
+        if self.peek() == Some(&Token::For) {
+            self.bump(); // consume `for`
+            let err_idx = self.pos.saturating_sub(1);
+            let struct_name = match self.bump() {
+                Token::Ident(name) => name.clone(),
+                other => return Err(format!("expected struct name after `for`, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            let methods = self.parse_method_block()?;
+            Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
+        } else {
+            let methods = self.parse_method_block()?;
+            Ok(StmtKind::ImplBlock { struct_name: first_name, methods })
+        }
+    }
+
+    /// `{ fn ... { ... } fn ... { ... } }` — the shared body of an inherent
+    /// `impl Struct` block and an `impl Trait for Struct` block, whose
+    /// methods are written identically (a trait impl carries no syntax of
+    /// its own beyond the header).
+    fn parse_method_block(&mut self) -> Result<Vec<crate::ast::FunctionDef>, String> {
         self.expect(Token::LBrace)?;
         let mut methods = Vec::new();
+        if self.peek() == Some(&Token::Const) {
+            return Err(format!(
+                "a method can't be `const` — compile-time evaluation applies to top-level                  `const fn` declarations only{}",
+                self.loc()
+            ));
+        }
         while self.peek() == Some(&Token::Fn) {
             match self.parse_fn()? {
                 StmtKind::Fn(fd) => methods.push(fd),
@@ -464,7 +519,61 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::ImplBlock { struct_name, methods })
+        Ok(methods)
+    }
+
+    /// `trait Name { fn method(self, ...) -> Ret ... }` — the methods are
+    /// signatures only (bodyless; see `parse_trait_method_sig`), so a trait
+    /// is a pure contract with no default implementations.
+    fn parse_trait_def(&mut self) -> Result<StmtKind, String> {
+        self.bump(); // consume `trait`
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected trait name after `trait`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        self.expect(Token::LBrace)?;
+        let mut methods = Vec::new();
+        while self.peek() == Some(&Token::Fn) {
+            methods.push(self.parse_trait_method_sig(&name)?);
+            // An optional `;` after a signature — same leniency as
+            // `parse_stmt`'s statement separators.
+            while self.peek() == Some(&Token::Semicolon) {
+                self.bump();
+            }
+        }
+        self.expect(Token::RBrace)?;
+        Ok(StmtKind::TraitDef { name, methods })
+    }
+
+    /// One bodyless `fn name(params) -> Ret` inside a `trait` block. The
+    /// resulting `FunctionDef` has an empty `body`, which is what marks it
+    /// as a signature; a `{` here is a default implementation, which this
+    /// language deliberately doesn't support (see `StmtKind::TraitDef`).
+    fn parse_trait_method_sig(&mut self, trait_name: &str) -> Result<crate::ast::FunctionDef, String> {
+        self.bump(); // consume `fn`
+        let err_idx = self.pos.saturating_sub(1);
+        let name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected method name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        let type_params = self.parse_optional_type_params()?;
+        self.expect(Token::LParen)?;
+        let params = self.parse_fn_params()?;
+        let return_type = if self.peek() == Some(&Token::RArrow) {
+            self.bump();
+            Some(self.parse_type_ann("return type after `->`")?)
+        } else {
+            None
+        };
+        if self.peek() == Some(&Token::LBrace) {
+            return Err(format!(
+                "trait method `{trait_name}.{name}` has a default implementation, which isn't supported — \
+                 declare the signature only and implement it in each `impl {trait_name} for ...` block{}",
+                self.loc()
+            ));
+        }
+        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new(), is_native: false, is_const: false })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {
@@ -700,15 +809,7 @@ impl<'a> Parser<'a> {
                 // `expr as TypeName` — type cast suffix, binds tighter than
                 // binary ops (same precedence tier as `.` field access).
                 self.bump();
-                let err_idx = self.pos.saturating_sub(1);
-                let ty = match self.bump() {
-                    Token::Ident(name) => TypeAnn::Name(name.clone()),
-                    other => return Err(format!(
-                        "expected type name after `as`, found {:?}{}",
-                        other,
-                        self.loc_at(err_idx)
-                    )),
-                };
+                let ty = self.parse_type_ann("type name after `as`")?;
                 expr = Expr::Cast {
                     value: Box::new(expr),
                     ty,
@@ -1834,4 +1935,86 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("line 2"), "error was: {err}");
     }
+    #[test]
+    fn parse_trait_def_with_bodyless_signatures() {
+        let src = "trait Shape {\n    fn area(self) -> Float\n    fn scaled(self, k: Float) -> Float;\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::TraitDef { name, methods } => {
+                assert_eq!(name, "Shape");
+                assert_eq!(methods.len(), 2);
+                assert_eq!(methods[0].name, "area");
+                assert!(methods[0].body.is_empty());
+                assert_eq!(methods[1].params.len(), 2);
+                assert_eq!(&methods[1].params[1].1, &Some(TypeAnn::Name("Float".into())));
+            }
+            other => panic!("expected TraitDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_trait_method_body_is_rejected() {
+        let src = "trait Shape {\n    fn area(self) -> Float { return 0.0 }\n}";
+        let err = parse(src).unwrap_err();
+        assert!(err.contains("default implementation"), "error was: {err}");
+    }
+
+    #[test]
+    fn parse_impl_trait_for_struct() {
+        let src = "impl Shape for Rect {\n    fn area(self) -> Float { return self.w }\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
+                assert_eq!(trait_name, "Shape");
+                assert_eq!(struct_name, "Rect");
+                assert_eq!(methods.len(), 1);
+                assert_eq!(methods[0].body.len(), 1);
+            }
+            other => panic!("expected ImplTraitFor, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_plain_impl_block_still_works() {
+        let src = "impl Rect {\n    fn area(self) -> Float { return self.w }\n}";
+        let stmts = parse(src).unwrap();
+        assert!(matches!(&stmts[0].kind, StmtKind::ImplBlock { struct_name, .. } if struct_name == "Rect"));
+    }
+
+    #[test]
+    fn parse_boxed_field_type() {
+        let src = "struct Node {\n    val: Int,\n    next: Box<Node>\n}";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::StructDef(sd) => {
+                assert_eq!(sd.fields[0].1, Some(TypeAnn::Name("Int".into())));
+                assert_eq!(
+                    sd.fields[1].1,
+                    Some(TypeAnn::Boxed(Box::new(TypeAnn::Name("Node".into()))))
+                );
+            }
+            other => panic!("expected StructDef, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_boxed_param_and_return_types() {
+        let src = "fn f(n: Box<Node>) -> Box<Node> { return n }";
+        let stmts = parse(src).unwrap();
+        match &stmts[0].kind {
+            StmtKind::Fn(fd) => {
+                let boxed = Some(TypeAnn::Boxed(Box::new(TypeAnn::Name("Node".into()))));
+                assert_eq!(fd.params[0].1, boxed);
+                assert_eq!(fd.return_type, boxed.map(|t| t));
+            }
+            other => panic!("expected Fn, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_bare_box_is_rejected() {
+        let err = parse("struct Node { next: Box }").unwrap_err();
+        assert!(err.contains("expected Lt"), "error was: {err}");
+    }
+
 }

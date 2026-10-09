@@ -566,7 +566,7 @@ fn main() {
 
 // ===========================
 // `fn native` — host (Rust) FFI
-// ===========================
+// ====================
 //
 // A `fn native name(...);` declaration introduces a function implemented by
 // the embedder rather than in oxidized. These tests cover the two halves of
@@ -826,4 +826,1264 @@ fn malformed_ranges_and_natives_are_rejected_cleanly() {
         let err = pipeline::compile(src).expect_err(src);
         assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
     }
+}
+
+// ===========================
+// Phase 3 #4: Traits / interfaces (static dispatch)
+// ===========================
+
+#[test]
+fn e2e_trait_impl_methods_are_callable() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+}
+
+struct Circle {
+    r: Float
+}
+
+impl Shape for Circle {
+    fn area(self) -> Float {
+        return 3.0 * self.r * self.r
+    }
+    fn name(self) -> String {
+        return "circle"
+    }
+}
+
+fn main() {
+    let c = Circle(r: 2.0)
+    print(c.name())
+    print(c.area())
+}
+"#;
+    let rs = run_oxidized(src, "trait_basic.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "circle\n12.0");
+}
+
+#[test]
+fn e2e_trait_impl_alongside_inherent_impl() {
+    let src = r#"
+trait Describable {
+    fn describe(self) -> String
+}
+
+struct Point {
+    x: Int,
+    y: Int
+}
+
+impl Point {
+    fn sum(self) -> Int {
+        return self.x + self.y
+    }
+}
+
+impl Describable for Point {
+    fn describe(self) -> String {
+        return "point"
+    }
+}
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p.describe())
+    print(p.sum())
+}
+"#;
+    let rs = run_oxidized(src, "trait_with_inherent.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "point\n3");
+}
+
+#[test]
+fn e2e_two_structs_implement_same_trait() {
+    let src = r#"
+trait Greeter {
+    fn greet(self) -> String
+}
+
+struct En {
+    who: String
+}
+
+struct Fr {
+    who: String
+}
+
+impl Greeter for En {
+    fn greet(self) -> String {
+        return "hello " + self.who
+    }
+}
+
+impl Greeter for Fr {
+    fn greet(self) -> String {
+        return "bonjour " + self.who
+    }
+}
+
+fn main() {
+    let a = En(who: "world")
+    let b = Fr(who: "monde")
+    print(a.greet())
+    print(b.greet())
+}
+"#;
+    let rs = run_oxidized(src, "trait_two_impls.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "hello world\nbonjour monde");
+}
+
+#[test]
+fn trait_impl_missing_method_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("does not implement") && err.contains("name"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn trait_impl_signature_mismatch_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn scaled(self, k: Float) -> Float
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn scaled(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.scaled())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("signature"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_return_type_mismatch_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn label(self) -> String
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn label(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.label())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("signature"), "error was: {err}");
+}
+
+#[test]
+fn impl_of_undefined_trait_is_rejected() {
+    let src = r#"
+struct Sq {
+    s: Float
+}
+
+impl Nope for Sq {
+    fn area(self) -> Float {
+        return self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("undefined trait"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_for_undefined_struct_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+}
+
+impl Shape for Ghost {
+    fn area(self) -> Float {
+        return 1.0
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("undefined struct"), "error was: {err}");
+}
+
+#[test]
+fn trait_impl_extra_method_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+    fn extra(self) -> Float {
+        return 0.0
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("is not a method of trait"), "error was: {err}");
+}
+
+#[test]
+fn trait_method_with_default_body_is_rejected() {
+    let src = r#"
+trait Shape {
+    fn area(self) -> Float {
+        return 0.0
+    }
+}
+
+struct Sq {
+    s: Float
+}
+
+impl Shape for Sq {
+    fn area(self) -> Float {
+        return self.s * self.s
+    }
+}
+
+fn main() {
+    let q = Sq(s: 2.0)
+    print(q.area())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("default implementation") || err.contains("parse error"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn e2e_trait_method_with_arguments() {
+    let src = r#"
+trait Scalable {
+    fn scale(self, k: Int) -> Int
+}
+
+struct Box2 {
+    w: Int
+}
+
+impl Scalable for Box2 {
+    fn scale(self, k: Int) -> Int {
+        return self.w * k
+    }
+}
+
+fn main() {
+    let b = Box2(w: 5)
+    print(b.scale(3))
+}
+"#;
+    let rs = run_oxidized(src, "trait_args.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "15");
+}
+
+#[test]
+fn e2e_traits_example_file_compiles() {
+    let src = fs::read_to_string("examples/traits.ox").expect("examples/traits.ox");
+    let rs = run_oxidized(&src, "traits_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}
+
+// ===========================
+// Phase 3 #1: Recursive data structures
+// ===========================
+
+#[test]
+fn e2e_recursive_struct_linked_list() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Box<Node>
+}
+
+fn main() {
+    let c = Node(val: 3, next: None)
+    let b = Node(val: 2, next: c)
+    let a = Node(val: 1, next: b)
+
+    let cur = a
+    let total = 0
+    while cur != None {
+        total = total + cur.val
+        cur = cur.next
+    }
+    print(total)
+}
+"#;
+    let rs = run_oxidized(src, "recursive_list.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6");
+}
+
+#[test]
+fn e2e_recursive_struct_binary_tree() {
+    let src = r#"
+struct Tree {
+    val: Int,
+    left: Box<Tree>,
+    right: Box<Tree>
+}
+
+fn sum(t) -> Int {
+    if t == None {
+        return 0
+    }
+    return t.val + sum(t.left) + sum(t.right)
+}
+
+fn main() {
+    let l = Tree(val: 1, left: None, right: None)
+    let r = Tree(val: 2, left: None, right: None)
+    let root = Tree(val: 10, left: l, right: r)
+    print(sum(root))
+    print(root.left.val)
+}
+"#;
+    let rs = run_oxidized(src, "recursive_tree.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "13\n1");
+}
+
+#[test]
+fn e2e_boxed_type_in_fn_signature() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Box<Node>
+}
+
+fn head_val(n: Box<Node>) -> Int {
+    return n.val
+}
+
+fn main() {
+    let n = Node(val: 7, next: None)
+    print(head_val(n))
+}
+"#;
+    let rs = run_oxidized(src, "boxed_param.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "7");
+}
+
+#[test]
+fn self_recursive_struct_without_indirection_is_rejected() {
+    let src = r#"
+struct Node {
+    val: Int,
+    next: Node
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("infinitely recursive") && err.contains("Box<"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn mutually_recursive_structs_without_indirection_are_rejected() {
+    let src = r#"
+struct A {
+    b: B
+}
+
+struct B {
+    a: A
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("infinitely recursive") && err.contains("A -> B -> A"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn e2e_mutually_recursive_structs_with_indirection_are_accepted() {
+    let src = r#"
+struct A {
+    tag: Int,
+    b: Box<B>
+}
+
+struct B {
+    tag: Int,
+    a: Box<A>
+}
+
+fn main() {
+    let leaf = B(tag: 2, a: None)
+    let root = A(tag: 1, b: leaf)
+    print(root.tag)
+    print(root.b.tag)
+}
+"#;
+    let rs = run_oxidized(src, "mutual_box.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "1\n2");
+}
+
+#[test]
+fn struct_field_with_unknown_type_is_rejected() {
+    let src = r#"
+struct Holder {
+    thing: Nope
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("unknown type `Nope`"), "error was: {err}");
+}
+
+#[test]
+fn boxed_field_of_unknown_type_is_rejected() {
+    let src = r#"
+struct Holder {
+    thing: Box<Nope>
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("unknown type `Nope`"), "error was: {err}");
+}
+
+// Two-pass resolution: a field may name a struct declared later in the file
+// (or the struct being declared), which a single forward pass couldn't see.
+#[test]
+fn e2e_field_may_name_a_struct_declared_later() {
+    let src = r#"
+struct Outer {
+    inner: Box<Inner>
+}
+
+struct Inner {
+    v: Int
+}
+
+fn main() {
+    let i = Inner(v: 5)
+    let o = Outer(inner: i)
+    print(o.inner.v)
+}
+"#;
+    let rs = run_oxidized(src, "forward_field_type.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5");
+}
+
+// A struct field holding a *list* of the same struct isn't a size cycle —
+// the list is its own indirection.
+#[test]
+fn e2e_struct_holding_list_of_itself_is_accepted() {
+    let src = r#"
+struct NodeL {
+    val: Int,
+    kids: List
+}
+
+fn main() {
+    let a = NodeL(val: 1, kids: [])
+    let b = NodeL(val: 2, kids: [a])
+    print(b.val)
+    print(len(b.kids))
+}
+"#;
+    let rs = run_oxidized(src, "list_of_self.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "2\n1");
+}
+
+#[test]
+fn bare_box_without_type_argument_is_rejected() {
+    let src = r#"
+struct Node {
+    next: Box
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("parse error"), "error was: {err}");
+}
+
+#[test]
+fn e2e_recursive_example_file_compiles() {
+    let src = fs::read_to_string("examples/recursive.ox").expect("examples/recursive.ox");
+    let rs = run_oxidized(&src, "recursive_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}
+
+// ===========================
+// Phase 3 #2: Operator overloading
+// ===========================
+
+const VEC2: &str = r#"
+struct Vec2 {
+    x: Int,
+    y: Int
+}
+
+impl Vec2 {
+    fn __add__(self, other: Vec2) -> Vec2 {
+        return Vec2(x: self.x + other.x, y: self.y + other.y)
+    }
+    fn __sub__(self, other: Vec2) -> Vec2 {
+        return Vec2(x: self.x - other.x, y: self.y - other.y)
+    }
+    fn __mul__(self, k: Int) -> Vec2 {
+        return Vec2(x: self.x * k, y: self.y * k)
+    }
+    fn __div__(self, k: Int) -> Vec2 {
+        return Vec2(x: self.x / k, y: self.y / k)
+    }
+    fn __neg__(self) -> Vec2 {
+        return Vec2(x: 0 - self.x, y: 0 - self.y)
+    }
+}
+"#;
+
+#[test]
+fn e2e_operator_overloading_arithmetic() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 1, y: 2)
+    let b = Vec2(x: 10, y: 20)
+
+    let sum = a + b
+    print(sum.x)
+    print(sum.y)
+
+    let diff = b - a
+    print(diff.x)
+
+    let scaled = a * 3
+    print(scaled.y)
+
+    let halved = b / 2
+    print(halved.x)
+
+    let neg = -a
+    print(neg.x)
+    print(neg.y)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_basic.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "11\n22\n9\n6\n5\n-1\n-2");
+}
+
+#[test]
+fn e2e_operator_overloading_chains() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 1, y: 1)
+    let b = Vec2(x: 2, y: 2)
+    let c = Vec2(x: 3, y: 3)
+    let total = a + b + c
+    print(total.x)
+    print(total.y)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_chain.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "6\n6");
+}
+
+#[test]
+fn e2e_operator_method_is_also_callable_directly() {
+    let src = format!(
+        "{VEC2}
+fn main() {{
+    let a = Vec2(x: 4, y: 5)
+    let b = Vec2(x: 1, y: 1)
+    let viaop = a + b
+    let viamethod = a.__add__(b)
+    print(viaop.x)
+    print(viamethod.x)
+}}
+"
+    );
+    let rs = run_oxidized(&src, "operators_explicit.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "5\n5");
+}
+
+// An operator method may just as well arrive through a trait impl — it's
+// the struct's method table that operator dispatch consults.
+#[test]
+fn e2e_operator_overload_from_trait_impl() {
+    let src = r#"
+trait Addable {
+    fn __add__(self, other: Money) -> Money
+}
+
+struct Money {
+    cents: Int
+}
+
+impl Addable for Money {
+    fn __add__(self, other: Money) -> Money {
+        return Money(cents: self.cents + other.cents)
+    }
+}
+
+fn main() {
+    let a = Money(cents: 150)
+    let b = Money(cents: 275)
+    let total = a + b
+    print(total.cents)
+}
+"#;
+    let rs = run_oxidized(src, "operators_trait.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "425");
+}
+
+#[test]
+fn arithmetic_on_struct_without_operator_method_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+fn main() {
+    let a = Point(x: 1)
+    let b = Point(x: 2)
+    print(a + b)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("does not define operator `+`") && err.contains("__add__"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn operator_method_with_wrong_arity_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+impl Point {
+    fn __add__(self) -> Point {
+        return self
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("Point.__add__") && err.contains("exactly 2 parameter"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn unary_operator_method_with_wrong_arity_is_rejected() {
+    let src = r#"
+struct Point {
+    x: Int
+}
+
+impl Point {
+    fn __neg__(self, k: Int) -> Point {
+        return self
+    }
+}
+
+fn main() {
+    print(1)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("Point.__neg__") && err.contains("exactly 1 parameter"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn operator_arg_type_mismatch_is_rejected() {
+    let src = r#"
+struct Scaled {
+    x: Int
+}
+
+impl Scaled {
+    fn __mul__(self, k: Int) -> Scaled {
+        return Scaled(x: self.x * k)
+    }
+}
+
+fn main() {
+    let s = Scaled(x: 2)
+    print(s * "three")
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("expects `i64`") || err.contains("expects `i32`"), "error was: {err}");
+}
+
+// Dispatch is on the left operand only, so a struct on the right of a
+// primitive is rejected rather than silently panicking at runtime.
+#[test]
+fn struct_on_the_right_of_a_primitive_is_rejected() {
+    let src = r#"
+struct Vec1 {
+    x: Int
+}
+
+impl Vec1 {
+    fn __mul__(self, k: Int) -> Vec1 {
+        return Vec1(x: self.x * k)
+    }
+}
+
+fn main() {
+    let v = Vec1(x: 2)
+    let n: Int = 3
+    print(n * v)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("left operand"), "error was: {err}");
+}
+
+#[test]
+fn e2e_unary_minus_on_plain_numbers_is_unaffected() {
+    let src = r#"
+fn main() {
+    let x = 5
+    print(-x)
+    print(-5.5)
+    print(0 - 3)
+}
+"#;
+    let rs = run_oxidized(src, "operators_plain_neg.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert_eq!(got, "-5\n-5.5\n-3");
+}
+
+#[test]
+fn e2e_operators_example_file_compiles() {
+    let src = fs::read_to_string("examples/operators.ox").expect("examples/operators.ox");
+    let rs = run_oxidized(&src, "operators_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}
+
+// ===========================
+// Phase 3 #3: Const evaluation
+// ===========================
+
+fn compiled_rust(src: &str, name: &str) -> String {
+    let rs = run_oxidized(src, name);
+    fs::read_to_string(&rs).unwrap()
+}
+
+#[test]
+fn e2e_const_fn_call_is_folded_to_a_literal() {
+    let src = r#"
+const fn square(n: Int) -> Int {
+    return n * n
+}
+
+fn main() {
+    print(square(8))
+}
+"#;
+    let rs = run_oxidized(src, "const_square.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(64)"), "not folded:\n{rust}");
+    assert_eq!(
+        rust.matches("square(").count(),
+        1,
+        "the only `square(` left should be its own declaration"
+    );
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "64");
+}
+
+#[test]
+fn e2e_const_fn_with_a_loop_folds() {
+    let src = r#"
+const fn fact(n: Int) -> Int {
+    let acc = 1
+    let i = 1
+    while i <= n {
+        acc = acc * i
+        i = i + 1
+    }
+    return acc
+}
+
+fn main() {
+    print(fact(10))
+}
+"#;
+    let rs = run_oxidized(src, "const_fact.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("3628800"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "3628800");
+}
+
+#[test]
+fn e2e_const_fn_calling_another_const_fn_folds() {
+    let src = r#"
+const fn double(n: Int) -> Int {
+    return n * 2
+}
+
+const fn quad(n: Int) -> Int {
+    return double(double(n))
+}
+
+fn main() {
+    print(quad(5))
+}
+"#;
+    let rs = run_oxidized(src, "const_nested.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(20)"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "20");
+}
+
+#[test]
+fn e2e_const_fn_with_branches_and_recursion_folds() {
+    let src = r#"
+const fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    print(fib(15))
+}
+"#;
+    let rs = run_oxidized(src, "const_fib.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("DynamicValue::Int(610)"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "610");
+}
+
+#[test]
+fn e2e_const_fn_float_math_folds() {
+    let src = r#"
+const fn area(r: Float) -> Float {
+    return 3.0 * r * r
+}
+
+fn main() {
+    print(area(2.0))
+}
+"#;
+    let rs = run_oxidized(src, "const_float.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("12f64"), "not folded:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "12.0");
+}
+
+#[test]
+fn e2e_const_fn_with_non_literal_argument_falls_back_to_runtime() {
+    let src = r#"
+const fn double(n: Int) -> Int {
+    return n * 2
+}
+
+fn main() {
+    let x = 21
+    print(double(x))
+}
+"#;
+    let rust = compiled_rust(src, "const_dynamic_arg.ox");
+    assert_eq!(
+        rust.matches("double(").count(),
+        2,
+        "a non-literal argument must stay a runtime call:\n{rust}"
+    );
+    let rs = run_oxidized(src, "const_dynamic_arg.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "42");
+}
+
+// Const evaluation that can't produce a value leaves the call alone rather
+// than failing the build — the program still compiles and panics (or not)
+// exactly as it would have. (Both const fns here are left untyped on
+// purpose: a statically typed `n / 0` or literal overflow is rejected by
+// `rustc`'s own deny-by-default lints on the *generated* code, with or
+// without `const`, which would hide the fallback being tested.)
+#[test]
+fn const_fn_division_by_zero_falls_back_to_runtime() {
+    let src = r#"
+const fn bad(n) {
+    return n / 0
+}
+
+fn main() {
+    print(bad(1))
+}
+"#;
+    let rs = run_oxidized(src, "const_div_zero.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert_eq!(rust.matches("bad(").count(), 2, "should not be folded:\n{rust}");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "division by zero should still panic at runtime");
+}
+
+#[test]
+fn const_fn_overflow_falls_back_to_runtime() {
+    let src = r#"
+const fn big() {
+    return 9223372036854775807 + 1
+}
+
+fn main() {
+    print(big())
+}
+"#;
+    let rs = run_oxidized(src, "const_overflow.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert_eq!(rust.matches("big(").count(), 2, "should not be folded:\n{rust}");
+    let bin = rustc(&rs);
+    let status = pipeline::run_streaming(&bin).expect("binary failed to run");
+    assert!(!status.success(), "overflow should still panic at runtime");
+}
+
+#[test]
+fn const_fn_that_never_terminates_falls_back_to_runtime() {
+    let src = r#"
+const fn spin() -> Int {
+    while true {
+        let x = 1
+    }
+    return 0
+}
+
+fn main() {
+    print(spin())
+}
+"#;
+    // Compiles (the evaluator gives up on its step budget) rather than
+    // hanging the compiler; the generated program keeps the call.
+    let rust = pipeline::compile(src).expect("should still compile");
+    assert_eq!(rust.matches("spin(").count(), 2, "should not be folded");
+}
+
+#[test]
+fn const_fn_doing_io_is_rejected() {
+    let src = r#"
+const fn noisy(n: Int) -> Int {
+    print(n)
+    return n
+}
+
+fn main() {
+    print(noisy(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `noisy`") && err.contains("print"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_calling_a_runtime_fn_is_rejected() {
+    let src = r#"
+fn helper(n: Int) -> Int {
+    return n + 1
+}
+
+const fn wrapped(n: Int) -> Int {
+    return helper(n)
+}
+
+fn main() {
+    print(wrapped(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(
+        err.contains("const fn `wrapped`") && err.contains("helper"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn const_fn_building_a_struct_is_rejected() {
+    let src = r#"
+struct P {
+    x: Int
+}
+
+const fn make(n: Int) -> P {
+    return P(x: n)
+}
+
+fn main() {
+    print(make(1).x)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `make`"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_using_a_list_is_rejected() {
+    let src = r#"
+const fn first() -> Int {
+    let xs = [1, 2, 3]
+    return xs[0]
+}
+
+fn main() {
+    print(first())
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `first`"), "error was: {err}");
+}
+
+#[test]
+fn const_fn_reading_an_undeclared_name_is_rejected() {
+    let src = r#"
+const fn leaky(n: Int) -> Int {
+    return n + outside
+}
+
+fn main() {
+    print(leaky(1))
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("const fn `leaky`"), "error was: {err}");
+}
+
+#[test]
+fn e2e_const_fn_in_a_typed_context_folds() {
+    let src = r#"
+const fn limit() -> Int {
+    return 40 + 2
+}
+
+fn main() {
+    let n: Int = limit()
+    print(n)
+}
+"#;
+    let rs = run_oxidized(src, "const_typed_ctx.ox");
+    let rust = fs::read_to_string(&rs).unwrap();
+    assert!(rust.contains("42i64"), "not folded into the typed context:\n{rust}");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "42");
+}
+
+#[test]
+fn e2e_const_eval_example_file_compiles() {
+    let src = fs::read_to_string("examples/const_eval.ox").expect("examples/const_eval.ox");
+    let rs = run_oxidized(&src, "const_eval_example.ox");
+    let bin = rustc(&rs);
+    let got = run_bin(&bin);
+    assert!(!got.is_empty(), "output was empty");
+}
+
+// ===========================
+// Regressions from the bug-testing pass: comparisons as values, runtime
+// operator dispatch, and operand struct mismatches.
+// ===========================
+
+#[test]
+fn e2e_comparison_as_value_in_return_let_and_print() {
+    let src = r#"
+fn lt(a: Int, b: Int) -> Bool { return a < b }
+fn same(a: String) -> Bool { return a == "x" }
+const fn is_three(n: Int) -> Bool { return n == 3 }
+
+fn main() {
+    print(lt(1, 2))
+    print(same("y"))
+    print(is_three(3))
+    let b = 2 < 3
+    let c = b && 1 > 2
+    print(!b)
+    print(c)
+    print(1 == 1 || false)
+}
+"#;
+    let rs = run_oxidized(src, "cmp_as_value.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "true\nfalse\ntrue\nfalse\nfalse\ntrue");
+}
+
+const OP_V: &str = r#"
+struct V { x: Int }
+impl V {
+    fn __add__(self, o: V) -> V { return V(x: self.x + o.x) }
+}
+"#;
+
+#[test]
+fn e2e_operator_on_field_index_and_call_result_operands() {
+    let src = format!(
+        "{OP_V}
+struct W {{ v: V }}
+fn mk(n: Int) -> V {{ return V(x: n) }}
+fn main() {{
+    let w = W(v: V(x: 1))
+    print((w.v + w.v).x)
+    let l = [V(x: 1), V(x: 2)]
+    print((l[0] + l[1]).x)
+    print((mk(1) + mk(2)).x)
+}}"
+    );
+    let rs = run_oxidized(&src, "op_dynamic_dispatch.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "2\n3\n3");
+}
+
+#[test]
+fn operator_with_wrong_struct_operand_is_a_type_error() {
+    let src = format!(
+        "{OP_V}
+struct U {{ y: Int }}
+fn main() {{
+    let a = V(x: 1)
+    let u = U(y: 2)
+    print((a + u).x)
+}}"
+    );
+    let err = pipeline::compile(&src).expect_err("should be rejected");
+    assert!(format!("{err:?}").contains("expects a `V` operand"), "got: {err:?}");
+}
+
+#[test]
+fn e2e_assert_without_message_compiles() {
+    let src = "fn main() {\n    assert(1 == 1)\n    print(\"ok\")\n}";
+    let rs = run_oxidized(src, "assert_no_msg.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "ok");
 }

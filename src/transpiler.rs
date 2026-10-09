@@ -21,6 +21,12 @@ pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
             // rather than emitting a nonexistent Rust type name.
             _ => "DynamicValue".into(),
         },
+        // `Box<T>` is indirection at the declaration level only: a struct
+        // value's fields already live behind a heap `Vec` (see
+        // `DynamicValue::Struct`), so a boxed field needs no extra Rust
+        // pointer to keep the generated type finite-sized, and the boxed
+        // and unboxed forms generate identical code.
+        TypeAnn::Boxed(_) => "DynamicValue".into(),
     }
 }
 
@@ -106,7 +112,7 @@ impl std::ops::Add for DynamicValue {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a + b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a + b),
             (DynamicValue::Str(a), DynamicValue::Str(b)) => DynamicValue::Str(a + &b),
-            _ => panic!("type error in +"),
+            (l, r) => __ox_dispatch_op("__add__", l, Some(r)).unwrap_or_else(|| panic!("type error in +")),
         }
     }
 }
@@ -117,7 +123,7 @@ impl std::ops::Sub for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a - b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a - b),
-            _ => panic!("type error in -"),
+            (l, r) => __ox_dispatch_op("__sub__", l, Some(r)).unwrap_or_else(|| panic!("type error in -")),
         }
     }
 }
@@ -128,7 +134,7 @@ impl std::ops::Mul for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a * b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a * b),
-            _ => panic!("type error in *"),
+            (l, r) => __ox_dispatch_op("__mul__", l, Some(r)).unwrap_or_else(|| panic!("type error in *")),
         }
     }
 }
@@ -139,7 +145,7 @@ impl std::ops::Div for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a / b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a / b),
-            _ => panic!("type error in /"),
+            (l, r) => __ox_dispatch_op("__div__", l, Some(r)).unwrap_or_else(|| panic!("type error in /")),
         }
     }
 }
@@ -161,7 +167,7 @@ impl std::ops::Neg for DynamicValue {
         match self {
             DynamicValue::Int(a) => DynamicValue::Int(-a),
             DynamicValue::Float(a) => DynamicValue::Float(-a),
-            _ => panic!("type error in unary -"),
+            other => __ox_dispatch_op("__neg__", other, None).unwrap_or_else(|| panic!("type error in unary -")),
         }
     }
 }
@@ -740,6 +746,11 @@ struct Ctx {
     /// struct name -> method name -> (param Rust types including `self`,
     /// return Rust type) — see `typecheck::Scope::methods`.
     methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    /// struct name -> method name -> the struct type that method returns —
+    /// see `typecheck::Scope::method_return_structs`, which this mirrors;
+    /// it's what lets `struct_type_of` resolve a chained method call or a
+    /// chain of overloaded operators (`a + b + c`).
+    method_return_structs: HashMap<String, HashMap<String, String>>,
     /// Declared enum names — see `Expr::EnumInit`'s codegen arm, which uses
     /// this to tell a real enum construction apart from a qualified
     /// function call that happens to share the same `Name::Other(args)`
@@ -779,6 +790,7 @@ impl Ctx {
             var_struct_types: HashMap::new(),
             funcs: HashMap::new(),
             methods: HashMap::new(),
+            method_return_structs: HashMap::new(),
             enums,
             mutable_captures: HashSet::new(),
             return_type: None,
@@ -812,9 +824,11 @@ impl Ctx {
             // struct type — `rust_type_for` already maps it to
             // `DynamicValue` since there's no distinct static Rust type for
             // structs, so this is the only place that name survives.
-            if let Some(t @ TypeAnn::Name(n)) = ty {
+            // `Box<Node>` tracks as `Node` — the indirection isn't part of
+            // the struct identity a method call resolves against.
+            if let Some(t) = ty {
                 if rust_type_for(t) == "DynamicValue" {
-                    self.var_struct_types.insert(name.clone(), n.clone());
+                    self.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
         }
@@ -975,8 +989,11 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
             StmtKind::EnumDef { .. } => {}
             // Each method gets its own `emit_fn` call (with its own
             // `count_uses` pass over its body) when the impl block itself is
-            // emitted — see `emit_stmt`'s `ImplBlock` arm.
-            StmtKind::ImplBlock { .. } => {}
+            // emitted — see `emit_stmt`'s `ImplBlock` arm. A `trait`
+            // declaration holds nothing but bodyless signatures.
+            StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. } => {}
             StmtKind::FieldAssign { target, value, .. } => {
                 count_in_expr(target, counts);
                 count_in_expr(value, counts);
@@ -1217,6 +1234,8 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
             | StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. }
             | StmtKind::Import { .. } => {}
         }
     }
@@ -1280,8 +1299,42 @@ fn struct_type_of(expr: &Expr, ctx: &Ctx) -> Option<String> {
     match expr {
         Expr::Ident(name) => ctx.var_struct_types.get(name).cloned(),
         Expr::StructInit { name, .. } => Some(name.clone()),
+        // Mirrors `typecheck::struct_type_of`: a method (or overloaded
+        // operator) whose declared return type names a struct resolves to
+        // that struct, which is what makes `a + b + c` nest correctly.
+        Expr::MethodCall { receiver, method, .. } => {
+            method_return_struct(receiver, method, ctx)
+        }
+        Expr::Binary { lhs, op, .. } => method_return_struct(lhs, op.operator_method()?, ctx),
+        Expr::Unary { expr, op } => method_return_struct(expr, op.operator_method()?, ctx),
         _ => None,
     }
+}
+
+/// The struct type `receiver.method(...)` evaluates to — see
+/// `typecheck::method_return_struct`.
+fn method_return_struct(receiver: &Expr, method: &str, ctx: &Ctx) -> Option<String> {
+    let recv_struct = struct_type_of(receiver, ctx)?;
+    let returned = ctx.method_return_structs.get(&recv_struct)?.get(method)?;
+    // Only a *struct* return routes further dispatch; `methods` is keyed by
+    // struct name, so its presence there is the test.
+    ctx.methods.contains_key(returned).then(|| returned.clone())
+}
+
+/// The operator method `operand <op> ...` dispatches to, if the operand's
+/// struct type defines one: `(struct name, method name)`. Dispatch is on
+/// the left operand only, and only arithmetic operators are overloadable —
+/// see `ast::OPERATOR_METHODS` and `typecheck::check_operator_overload`,
+/// which rejects an operator a struct doesn\'t define before codegen runs.
+fn operator_overload<'a>(
+    operand: &Expr,
+    method: Option<&'a str>,
+    ctx: &Ctx,
+) -> Option<(String, &'a str)> {
+    let method = method?;
+    let struct_name = struct_type_of(operand, ctx)?;
+    ctx.methods.get(&struct_name)?.get(method)?;
+    Some((struct_name, method))
 }
 
 /// Converts a call's generated Rust code from its real return type
@@ -1631,6 +1684,8 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
             | StmtKind::ImplBlock { .. }
+            | StmtKind::ImplTraitFor { .. }
+            | StmtKind::TraitDef { .. }
             | StmtKind::Import { .. } => {}
         }
     }
@@ -1674,24 +1729,12 @@ pub fn transpile(program: &[Stmt]) -> String {
                 };
                 ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
             }
-            StmtKind::ImplBlock { struct_name, methods } => {
-                ctx.mutating_methods
-                    .entry(struct_name.clone())
-                    .or_default()
-                    .extend(mutating_methods_of(methods));
-                let entry = ctx.methods.entry(struct_name.clone()).or_default();
-                for fd in methods {
-                    let param_tys: Vec<String> = fd
-                        .params
-                        .iter()
-                        .map(|(_, ty)| {
-                            ty.as_ref()
-                                .map(|t| rust_type_for(t))
-                                .unwrap_or_else(|| "DynamicValue".into())
-                        })
-                        .collect();
-                    entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
-                }
+            // A trait impl's methods are registered exactly like an
+            // inherent impl's: dispatch is static either way, so each
+            // struct has one flat method table (see `register_impl_methods`).
+            StmtKind::ImplBlock { struct_name, methods }
+            | StmtKind::ImplTraitFor { struct_name, methods, .. } => {
+                register_impl_methods(struct_name, methods, &mut ctx);
             }
             StmtKind::EnumDef { name, .. } => {
                 ctx.enums.insert(name.clone());
@@ -1722,7 +1765,109 @@ pub fn transpile(program: &[Stmt]) -> String {
         ""
     };
 
-    format!("{header}\n{natives_use}\n{body}\n")
+    let dispatch = emit_operator_dispatch(&ctx);
+    format!("{header}\n{natives_use}\n{dispatch}\n{body}\n")
+}
+
+
+/// The runtime fallback for an overloaded operator whose left operand's
+/// struct type wasn't known statically (`w.v + w.v`, `xs[0] + xs[1]`, a
+/// call result...): the runtime's arithmetic impls hand a struct operand
+/// here, and this routes it to the matching `Struct___op__` function by
+/// the struct's name. Statically resolved operators never come through.
+fn emit_operator_dispatch(ctx: &Ctx) -> String {
+    let mut arms = Vec::new();
+    let mut structs: Vec<_> = ctx.methods.keys().collect();
+    structs.sort();
+    for struct_name in structs {
+        let table = &ctx.methods[struct_name];
+        for (method, arity) in crate::ast::OPERATOR_METHODS {
+            let Some((param_types, ret_ty)) = table.get(*method) else { continue };
+            let mutating = ctx
+                .mutating_methods
+                .get(struct_name.as_str())
+                .is_some_and(|m| m.contains(*method));
+            if mutating || param_types.len() != *arity {
+                continue;
+            }
+            let mangled = rust_ident(&format!("{struct_name}_{method}"));
+            let call = if *arity == 1 {
+                format!("{mangled}(a)")
+            } else {
+                let operand = unwrap_from_dynamic("b?", param_types[1].as_str());
+                format!("{mangled}(a, {operand})")
+            };
+            let wrapped = convert_call_result(&call, ret_ty, Some("DynamicValue"));
+            arms.push(format!("        (\"{struct_name}\", \"{method}\") => Some({wrapped}),\n"));
+        }
+    }
+    format!(
+        "#[allow(unused_variables, unreachable_code)]\nfn __ox_dispatch_op(method: &str, a: DynamicValue, b: Option<DynamicValue>) -> Option<DynamicValue> {{\n    let name = match &a {{ DynamicValue::Struct(n, _) => n.clone(), _ => return None }};\n    match (name.as_str(), method) {{\n{}        _ => None,\n    }}\n}}\n",
+        arms.concat()
+    )
+}
+
+/// Registers one impl block's methods (inherent or trait — they're
+/// indistinguishable once resolved, since dispatch is static) in `ctx`,
+/// along with which of them mutate their receiver.
+fn register_impl_methods(struct_name: &str, methods: &[FunctionDef], ctx: &mut Ctx) {
+    ctx.mutating_methods
+        .entry(struct_name.to_string())
+        .or_default()
+        .extend(mutating_methods_of(methods));
+    let entry = ctx.methods.entry(struct_name.to_string()).or_default();
+    for fd in methods {
+        let param_tys: Vec<String> = fd
+            .params
+            .iter()
+            .map(|(_, ty)| {
+                ty.as_ref()
+                    .map(|t| rust_type_for(t))
+                    .unwrap_or_else(|| "DynamicValue".into())
+            })
+            .collect();
+        entry.insert(fd.name.clone(), (param_tys, fn_return_type(fd)));
+    }
+    // The raw name behind a non-builtin return type — `fn_return_type` has
+    // already collapsed it to `DynamicValue`, but operator chains need to
+    // know which struct the result holds.
+    let ret_entry = ctx.method_return_structs.entry(struct_name.to_string()).or_default();
+    for fd in methods {
+        if let Some(ret) = &fd.return_type
+            && rust_type_for(ret) == "DynamicValue"
+        {
+            ret_entry.insert(fd.name.clone(), ret.base_name().to_string());
+        }
+    }
+}
+
+/// Emits one impl block's methods as free `{Struct}_{method}` functions —
+/// the whole of static method dispatch, for both `impl Struct` and
+/// `impl Trait for Struct`.
+fn emit_impl_methods(
+    struct_name: &str,
+    methods: &[FunctionDef],
+    ctx: &mut Ctx,
+    out: &mut String,
+    indent: &str,
+) {
+    ctx.mutating_methods
+        .entry(struct_name.to_string())
+        .or_default()
+        .extend(mutating_methods_of(methods));
+    for fd in methods {
+        let mut method_fd = fd.clone();
+        method_fd.name = format!("{struct_name}_{}", fd.name);
+        // `self` is a Rust keyword and can't name a free function's plain
+        // parameter, so it's renamed (param + every reference in the body)
+        // before this reuses the ordinary `emit_fn` path used for top-level
+        // functions.
+        if let Some((self_name, _)) = method_fd.params.first().cloned() {
+            rename_ident_in_stmts(&mut method_fd.body, &self_name, "self_val");
+            method_fd.params[0].0 = "self_val".to_string();
+        }
+        emit_fn(&method_fd, out, indent, ctx, Some(struct_name));
+    }
 }
 
 fn emit_stmt(
@@ -1761,9 +1906,9 @@ fn emit_stmt(
             }
             if let Expr::StructInit { name: sname, .. } = value {
                 ctx.var_struct_types.insert(name.clone(), sname.clone());
-            } else if let Some(t @ TypeAnn::Name(n)) = ty {
+            } else if let Some(t) = ty {
                 if rust_type_for(t) == "DynamicValue" {
-                    ctx.var_struct_types.insert(name.clone(), n.clone());
+                    ctx.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
         }
@@ -1861,25 +2006,16 @@ fn emit_stmt(
         // fields, so nothing needs to be emitted for the declaration itself.
         StmtKind::StructDef(_) => {}
         StmtKind::EnumDef { .. } => {}
-        StmtKind::ImplBlock { struct_name, methods } => {
-            ctx.mutating_methods
-                .entry(struct_name.clone())
-                .or_default()
-                .extend(mutating_methods_of(methods));
-            for fd in methods {
-                let mut method_fd = fd.clone();
-                method_fd.name = format!("{struct_name}_{}", fd.name);
-                // `self` is a Rust keyword and can't name a free function's
-                // plain parameter, so it's renamed (param + every reference
-                // in the body) before this reuses the ordinary `emit_fn`
-                // path used for top-level functions.
-                if let Some((self_name, _)) = method_fd.params.first().cloned() {
-                    rename_ident_in_stmts(&mut method_fd.body, &self_name, "self_val");
-                    method_fd.params[0].0 = "self_val".to_string();
-                }
-                emit_fn(&method_fd, out, indent, ctx, Some(struct_name));
-            }
+        // Both impl forms emit the same thing — one free
+        // `{Struct}_{method}` function per method (see `emit_impl_methods`);
+        // a trait impl adds no codegen of its own because dispatch is
+        // static. A `trait` declaration is purely a checker-level contract
+        // (bodyless signatures), so it emits nothing at all.
+        StmtKind::ImplBlock { struct_name, methods }
+        | StmtKind::ImplTraitFor { struct_name, methods, .. } => {
+            emit_impl_methods(struct_name, methods, ctx, out, indent);
         }
+        StmtKind::TraitDef { .. } => {}
         // Resolved (spliced away) before transpile ever runs — see
         // `StmtKind::Import`'s doc comment in ast.rs.
         StmtKind::Import { .. } => {}
@@ -2017,6 +2153,7 @@ fn emit_fn(
     for (k, v) in &parent.methods {
         inner_ctx.methods.insert(k.clone(), v.clone());
     }
+    inner_ctx.method_return_structs = parent.method_return_structs.clone();
     inner_ctx.enums = parent.enums.clone();
     inner_ctx.mutating_methods = parent.mutating_methods.clone();
     inner_ctx.self_is_ref = self_is_ref;
@@ -2155,6 +2292,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 name.clone()
             }
         }
+        Expr::Unary { op, expr } if operator_overload(expr, op.operator_method(), ctx).is_some() => {
+            let (struct_name, method) = operator_overload(expr, op.operator_method(), ctx)
+                .expect("just checked");
+            emit_method_call(&struct_name, method, expr, &[], ctx, expected.as_deref())
+        }
         Expr::Unary { op, expr } => {
             match op {
                 // A concrete numeric `expected` (e.g. `return -x` inside an
@@ -2169,8 +2311,32 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     }
                     _ => format!("-{}", emit_expr(expr, ctx)),
                 },
-                UnOp::Not => format!("!({})", emit_bool_expr(expr, ctx)),
+                UnOp::Not => {
+                    let rendered = format!("!({})", emit_bool_expr(expr, ctx));
+                    if expected.as_deref() == Some("bool") {
+                        rendered
+                    } else {
+                        format!("DynamicValue::Bool({rendered})")
+                    }
+                }
             }
+        }
+        // An arithmetic operator whose left operand is a struct that
+        // overloads it becomes an ordinary static method call —
+        // `a + b` emits exactly what `a.__add__(b)` would.
+        Expr::Binary { lhs, op, rhs }
+            if operator_overload(lhs, op.operator_method(), ctx).is_some() =>
+        {
+            let (struct_name, method) = operator_overload(lhs, op.operator_method(), ctx)
+                .expect("just checked");
+            emit_method_call(
+                &struct_name,
+                method,
+                lhs,
+                std::slice::from_ref(rhs.as_ref()),
+                ctx,
+                expected.as_deref(),
+            )
         }
         Expr::Binary { lhs, op, rhs } if matches!(op, BinOp::And | BinOp::Or) => {
             // Short-circuit for real: emit native Rust &&/|| directly over
@@ -2180,7 +2346,12 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             let l = emit_bool_expr(lhs, ctx);
             let r = emit_bool_expr(rhs, ctx);
             let op_str = if *op == BinOp::And { "&&" } else { "||" };
-            format!("({l} {op_str} {r})")
+            let rendered = format!("({l} {op_str} {r})");
+            if expected.as_deref() == Some("bool") {
+                rendered
+            } else {
+                format!("DynamicValue::Bool({rendered})")
+            }
         }
         // `String + String` doesn't compile in Rust — only `String + &str`
         // does (`impl Add<&str> for String`) — so a native `String`-typed
@@ -2222,7 +2393,19 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             // change precedence (`(a + b) * c` must not become `a + b * c`).
             // Redundant outermost parens are stripped at statement level
             // instead, where no parent can be affected — see `strip_outer_parens`.
-            format!("({l} {op_str} {r})")
+            let rendered = format!("({l} {op_str} {r})");
+            // A comparison yields a native `bool`. Anywhere a value is
+            // wanted (a `let`, a `return`, a call argument) it has to be a
+            // `DynamicValue`, so wrap it unless the caller asked for `bool`.
+            let is_comparison = matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+            );
+            if is_comparison && expected.as_deref() != Some("bool") {
+                format!("DynamicValue::Bool({rendered})")
+            } else {
+                rendered
+            }
         }
         Expr::Call { callee, args } => {
             // For a direct call `f(...)`, resolve `f`'s bare name rather
@@ -2280,7 +2463,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     let m = emit_expr_typed(&args[1], ctx, Some("String".into()));
                     m
                 } else {
-                    "\"assert\"".to_string().into()
+                    "\"assert\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
             } else if is_cli_builtin(&callee_str) && !ctx.funcs.contains_key(&callee_str) && !callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
@@ -2446,6 +2629,7 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     let mut inner_ctx = Ctx::new();
     inner_ctx.funcs = ctx.funcs.clone();
     inner_ctx.methods = ctx.methods.clone();
+    inner_ctx.method_return_structs = ctx.method_return_structs.clone();
     inner_ctx.enums = ctx.enums.clone();
     inner_ctx.mutating_methods = ctx.mutating_methods.clone();
     for name in &free {
@@ -2553,6 +2737,7 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
         arm_ctx.var_struct_types = ctx.var_struct_types.clone();
         arm_ctx.funcs = ctx.funcs.clone();
         arm_ctx.methods = ctx.methods.clone();
+        arm_ctx.method_return_structs = ctx.method_return_structs.clone();
         arm_ctx.enums = ctx.enums.clone();
         arm_ctx.mutable_captures = ctx.mutable_captures.clone();
         arm_ctx.assigned = ctx.assigned.clone();
@@ -2626,7 +2811,7 @@ fn is_bool_producing(expr: &Expr) -> bool {
 /// treated as a `DynamicValue` and unwrapped via `is_truthy()`.
 fn emit_bool_expr(expr: &Expr, ctx: &Ctx) -> String {
     if is_bool_producing(expr) {
-        emit_expr(expr, ctx)
+        emit_expr_typed(expr, ctx, Some("bool".into()))
     } else {
         format!(
             "({}).is_truthy()",

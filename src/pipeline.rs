@@ -32,10 +32,12 @@ fn check_program(program: &[Stmt]) -> Result<(), String> {
                 | StmtKind::StructDef(_)
                 | StmtKind::EnumDef { .. }
                 | StmtKind::ImplBlock { .. }
+                | StmtKind::TraitDef { .. }
+                | StmtKind::ImplTraitFor { .. }
                 | StmtKind::Import { .. }
         ) {
             return Err(format!(
-                "type error: statements aren't allowed at the top level — only fn/struct/enum/impl/import \
+                "type error: statements aren't allowed at the top level — only fn/struct/enum/trait/impl/import \
                  declarations are; put code inside `fn main() {{ ... }}` at line {}, col {}",
                 stmt.span.line, stmt.span.col
             ));
@@ -68,7 +70,12 @@ fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
 /// Full front end: tokenize -> parse -> typecheck -> transpile. Used by
 /// `oxidized build`/`run` and by the e2e tests.
 pub fn compile(source: &str) -> Result<String, String> {
-    let program = parse_and_check(source)?;
+    let mut program = parse_and_check(source)?;
+    // Compile-time evaluation runs between typecheck and codegen: the AST
+    // is known-good by then, and every call it folds away is one the
+    // transpiler never has to emit. A call it can't evaluate is left
+    // untouched to run at runtime — see `consteval::fold`.
+    crate::consteval::fold(&mut program);
     Ok(transpile(&program))
 }
 
@@ -90,6 +97,7 @@ fn top_level_name(stmt: &Stmt) -> Option<&str> {
         StmtKind::Fn(fd) => Some(fd.name.as_str()),
         StmtKind::StructDef(sd) => Some(sd.name.as_str()),
         StmtKind::EnumDef { name, .. } => Some(name.as_str()),
+        StmtKind::TraitDef { name, .. } => Some(name.as_str()),
         _ => None,
     }
 }
@@ -201,8 +209,10 @@ fn qualify_name(name: &mut String, alias: &str, names: &HashSet<String>) {
 }
 
 fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
-    let TypeAnn::Name(n) = ty;
-    qualify_name(n, alias, names);
+    match ty {
+        TypeAnn::Name(n) => qualify_name(n, alias, names),
+        TypeAnn::Boxed(inner) => qualify_type_ann(inner, alias, names),
+    }
 }
 
 fn qualify_fn(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
@@ -322,6 +332,19 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
                 qualify_fn(fd, alias, names);
             }
         }
+        StmtKind::TraitDef { name, methods } => {
+            qualify_name(name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
+        StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
+            qualify_name(trait_name, alias, names);
+            qualify_name(struct_name, alias, names);
+            for fd in methods {
+                qualify_fn(fd, alias, names);
+            }
+        }
         StmtKind::FieldAssign { value, .. } => {
             qualify_expr(value, alias, names);
         }
@@ -337,8 +360,9 @@ pub fn compile_file(path: &Path) -> Result<String, String> {
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
-    let program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
     check_program(&program)?;
+    crate::consteval::fold(&mut program);
     Ok(transpile(&program))
 }
 

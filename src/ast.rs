@@ -23,6 +23,48 @@ pub enum TypeAnn {
     // Stored as the user wrote it (e.g. "i32", "String"); the
     // transpiler maps common names to Rust types in a separate step.
     Name(String),
+    /// `Box<T>` — a deliberately *indirect* reference to `T`. This is the
+    /// only generic type constructor in v1, and it exists for one reason:
+    /// a struct field whose type refers (directly or through other structs)
+    /// back to the struct being declared is an infinitely large type, and
+    /// `Box` is how the declaration says "this field is a pointer to a `T`,
+    /// not a `T` inline" — see `typecheck::check_struct_types`, which
+    /// rejects such a cycle unless some edge along it is boxed.
+    ///
+    /// It has no effect on generated code: every oxidized struct value is a
+    /// `DynamicValue::Struct` whose fields already live behind a heap
+    /// `Vec`, so the generated Rust is finite-sized with or without it (see
+    /// `transpiler::rust_type_for`).
+    Boxed(Box<TypeAnn>),
+}
+
+impl TypeAnn {
+    /// The type name this annotation ultimately refers to, looking through
+    /// any `Box<...>` layers — e.g. `"Node"` for both `Node` and
+    /// `Box<Box<Node>>`.
+    pub fn base_name(&self) -> &str {
+        match self {
+            TypeAnn::Name(n) => n,
+            TypeAnn::Boxed(inner) => inner.base_name(),
+        }
+    }
+
+    /// Whether this annotation puts a pointer between the declaring type
+    /// and `base_name` — i.e. whether it breaks a size cycle.
+    pub fn is_indirect(&self) -> bool {
+        matches!(self, TypeAnn::Boxed(_))
+    }
+}
+
+impl std::fmt::Display for TypeAnn {
+    /// Renders the annotation as the user would write it — used in
+    /// diagnostics that quote a declared type.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeAnn::Name(n) => write!(f, "{n}"),
+            TypeAnn::Boxed(inner) => write!(f, "Box<{inner}>"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +198,80 @@ pub enum UnOp {
     Not,
 }
 
+/// Every overloadable operator method, paired with the exact number of
+/// parameters its declaration must have (`self` included): the binary ones
+/// take `self` plus the right-hand operand, `__neg__` takes just `self`.
+/// Only arithmetic operators are overloadable — comparison and logical
+/// operators keep their built-in meaning for every value, so that `==`,
+/// `<` and `&&` can't be made to lie.
+pub const OPERATOR_METHODS: &[(&str, usize)] = &[
+    ("__add__", 2),
+    ("__sub__", 2),
+    ("__mul__", 2),
+    ("__div__", 2),
+    ("__neg__", 1),
+];
+
+impl BinOp {
+    /// The method a struct defines to overload this operator, or `None`
+    /// when the operator isn't overloadable — see `OPERATOR_METHODS`.
+    pub fn operator_method(&self) -> Option<&'static str> {
+        match self {
+            BinOp::Add => Some("__add__"),
+            BinOp::Sub => Some("__sub__"),
+            BinOp::Mul => Some("__mul__"),
+            BinOp::Div => Some("__div__"),
+            BinOp::Mod
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::Le
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => None,
+        }
+    }
+
+    /// How this operator is written in source, for diagnostics.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Gt => ">",
+            BinOp::Le => "<=",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+impl UnOp {
+    /// The method a struct defines to overload this operator — only unary
+    /// minus is overloadable (`!` is defined for every value by
+    /// truthiness).
+    pub fn operator_method(&self) -> Option<&'static str> {
+        match self {
+            UnOp::Neg => Some("__neg__"),
+            UnOp::Not => None,
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+        }
+    }
+}
+
 /// `struct Name { field: Type, ... }`, or `struct Name<T, ...> { ... }` —
 /// `type_params` is empty for a non-generic struct. The transpiler doesn't
 /// need this to emit a construction expression (which names its own fields
@@ -191,6 +307,15 @@ pub struct FunctionDef {
     /// never transpiled: a call emits a plain Rust call to that name, so
     /// the host crate must provide a matching `fn` (see `emit_native_def`).
     pub is_native: bool,
+    /// `const fn name(...)` — the function is restricted to a pure,
+    /// side-effect-free subset (see `consteval`) so the compiler may
+    /// evaluate a call to it with literal arguments and replace that call
+    /// with the resulting literal. It stays an ordinary function in the
+    /// generated Rust: the folding is an optimization, and any call the
+    /// compiler can't evaluate (a non-literal argument, an overflow, a loop
+    /// that outruns the evaluator's budget) is simply left to run at
+    /// runtime.
+    pub is_const: bool,
 }
 
 /// A statement paired with the source location it starts at — see `Span`.
@@ -250,6 +375,28 @@ pub enum StmtKind {
     /// only (see `Expr::MethodCall`); each method transpiles to a free
     /// function named `{StructName}_{method}`.
     ImplBlock {
+        struct_name: String,
+        methods: Vec<FunctionDef>,
+    },
+    /// `trait TraitName { fn method(self, ...) -> RetTy ... }` — a contract
+    /// a struct can implement. Every method is a bodyless *signature*: its
+    /// `FunctionDef::body` is always empty (the parser rejects a `{` there),
+    /// since there are no default implementations in v1. Purely a
+    /// checker-level declaration — it emits no code (see
+    /// `transpiler::emit_stmt`).
+    TraitDef {
+        name: String,
+        methods: Vec<FunctionDef>,
+    },
+    /// `impl TraitName for StructName { ... }` — binds a trait's methods to
+    /// a concrete struct. Dispatch is static, exactly as for `ImplBlock`:
+    /// the methods join the struct's one flat method table and transpile to
+    /// `{StructName}_{method}` free functions, so there's no vtable and no
+    /// `TraitName`-typed value. `typecheck::check_trait_impl` enforces that
+    /// the block defines every method the trait declares, with a matching
+    /// signature, and nothing else.
+    ImplTraitFor {
+        trait_name: String,
         struct_name: String,
         methods: Vec<FunctionDef>,
     },

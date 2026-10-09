@@ -37,7 +37,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Fix parsing of `-5.0` — currently likely fails as a grammar edge case
 - **Why:** Common literal form, easy test case
 - **Implementation:** Test case first, then fix parser or transpiler's unary minus + float handling
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ### 2. Typecheck error spans (PRIORITY)
 - **Effort:** 1 hour
@@ -46,7 +46,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Wire line/col information through to checker diagnostics so errors report *where* they are
 - **Why:** Unblocks better error messages everywhere; lexer/parser already compute positions
 - **Implementation:** Add `span` field to diagnostic struct, thread through checker, format in output
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Unlocks:** Phase 2 item #3 (Better error messages)
 
 ### 3. Transpiler output quality
@@ -55,7 +55,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Remove unnecessary parentheses, reduce defensive cloning in generated Rust
 - **Why:** Every generated file has 3+ rustc warnings; improves readability without changing semantics
 - **Implementation:** Search `src/transpiler.rs` for paren/clone generation patterns, apply targeted rewrites
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Notes:** This is cosmetic but real — current output is functionally correct but syntactically noisy
 
 ### 4. WASM CLI args + stdin
@@ -64,7 +64,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Add `args()` and `read_line()` builtins for WebAssembly programs under Node WASI
 - **Why:** Makes WASM programs less of toys, more practically useful
 - **Implementation:** Add builtins to transpiler runtime header, test under Node with WASI
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** WASM support (already implemented)
 
 ### 5. Benchmark suite
@@ -73,7 +73,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Harness for measuring transpile speed, binary size, runtime performance
 - **Why:** Establish baseline, catch regressions, inform optimization priorities
 - **Implementation:** Write representative `.ox` programs, measure via `time` and `size`, track in CI
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ### 6. Fuzz testing
 - **Effort:** 1-2 hours (initial), ongoing
@@ -81,7 +81,7 @@ These are pure plumbing exercises with zero architectural risk.
 - **What:** Use cargo-fuzz to find crashes on random lexer/parser/transpiler input
 - **Why:** Robustness; catch edge cases before they become real bugs
 - **Implementation:** Target lexer, parser, and transpiler with fuzzer, add to CI
-- **Status:** Not started
+- **Status:** ✅ Done
 
 ---
 
@@ -100,7 +100,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Lexer: recognize `{}` inside strings as special
   - Parser: build expression tree inside braces
   - Transpiler: generate Rust string concatenation
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard; works standalone
 - **Unlocks:** Sets foundation for template-like string work
 
@@ -115,7 +115,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Typecheck: validate tuple construction and destructuring
   - Transpiler: emit Rust tuples
   - Patterns: extend match to destructure tuples
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Pattern matching (already exists for enums, reuse)
 - **Notes:** Good foundation feature; enables cleaner multi-value returns
 
@@ -129,7 +129,7 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
   - Add source context (show the line, underline the problem)
   - Write suggestions for common mistakes (e.g., "did you mean X?")
   - Use spans from Phase 1 item #2
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Typecheck error spans (Phase 1 #2)
 - **Examples:**
   - Instead of: `type mismatch: 'x' is annotated 'i32' but assigned String`
@@ -153,9 +153,25 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Cycle detection (reject infinite recursion like `struct A { b: B } struct B { a: A }`)
   - Handle Rust size/alignment implications (may need `Box` for indirection)
   - Transpiler: generate appropriate Rust types
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Struct system (already in place)
-- **Complexity notes:** Subtle interaction with transpiler output; needs careful handling
+- **Design decisions (as built):**
+  - Indirection is explicit: `Box<T>` (a new `TypeAnn::Boxed`) is the only
+    generic type constructor, legal anywhere a type annotation is, so
+    `struct Node { val: Int, next: Box<Node> }` is the shape that works.
+  - Two-pass resolution: pass one collects every declared struct/enum/trait
+    name, pass two resolves each field's annotation against it — so a field
+    may name a struct declared later in the file, or its own struct. An
+    unresolvable field type is now an error instead of silently dynamic.
+  - Cycle detection follows Rust's rule: a struct that contains itself *by
+    value* (`next: Node`, or the mutual `A { b: B } / B { a: A }`) is
+    rejected, naming the cycle (`A -> B -> A`); a `Box<...>` edge breaks it.
+    Each cycle is reported once.
+  - Codegen needs no actual Rust `Box`: a struct value is a
+    `DynamicValue::Struct` whose fields already live behind a heap `Vec`, so
+    the generated type is finite-sized either way and `Box<T>` maps to
+    `DynamicValue`. The marker is what makes the *declaration* checkable.
+  - `None` terminates a chain and `x != None` tests for the end.
 
 ### 2. Operator overloading
 - **Effort:** 3-4 hours
@@ -167,9 +183,26 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Checker: validate operator arity/types
   - Transpiler: route `a + b` to `a.__add__(b)` when `a` has that method
   - Precedence/associativity: inherit from operator, not method
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Method system (already exists)
-- **Design notes:** What operators are overloadable? All? Just arithmetic?
+- **Design decisions (as built):**
+  - **Arithmetic only:** `__add__`, `__sub__`, `__mul__`, `__div__` (binary,
+    `self` + one operand) and `__neg__` (unary, `self` only). `==`, `<`,
+    `&&`, `%` and the rest keep their built-in meaning for every value, so
+    comparison can't be made to lie.
+  - Dispatch is on the **left operand** and fully static: `a + b` emits
+    exactly what `a.__add__(b)` does, so overloaded operators cost nothing
+    over a method call, and an operator method stays callable by name.
+  - Precedence and associativity come from the operator, unchanged — the
+    parser never sees the overload.
+  - Chains work (`a + b + c`): a method's declared struct return type is
+    now tracked, so the inner result's type is known to the outer operator.
+    This also makes ordinary method chains (`p.twice().twice().x`) resolve.
+  - Checker validates both ends: an operator method's declaration must have
+    the exact parameter count, the left operand's struct must actually
+    define the operator, the right operand must fit the declared parameter
+    type, and a struct on the right of a known primitive is rejected rather
+    than left to panic at runtime.
 
 ### 3. Const evaluation
 - **Effort:** 4-6 hours
@@ -181,12 +214,32 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Separate evaluator that runs at compile time
   - Fold results into AST (compile-time values become literals)
   - Restrict side effects (no I/O, limited builtins)
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard, but interacts with type system
-- **Design notes:** 
-  - Decide Rust-like restrictions (what can/can't be in const fns?)
-  - When to evaluate? All calls, or marked `const` calls?
-  - Error handling: what if const evaluation fails?
+- **Design decisions (as built):**
+  - Syntax: `const fn name(...) { ... }` — `const` is only a prefix on a
+    top-level `fn`. There are no `const` *variables*, and the language has
+    no globals at all, so "no mutable globals" holds by construction; a
+    const fn additionally can't read any name it didn't declare.
+  - The const subset: parameters and locals, arithmetic/comparison/logical
+    operators, `if`, `while`, `break`/`continue`, `return`, scalar casts,
+    and calls to other `const fn`s. Calling a non-const function is
+    rejected, which is what rules out every builtin and with it all I/O.
+    Violations are reported at the *declaration* (`consteval::violations`,
+    called from the checker), not silently ignored.
+  - When: every call whose arguments are **all literals** is evaluated,
+    bottom-up, so nested calls collapse in one pass. A call with a runtime
+    argument is left alone and runs as before.
+  - Failure always falls back to runtime, never errors: an overflow, a
+    division by zero, a 2M-step budget overrun (a non-terminating const fn
+    costs ~0.25s and then gives up), or a depth-128 recursion overrun just
+    leaves the call in the AST.
+  - Semantics are pinned to the runtime's: same-kind operands only
+    (mixed `Int`/`Float` arithmetic panics at runtime, so it isn't folded),
+    `checked_*` arithmetic, the runtime's 1e-9 float equality and its
+    `is_truthy` rule. Folding may move work earlier, never change a result.
+  - A `const fn` is still an ordinary function in the generated Rust, so
+    it stays callable at runtime.
 
 ### 4. Traits / Interfaces
 - **Effort:** 6-8 hours
@@ -199,13 +252,25 @@ These require architectural decisions and system-level thinking. Safer after Pha
   - Typecheck: enforce trait method signatures
   - Transpiler: static or dynamic dispatch? (decide based on design)
   - Pattern: struct method dispatch already exists; extend it
-- **Status:** Not started
+- **Status:** ✅ Done
 - **Depends on:** Nothing hard, but big change to type system
-- **Design notes:**
-  - Static dispatch only (like current methods) or dynamic (vtables)?
-  - Trait bounds on generics? (e.g., `fn foo<T: Printable>(x: T)`)
-  - Default implementations?
-  - Multiple trait implementation per type?
+- **Design decisions (as built):**
+  - **Static dispatch only** — a trait impl's methods join the struct's one
+    flat method table and transpile to `{Struct}_{method}` free functions,
+    exactly like inherent methods. No vtables, and no trait-typed values:
+    a method call still needs a receiver whose struct type is statically
+    known, so a trait name can't be used as an "any Shape" parameter type.
+  - **No trait bounds on generics** — out of scope; generics stay the
+    existing lenient consistency check.
+  - **No default implementations** — a trait method is a bodyless
+    signature; a `{` after one is a parse error.
+  - **Multiple traits per struct: yes**, and they can coexist with an
+    inherent `impl Struct` block. Two definitions of the same method name
+    for one struct (in any combination of blocks) are rejected, since both
+    would emit the same Rust function.
+  - Checker enforces: trait/struct both declared, every declared method
+    implemented with a matching signature, no extra methods in the impl
+    block, no duplicate `impl T for S`.
 
 ---
 
@@ -280,6 +345,8 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 - **Parser:** `src/parser.rs` — grammar, AST building
 - **AST:** `src/ast.rs` — type definitions
 - **Typecheck:** `src/typecheck.rs` — static analysis
+- **Const eval:** `src/consteval.rs` — the `const fn` subset rules and the
+  compile-time evaluator that folds const calls into literals
 - **Transpiler:** `src/transpiler.rs` — Rust codegen
 - **Pipeline:** `src/pipeline.rs` — orchestration
 - **Tests:** `tests/integration_new_tests.rs` — end-to-end tests
@@ -310,8 +377,15 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 - `rustc` generates warnings about generated code style (harmless, not errors)
 
 ### Design Unknowns
-- For Opus items: semantics of const evaluation, trait dispatch strategy, operator overloading syntax
-- These should be designed *before* implementation to avoid rework
+- Resolved for every Phase 3 item — see each item's "Design decisions (as
+  built)" above: static-only trait dispatch, `Box<T>` as explicit struct
+  indirection, `__add__`-style arithmetic-only operator methods dispatched
+  on the left operand, and literal-argument-only const folding that falls
+  back to runtime on any failure.
+- Still open (deliberately out of scope): dynamic dispatch / trait objects,
+  trait bounds on generics, default trait method implementations,
+  overloadable comparison operators, and const folding through
+  non-literal-but-known values.
 
 ---
 
