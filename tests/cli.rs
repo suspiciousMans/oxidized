@@ -232,3 +232,41 @@ fn cli_lex_errors_are_located_with_an_excerpt() {
     assert!(err.contains("2 |     print(\"unterminated)"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn cli_run_forwards_program_arguments_to_args() {
+    let dir = std::env::temp_dir().join(format!("ox_cli_args_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("argv.ox");
+    std::fs::write(&file, "fn main() {\n    let a = args()\n    print(len(a))\n    print(a[1])\n    print(a[2])\n}\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .args(["run", file.to_str().unwrap(), "one", "two"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3\none\ntwo", "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cli_read_line_returns_none_at_end_of_input() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("ox_cli_stdin_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("lines.ox");
+    std::fs::write(
+        &file,
+        "fn main() {\n    let l = read_line()\n    while l != None {\n        print(\"got [{l}]\")\n        l = read_line()\n    }\n    print(\"done\")\n}\n",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .args(["run", file.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a\n\nb\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "got [a]\ngot []\ngot [b]\ndone", "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).ok();
+}

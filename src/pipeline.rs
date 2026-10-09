@@ -420,6 +420,7 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
         .env("NODE_NO_WARNINGS", "1")
         .arg(&runner_path)
         .arg(wasm_path)
+        .args(program_args())
         .status()
 }
 
@@ -427,7 +428,20 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
 /// output live, and forwards its exit status. The primary way to execute a
 /// compiled program — used by `oxidized run`.
 pub fn run_streaming(bin_path: &Path) -> io::Result<ExitStatus> {
-    Command::new(bin_path).status()
+    Command::new(bin_path).args(program_args()).status()
+}
+
+static PROGRAM_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Sets the command-line arguments handed to the program `oxidized run`
+/// executes (what `args()` returns after the program name). Call once,
+/// before running; later calls are ignored.
+pub fn set_program_args(args: Vec<String>) {
+    let _ = PROGRAM_ARGS.set(args);
+}
+
+fn program_args() -> &'static [String] {
+    PROGRAM_ARGS.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
 /// Runs `bin_path`, capturing stdout/stderr instead of streaming them —

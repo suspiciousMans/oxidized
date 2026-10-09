@@ -26,7 +26,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  oxidized <file.ox> [-o <output.rs>]        (implicit `build`)");
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
-    eprintln!("  oxidized run <file.ox>                      compile and execute");
+    eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
     eprintln!("  oxidized check <file.ox>                    typecheck only");
     eprintln!();
     eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
@@ -165,6 +165,9 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     }
     let input = &args[0];
+    // Everything after the file (optionally after a `--`) goes to the program.
+    let rest = &args[1..];
+    pipeline::set_program_args(rest.strip_prefix(&["--".to_string()]).unwrap_or(rest).to_vec());
     let work_dir = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
     let stdin_source = (input == "-").then(|| read_source(input));
     let result = match (input.as_str(), wasm) {

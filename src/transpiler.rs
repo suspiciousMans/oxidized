@@ -446,7 +446,10 @@ pub fn __ox_read_line() -> DynamicValue {
     let stdin = std::io::stdin();
     let mut line = String::new();
     match stdin.lock().read_line(&mut line) {
-        Ok(_) => DynamicValue::Str(line.trim_end().to_string()),
+        // 0 bytes read means end of input: `None`, so a program can tell it
+        // apart from an empty line (`""`) and stop looping.
+        Ok(0) => DynamicValue::None,
+        Ok(_) => DynamicValue::Str(line.trim_end_matches(['\n', '\r']).to_string()),
         Err(e) => panic!("type error: read_line() failed: {}", e),
     }
 }
