@@ -13,11 +13,16 @@ pub struct Parser<'a> {
     /// when constructed via `new_with_positions`. When absent, error
     /// messages are identical to today's (no location suffix).
     positions: Option<&'a [(usize, usize)]>,
+    /// Statements a single source statement expanded into beyond the one
+    /// `parse_stmt` returned (a destructuring `let (a, b) = ...` becomes a
+    /// temporary plus one `let` per name); the statement-list loops drain it.
+    pending: Vec<Stmt>,
+    tuple_temps: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: None };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: None, pending: Vec::new(), tuple_temps: 0 };
         p.advance();
         p
     }
@@ -25,7 +30,7 @@ impl<'a> Parser<'a> {
     /// Like `new`, but threads per-token source locations (from
     /// `lexer::tokenize_with_spans`) into parse-error messages.
     pub fn new_with_positions(tokens: &'a [Token], positions: &'a [(usize, usize)]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions) };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions), pending: Vec::new(), tuple_temps: 0 };
         p.advance();
         p
     }
@@ -69,6 +74,7 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         while self.current != Some(&Token::Eof) {
             stmts.push(self.parse_stmt()?);
+            stmts.append(&mut self.pending);
         }
         Ok(stmts)
     }
@@ -105,8 +111,100 @@ impl<'a> Parser<'a> {
     /// explicitly indirect one (see `TypeAnn::Boxed`). `what` names the
     /// grammar position for the error message, e.g. `"type name in
     /// parameter"`.
+    /// `let (a, b) = expr` — evaluates `expr` once into a temporary, checks it
+    /// is a tuple of the right size, then binds each name by indexing:
+    ///
+    /// ```text
+    /// let __tup0 = expr
+    /// __ox_tuple_arity(__tup0, 2)
+    /// let a = __tup0[0]
+    /// let b = __tup0[1]
+    /// ```
+    ///
+    /// Nested patterns (`let ((a, b), c) = ...`) index through the nesting;
+    /// `_` skips an element.
+    fn parse_let_destructure(&mut self, err_idx: usize) -> Result<StmtKind, String> {
+        let pattern = self.parse_pattern()?;
+        let ty = if self.peek() == Some(&Token::Colon) {
+            self.bump();
+            Some(self.parse_type_ann("type name after `:`")?)
+        } else {
+            None
+        };
+        self.expect(Token::Assign)?;
+        let value = self.parse_expr()?;
+        let span = self.span_at(err_idx);
+        if let (Pattern::Tuple(ps), Expr::Tuple(items)) = (&pattern, &value) {
+            if ps.len() != items.len() {
+                return Err(format!(
+                    "tuple pattern has {} element(s) but the value has {}{}",
+                    ps.len(),
+                    items.len(),
+                    self.loc_at(err_idx)
+                ));
+            }
+        }
+        let temp = format!("__tup{}", self.tuple_temps);
+        self.tuple_temps += 1;
+        let mut rest = Vec::new();
+        self.destructure(&pattern, Expr::Ident(temp.clone()), span, err_idx, &mut rest)?;
+        self.pending.extend(rest);
+        Ok(StmtKind::Let { name: temp, ty, value })
+    }
+
+    /// Emits the statements binding `pattern` against the value of `source`.
+    fn destructure(&self, pattern: &Pattern, source: Expr, span: Span, err_idx: usize, out: &mut Vec<Stmt>) -> Result<(), String> {
+        match pattern {
+            Pattern::Wildcard => {}
+            Pattern::Binding(name) => out.push(Stmt {
+                kind: StmtKind::Let { name: name.clone(), ty: None, value: source },
+                span,
+            }),
+            Pattern::Tuple(items) => {
+                out.push(Stmt {
+                    kind: StmtKind::ExprStmt(Expr::Call {
+                        callee: Box::new(Expr::Ident("__ox_tuple_arity".into())),
+                        args: vec![source.clone(), Expr::Literal(Literal::Int(items.len() as i64))],
+                    }),
+                    span,
+                });
+                for (i, p) in items.iter().enumerate() {
+                    let elem = Expr::Index {
+                        target: Box::new(source.clone()),
+                        index: Box::new(Expr::Literal(Literal::Int(i as i64))),
+                    };
+                    self.destructure(p, elem, span, err_idx, out)?;
+                }
+            }
+            Pattern::Literal(_) | Pattern::EnumVariant { .. } => {
+                return Err(format!(
+                    "a `let` pattern can only contain names, `_` and nested tuples{}",
+                    self.loc_at(err_idx)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
         let err_idx = self.pos.saturating_sub(1);
+        if self.peek() == Some(&Token::LParen) {
+            self.bump();
+            let mut items = Vec::new();
+            loop {
+                items.push(self.parse_type_ann("a type inside a tuple type")?);
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+            return Ok(TypeAnn::Tuple(items));
+        }
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
@@ -187,6 +285,9 @@ impl<'a> Parser<'a> {
     fn parse_let(&mut self) -> Result<StmtKind, String> {
         self.bump();
         let err_idx = self.pos.saturating_sub(1);
+        if self.peek() == Some(&Token::LParen) {
+            return self.parse_let_destructure(err_idx);
+        }
         let name = match self.bump() {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected identifier after `let`, found {:?}{}", other, self.loc_at(err_idx))),
@@ -621,6 +722,7 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         while self.peek() != Some(&Token::RBrace) {
             stmts.push(self.parse_stmt()?);
+            stmts.append(&mut self.pending);
         }
         self.expect(Token::RBrace)?;
         Ok(stmts)
@@ -787,6 +889,15 @@ impl<'a> Parser<'a> {
             } else if self.peek() == Some(&Token::Dot) {
                 self.bump();
                 let err_idx = self.pos.saturating_sub(1);
+                // `t.0` — positional tuple access, the same as `t[0]`.
+                if let Some(&Token::Int(n)) = self.peek() {
+                    self.bump();
+                    expr = Expr::Index {
+                        target: Box::new(expr),
+                        index: Box::new(Expr::Literal(Literal::Int(n))),
+                    };
+                    continue;
+                }
                 let field = match self.bump() {
                     Token::Ident(name) => name.clone(),
                     other => return Err(format!("expected field name after `.`, found {:?}{}", other, self.loc_at(err_idx))),
@@ -915,6 +1026,24 @@ impl<'a> Parser<'a> {
             Token::True => Ok(Pattern::Literal(Literal::Bool(true))),
             Token::False => Ok(Pattern::Literal(Literal::Bool(false))),
             Token::Ident(name) if name == "_" => Ok(Pattern::Wildcard),
+            Token::LParen => {
+                let mut items = Vec::new();
+                if self.peek() != Some(&Token::RParen) {
+                    loop {
+                        items.push(self.parse_pattern()?);
+                        if self.peek() == Some(&Token::Comma) {
+                            self.bump();
+                            if self.peek() == Some(&Token::RParen) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Token::RParen)?;
+                Ok(Pattern::Tuple(items))
+            }
             Token::Ident(name) => {
                 let mut variant = name.clone();
                 if self.peek() == Some(&Token::ColonColon) {
@@ -1177,9 +1306,23 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::LParen => {
-                let expr = self.parse_expr()?;
+                let first = self.parse_expr()?;
+                if self.peek() != Some(&Token::Comma) {
+                    self.expect(Token::RParen)?;
+                    return Ok(first);
+                }
+                // `(a, b, ...)` — a tuple. A trailing comma is allowed, and
+                // is how a one-element tuple is written: `(a,)`.
+                let mut items = vec![first];
+                while self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
+                    items.push(self.parse_expr()?);
+                }
                 self.expect(Token::RParen)?;
-                Ok(expr)
+                Ok(Expr::Tuple(items))
             }
             Token::LBracket => {
                 let mut items = Vec::new();

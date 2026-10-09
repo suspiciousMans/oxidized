@@ -2125,3 +2125,110 @@ fn ordering_an_int_against_a_range_is_a_type_error() {
     let err = pipeline::compile("fn main() { let a: Int = 1; print(a < 1..3) }").expect_err("rejected");
     assert!(format!("{err:?}").contains("cannot order"), "got: {err:?}");
 }
+
+// ===========================
+// String interpolation and tuples (roadmap phase 2)
+// ===========================
+
+#[test]
+fn e2e_string_interpolation() {
+    let src = r#"
+struct P { x: Int }
+fn f(n: Int) -> Int { return n * 2 }
+fn main() {
+    let name = "bob"
+    let n = 3
+    let p = P(x: 4)
+    let xs = [1, 2, 3]
+    print("hello {name}, n+1={n + 1}")
+    print("p.x={p.x} f={f(3)} len={len(xs)} first={xs[0]}")
+    print("{n}{n}")
+    print("literal {{braces}} and {} stay")
+    print("{n > 2}")
+}
+"#;
+    let rs = run_oxidized(src, "interpolation.ox");
+    let bin = rustc(&rs);
+    assert_eq!(
+        run_bin(&bin),
+        "hello bob, n+1=4\np.x=4 f=6 len=3 first=1\n33\nliteral {braces} and {} stay\ntrue"
+    );
+}
+
+#[test]
+fn bad_string_interpolation_is_a_parse_error() {
+    for (src, want) in [
+        ("fn main() { print(\"oops {a\") }", "unclosed `{`"),
+        ("fn main() { print(\"bad {1 +}\") }", "bad string interpolation"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: {err:?}");
+    }
+}
+
+#[test]
+fn e2e_tuples_construct_index_destructure_and_match() {
+    let src = r#"
+fn pair() -> (Int, String) { return (1, "a") }
+fn swap(p: (Int, Int)) -> (Int, Int) {
+    let (a, b) = p
+    return (b, a)
+}
+fn main() {
+    let p = pair()
+    print(p)
+    print(p.0)
+    print(p[1])
+    let n = ((1, 2), 3)
+    print(n.0.1)
+    let ((a, b), c) = n
+    print(a + b + c)
+    let (_, z) = swap((5, 6))
+    print(z)
+    print((7,))
+    print((1, 2) == (1, 2))
+    let r = match (2, 3) { (0, _) => "zero", (x, y) => "{x}-{y}" }
+    print(r)
+}
+"#;
+    let rs = run_oxidized(src, "tuples.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "(1, a)\n1\na\n2\n6\n5\n(7,)\ntrue\n2-3");
+}
+
+#[test]
+fn malformed_tuples_are_rejected() {
+    for (src, want) in [
+        ("fn main() { let (a, b) = (1, 2, 3) }", "tuple pattern has 2 element(s) but the value has 3"),
+        ("fn main() { let t: (Int, Int) = (1, 2, 3) }", "2-element tuple type"),
+        ("fn main() { match (1, 2) { (1, 2, 3) => print(1), _ => print(2) } }", "tuple pattern has 3 element(s)"),
+        ("fn main() { let t = (1, 2); match t { (1, 2) => print(1), (a, b, c) => print(2) } }", "same size"),
+        ("fn main() { match (1, 2) { (a, a) => print(a) } }", "bound more than once"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn e2e_tuple_destructure_of_wrong_size_value_panics_at_runtime() {
+    let src = "fn f() -> (Int, Int, Int) { return (1, 2, 3) }\nfn main() { let (a, b) = f()\n print(a) }";
+    let rs = run_oxidized(src, "tuple_arity.ox");
+    let bin = rustc(&rs);
+    let out = pipeline::run_captured(&bin).expect("ran");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("expected a tuple of 2"));
+}
+
+#[test]
+fn e2e_new_examples_run() {
+    for (file, name, first) in [
+        ("examples/interpolation.ox", "ex_interp.ox", "hello world!"),
+        ("examples/tuples.ox", "ex_tuples.ox", "17 / 5 = 3 remainder 2"),
+    ] {
+        let src = fs::read_to_string(file).unwrap();
+        let rs = run_oxidized(&src, name);
+        let bin = rustc(&rs);
+        assert!(run_bin(&bin).starts_with(first), "{file}");
+    }
+}

@@ -725,6 +725,7 @@ fn register_trait_impls(stmts: &[Stmt], trait_impls: &mut HashMap<String, Vec<St
 
 const BUILTIN_FNS: &[&str] = &[
     "print",
+    "__ox_tuple_arity",
     "assert",
     "assert_expr",
     "range",
@@ -788,6 +789,15 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
     match &stmt.kind {
         StmtKind::Let { name, ty, value } => {
             check_expr(value, scope, errors, span);
+            if let (Some(crate::ast::TypeAnn::Tuple(want)), Expr::Tuple(have)) = (ty.as_ref(), value) {
+                if want.len() != have.len() {
+                    push_diag(errors, span, format!(
+                        "type mismatch: `{name}` is annotated with a {}-element tuple type but assigned a {}-element tuple",
+                        want.len(),
+                        have.len()
+                    ));
+                }
+            }
             let ann_ty = ty.as_ref().map(rust_type_for);
             if let Some(t) = &ann_ty {
                 let expected = category_from_type_name(t);
@@ -1222,7 +1232,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 }
             }
         }
-        Expr::List(items) => {
+        Expr::List(items) | Expr::Tuple(items) => {
             for i in items {
                 check_expr(i, scope, errors, span);
             }
@@ -1536,6 +1546,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             // variants were separately covered.
             let mut covered: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut has_catch_all = false;
+            let mut tuple_arity_seen: Option<usize> = None;
 
             for (pattern, body) in arms {
                 let mut arm_scope = Scope::new();
@@ -1561,6 +1572,36 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         arm_scope.vars.insert(name.clone(), None);
                     }
                     Pattern::Literal(_) => {}
+                    Pattern::Tuple(items) => {
+                        match tuple_arity_seen {
+                            Some(n) if n != items.len() => push_diag(errors, span, format!(
+                                "tuple patterns in one match must all have the same size, found {n} and {}",
+                                items.len()
+                            )),
+                            _ => tuple_arity_seen = Some(items.len()),
+                        }
+                        if let Expr::Tuple(values) = scrutinee.as_ref() {
+                            if values.len() != items.len() {
+                                push_diag(errors, span, format!(
+                                    "tuple pattern has {} element(s) but the matched tuple has {}",
+                                    items.len(),
+                                    values.len()
+                                ));
+                            }
+                        }
+                        let mut names = Vec::new();
+                        collect_pattern_names(pattern, &mut names);
+                        let mut seen = std::collections::HashSet::new();
+                        for n in &names {
+                            if !seen.insert(n.clone()) {
+                                push_diag(errors, span, format!("`{n}` is bound more than once in one pattern"));
+                            }
+                            arm_scope.vars.insert(n.clone(), None);
+                        }
+                        if pattern_is_irrefutable(pattern) {
+                            has_catch_all = true;
+                        }
+                    }
                     Pattern::EnumVariant { variant, bindings } => {
                         match declared_variants.and_then(|vs| vs.iter().find(|(v, _)| v == variant)) {
                             Some((_, payload)) => {
@@ -2490,5 +2531,25 @@ fn oxidized_type_name(rust_ty: &str) -> &str {
         "bool" => "Bool",
         "Vec<DynamicValue>" => "List",
         other => other,
+    }
+}
+
+/// Every name a pattern binds, in order.
+fn collect_pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Binding(n) => out.push(n.clone()),
+        Pattern::EnumVariant { bindings, .. } => out.extend(bindings.iter().cloned()),
+        Pattern::Tuple(items) => items.iter().for_each(|p| collect_pattern_names(p, out)),
+        Pattern::Literal(_) | Pattern::Wildcard => {}
+    }
+}
+
+/// Whether a pattern matches every value of the right shape (so it makes a
+/// `match` exhaustive on its own).
+fn pattern_is_irrefutable(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Binding(_) | Pattern::Wildcard => true,
+        Pattern::Tuple(items) => items.iter().all(pattern_is_irrefutable),
+        Pattern::Literal(_) | Pattern::EnumVariant { .. } => false,
     }
 }

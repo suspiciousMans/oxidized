@@ -23,6 +23,8 @@ pub enum TypeAnn {
     // Stored as the user wrote it (e.g. "i32", "String"); the
     // transpiler maps common names to Rust types in a separate step.
     Name(String),
+    /// `(T1, T2, ...)` — a tuple type.
+    Tuple(Vec<TypeAnn>),
     /// `Box<T>` — a deliberately *indirect* reference to `T`. This is the
     /// only generic type constructor in v1, and it exists for one reason:
     /// a struct field whose type refers (directly or through other structs)
@@ -46,6 +48,8 @@ impl TypeAnn {
         match self {
             TypeAnn::Name(n) => n,
             TypeAnn::Boxed(inner) => inner.base_name(),
+            // A tuple has no single named type; it never names a struct.
+            TypeAnn::Tuple(_) => "(tuple)",
         }
     }
 
@@ -63,6 +67,16 @@ impl std::fmt::Display for TypeAnn {
         match self {
             TypeAnn::Name(n) => write!(f, "{n}"),
             TypeAnn::Boxed(inner) => write!(f, "Box<{inner}>"),
+            TypeAnn::Tuple(items) => {
+                write!(f, "(")?;
+                for (i, t) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -92,6 +106,10 @@ pub enum Expr {
     },
     /// List literal: `[1, 2, 3]`
     List(Vec<Expr>),
+    /// Tuple literal: `(1, "a", true)` — two or more positional values
+    /// (or one with a trailing comma, `(1,)`). Read back with `t.0` / `t[0]`
+    /// or by destructuring in `let (a, b) = ...` and `match` patterns.
+    Tuple(Vec<Expr>),
     /// Unary operation: `-expr` or `!expr`
     Unary {
         op: UnOp,
@@ -173,6 +191,10 @@ pub enum Pattern {
     /// zero-payload variant would be *mistaken* for a catch-all if written
     /// without parens, which is exactly why `EnumVariant` requires them.
     Binding(String),
+    /// `(p1, p2, ...)` — matches a tuple of exactly that many elements,
+    /// each against its own sub-pattern (literal, `_`, a binding, or a
+    /// nested tuple).
+    Tuple(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -428,7 +450,7 @@ impl Expr {
                 callee.is_simple() && args.iter().all(|a| a.is_simple())
             }
             Expr::Binary { .. } | Expr::Unary { .. } | Expr::Index { .. } 
-            | Expr::FieldAccess { .. } | Expr::List(_) => false,
+            | Expr::FieldAccess { .. } | Expr::List(_) | Expr::Tuple(_) => false,
             // StructInit, MethodCall, Lambda, EnumInit — not simple, need parens
             _ => false,
         }

@@ -197,6 +197,7 @@ fn check_expr(
 fn describe_expr(expr: &Expr) -> &'static str {
     match expr {
         Expr::List(_) => "a list literal",
+        Expr::Tuple(_) => "a tuple literal",
         Expr::Index { .. } => "an index expression",
         Expr::FieldAccess { .. } => "a field access",
         Expr::StructInit { .. } => "a struct construction",
@@ -292,7 +293,7 @@ fn fold_expr(expr: &mut Expr, ev: &Evaluator) {
             fold_expr(target, ev);
             fold_expr(index, ev);
         }
-        Expr::List(items) => items.iter_mut().for_each(|i| fold_expr(i, ev)),
+        Expr::List(items) | Expr::Tuple(items) => items.iter_mut().for_each(|i| fold_expr(i, ev)),
         Expr::StructInit { fields, .. } => fields.iter_mut().for_each(|(_, v)| fold_expr(v, ev)),
         Expr::MethodCall { receiver, args, .. } => {
             fold_expr(receiver, ev);

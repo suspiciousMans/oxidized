@@ -212,6 +212,7 @@ fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
     match ty {
         TypeAnn::Name(n) => qualify_name(n, alias, names),
         TypeAnn::Boxed(inner) => qualify_type_ann(inner, alias, names),
+        TypeAnn::Tuple(items) => items.iter_mut().for_each(|t| qualify_type_ann(t, alias, names)),
     }
 }
 
@@ -243,7 +244,7 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
                 qualify_expr(a, alias, names);
             }
         }
-        Expr::List(items) => {
+        Expr::List(items) | Expr::Tuple(items) => {
             for i in items {
                 qualify_expr(i, alias, names);
             }

@@ -27,6 +27,8 @@ pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
         // pointer to keep the generated type finite-sized, and the boxed
         // and unboxed forms generate identical code.
         TypeAnn::Boxed(_) => "DynamicValue".into(),
+        // A tuple value is a `DynamicValue::Tuple` at runtime.
+        TypeAnn::Tuple(_) => "DynamicValue".into(),
     }
 }
 
@@ -87,6 +89,9 @@ pub enum DynamicValue {
     Str(String),
     Bool(bool),
     List(Vec<DynamicValue>),
+    // A fixed-size positional group: `(1, "a")`. Unlike `List` it prints in
+    // parentheses and is only ever indexed, destructured or matched.
+    Tuple(Vec<DynamicValue>),
     // Vec<(field name, value)>, not a HashMap, so this still derives
     // PartialOrd (needed for </>/<=/>= between DynamicValues elsewhere)
     // and preserves declaration order for Debug/to_string output.
@@ -180,6 +185,7 @@ impl PartialEq for DynamicValue {
             (DynamicValue::Str(a), DynamicValue::Str(b)) => a == b,
             (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
             (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
+            (DynamicValue::Tuple(a), DynamicValue::Tuple(b)) => a == b,
             (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => an == bn && af == bf,
             (DynamicValue::Enum(an, av, ap), DynamicValue::Enum(bn, bv, bp)) => an == bn && av == bv && ap == bp,
             (DynamicValue::Map(a), DynamicValue::Map(b)) => a == b,
@@ -216,6 +222,14 @@ impl DynamicValue {
             DynamicValue::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
                 format!("[{}]", parts.join(", "))
+            }
+            DynamicValue::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                if items.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
             }
             DynamicValue::Struct(name, fields) => {
                 let parts: Vec<String> = fields
@@ -288,7 +302,7 @@ impl DynamicValue {
 
     pub fn index(&self, i: i64) -> DynamicValue {
         match self {
-            DynamicValue::List(items) => items
+            DynamicValue::List(items) | DynamicValue::Tuple(items) => items
                 .get(i as usize)
                 .cloned()
                 .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
@@ -301,6 +315,17 @@ impl DynamicValue {
             }
             other => panic!("type error: cannot index into {:?}", other),
         }
+    }
+
+    pub fn tuple_items(&self) -> &Vec<DynamicValue> {
+        match self {
+            DynamicValue::Tuple(items) => items,
+            other => panic!("type error: expected a tuple, got {:?}", other),
+        }
+    }
+
+    pub fn is_tuple_of(&self, n: usize) -> bool {
+        matches!(self, DynamicValue::Tuple(items) if items.len() == n)
     }
 
     pub fn into_list(self) -> Vec<DynamicValue> {
@@ -390,9 +415,17 @@ pub fn range(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     DynamicValue::List((a.as_i64()..b.as_i64()).map(DynamicValue::Int).collect())
 }
 
+pub fn tuple_arity(val: DynamicValue, n: i64) -> DynamicValue {
+    match &val {
+        DynamicValue::Tuple(items) if items.len() as i64 == n => DynamicValue::None,
+        DynamicValue::Tuple(items) => panic!("type error: expected a tuple of {} element(s), got one with {}", n, items.len()),
+        other => panic!("type error: expected a tuple of {} element(s), got {:?}", n, other),
+    }
+}
+
 pub fn len(val: DynamicValue) -> DynamicValue {
     match val {
-        DynamicValue::List(items) => DynamicValue::Int(items.len() as i64),
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => DynamicValue::Int(items.len() as i64),
         DynamicValue::Str(s) => DynamicValue::Int(s.chars().count() as i64),
         DynamicValue::Map(entries) => DynamicValue::Int(entries.len() as i64),
         other => panic!("type error: len() expects a List, String, or Map, got {:?}", other),
@@ -909,7 +942,7 @@ fn count_uses(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                     count_in_expr(a, counts);
                 }
             }
-            Expr::List(items) => {
+            Expr::List(items) | Expr::Tuple(items) => {
                 for i in items {
                     count_in_expr(i, counts);
                 }
@@ -1174,7 +1207,7 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                     walk_expr(a, out);
                 }
             }
-            Expr::List(items) => {
+            Expr::List(items) | Expr::Tuple(items) => {
                 for i in items {
                     walk_expr(i, out);
                 }
@@ -1277,6 +1310,7 @@ fn pattern_bound_names(pattern: &Pattern) -> HashSet<String> {
             s
         }
         Pattern::Literal(_) | Pattern::Wildcard => HashSet::new(),
+        Pattern::Tuple(items) => items.iter().flat_map(pattern_bound_names).collect(),
     }
 }
 
@@ -1445,7 +1479,7 @@ fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                 walk(callee, f);
                 args.iter().for_each(|a| walk(a, f));
             }
-            Expr::List(items) => items.iter().for_each(|i| walk(i, f)),
+            Expr::List(items) | Expr::Tuple(items) => items.iter().for_each(|i| walk(i, f)),
             Expr::Index { target, index } => {
                 walk(target, f);
                 walk(index, f);
@@ -1619,7 +1653,7 @@ fn rename_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
                 rename_ident_in_expr(a, from, to);
             }
         }
-        Expr::List(items) => {
+        Expr::List(items) | Expr::Tuple(items) => {
             for i in items {
                 rename_ident_in_expr(i, from, to);
             }
@@ -2490,6 +2524,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                         to_strings.join(", ")
                     )
                 }
+            } else if callee_str == "__ox_tuple_arity" && args.len() == 2 {
+                // Generated by `let (a, b) = ...` — see `Parser::parse_let_destructure`.
+                let value = emit_expr_typed(&args[0], ctx, Some("DynamicValue".into()));
+                let n = emit_expr_typed(&args[1], ctx, Some("i64".into()));
+                format!("tuple_arity({value}, {n})")
             } else if callee_str == "assert_expr" || callee_str == "assert" {
                 let arg = emit_expr_typed(&args[0], ctx, Some("bool".into()));
                 let msg = if args.len() > 1 {
@@ -2563,6 +2602,13 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             } else {
                 format!("DynamicValue::List(vec![{}])", items_str.join(", "))
             }
+        }
+        Expr::Tuple(items) => {
+            let items_str: Vec<String> = items
+                .iter()
+                .map(|i| emit_expr_typed(i, ctx, Some("DynamicValue".into())))
+                .collect();
+            format!("DynamicValue::Tuple(vec![{}])", items_str.join(", "))
         }
         Expr::Index { target, index } => {
             let t = emit_expr(target, ctx);
@@ -2739,31 +2785,52 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
 /// if the scrutinee doesn't match anything — typecheck's exhaustiveness
 /// check (see `typecheck::check_expr`'s `Expr::Match` arm) means this is
 /// only reachable when the scrutinee's enum type wasn't statically known.
+/// The test, bindings prelude and bound names for matching `pattern` against
+/// the value expression `subject`. Recursive so a tuple pattern's elements
+/// can themselves be literals, bindings, wildcards or further tuples.
+fn pattern_code(pattern: &Pattern, subject: &str, ctx: &Ctx) -> (String, String, Vec<String>) {
+    match pattern {
+        Pattern::Wildcard => ("true".to_string(), String::new(), Vec::new()),
+        Pattern::Binding(name) => (
+            "true".to_string(),
+            format!("let {name} = {subject}.clone();\n"),
+            vec![name.clone()],
+        ),
+        Pattern::Literal(lit) => {
+            let lit_code = emit_expr_typed(&Expr::Literal(lit.clone()), ctx, Some("DynamicValue".into()));
+            (format!("{subject} == {lit_code}"), String::new(), Vec::new())
+        }
+        Pattern::EnumVariant { variant, bindings } => {
+            let test = format!("{subject}.enum_variant_name() == \"{variant}\"");
+            let mut prelude = String::new();
+            for (i, b) in bindings.iter().enumerate() {
+                prelude.push_str(&format!("let {b} = {subject}.enum_payload()[{i}].clone();\n"));
+            }
+            (test, prelude, bindings.clone())
+        }
+        Pattern::Tuple(items) => {
+            let mut tests = vec![format!("{subject}.is_tuple_of({})", items.len())];
+            let mut prelude = String::new();
+            let mut bound = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let (t, p, b) = pattern_code(item, &format!("{subject}.tuple_items()[{i}]"), ctx);
+                if t != "true" {
+                    tests.push(t);
+                }
+                prelude.push_str(&p);
+                bound.extend(b);
+            }
+            (tests.join(" && "), prelude, bound)
+        }
+    }
+}
+
 fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: Option<&str>) -> String {
     let scrutinee_code = emit_expr_typed(scrutinee, ctx, Some("DynamicValue".into()));
 
     let mut chain = String::new();
     for (pattern, body) in arms {
-        let (test, prelude, bound): (String, String, Vec<String>) = match pattern {
-            Pattern::Wildcard => ("true".to_string(), String::new(), Vec::new()),
-            Pattern::Binding(name) => (
-                "true".to_string(),
-                format!("let {name} = __match_scrutinee.clone();\n"),
-                vec![name.clone()],
-            ),
-            Pattern::Literal(lit) => {
-                let lit_code = emit_expr_typed(&Expr::Literal(lit.clone()), ctx, Some("DynamicValue".into()));
-                (format!("__match_scrutinee == {lit_code}"), String::new(), Vec::new())
-            }
-            Pattern::EnumVariant { variant, bindings } => {
-                let test = format!("__match_scrutinee.enum_variant_name() == \"{variant}\"");
-                let mut prelude = String::new();
-                for (i, b) in bindings.iter().enumerate() {
-                    prelude.push_str(&format!("let {b} = __match_scrutinee.enum_payload()[{i}].clone();\n"));
-                }
-                (test, prelude, bindings.clone())
-            }
-        };
+        let (test, prelude, bound) = pattern_code(pattern, "__match_scrutinee", ctx);
 
         let mut arm_ctx = Ctx::new();
         arm_ctx.vars = ctx.vars.clone();

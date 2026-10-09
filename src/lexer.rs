@@ -263,8 +263,14 @@ fn read_number(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         *pos += 1;
     }
     let mut is_float = false;
+    // `t.0.1` — a number straight after a field/index dot is a tuple
+    // position, so it never takes a fractional part (`0.1` would be a float).
+    let tuple_position = start >= 2
+        && chars[start - 1] == '.'
+        && (chars[start - 2].is_alphanumeric() || matches!(chars[start - 2], '_' | ')' | ']'));
     // If followed by '.' and another digit, it's a float.
-    if *pos < chars.len()
+    if !tuple_position
+        && *pos < chars.len()
         && chars[*pos] == '.'
         && *pos + 1 < chars.len()
         && chars[*pos + 1].is_ascii_digit()
@@ -294,7 +300,11 @@ fn read_leading_dot_float(chars: &[char], pos: &mut usize) -> Result<Token, Stri
         *pos += 2; // consume both dots
         return Ok(Token::DotDot);
     }
-    if *pos + 1 < chars.len() && chars[*pos + 1].is_ascii_digit() {
+    // `t.0` is positional tuple access, not the float `.0`: a dot glued to
+    // the end of an identifier, `)`, `]` or a digit is always a field/index dot.
+    let after_operand = *pos > 0
+        && (chars[*pos - 1].is_alphanumeric() || matches!(chars[*pos - 1], '_' | ')' | ']'));
+    if !after_operand && *pos + 1 < chars.len() && chars[*pos + 1].is_ascii_digit() {
         let start = *pos;
         *pos += 1; // consume '.'
         while *pos < chars.len() && chars[*pos].is_ascii_digit() {
