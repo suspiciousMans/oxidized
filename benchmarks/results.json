@@ -1,0 +1,45 @@
+{
+  "timestamp": 1791396249.6448305,
+  "results": [
+    {
+      "name": "fib_32",
+      "transpile_ms": 1.7,
+      "compile_ms": 411.0,
+      "runtime_ms": 39.0,
+      "size_bytes": 4396224,
+      "output": "2178309",
+      "expected_ms": 500,
+      "status": "ok"
+    },
+    {
+      "name": "primes_10k",
+      "transpile_ms": 1.7,
+      "compile_ms": 545.7,
+      "runtime_ms": 11.3,
+      "size_bytes": 4458976,
+      "output": "1229",
+      "expected_ms": 200,
+      "status": "ok"
+    },
+    {
+      "name": "string_concat",
+      "transpile_ms": 1.7,
+      "compile_ms": 471.1,
+      "runtime_ms": 1.7,
+      "size_bytes": 4418712,
+      "output": "1000",
+      "expected_ms": 100,
+      "status": "ok"
+    },
+    {
+      "name": "list_ops",
+      "transpile_ms": 1.7,
+      "compile_ms": 463.2,
+      "runtime_ms": 2185.9,
+      "size_bytes": 4419248,
+      "output": "10001",
+      "expected_ms": 150,
+      "status": "slow"
+    }
+  ]
+}
