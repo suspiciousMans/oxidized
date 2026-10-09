@@ -2122,7 +2122,7 @@ fn emit_stmt(
 /// own. Used by `fn_return_type` to tell an untyped void-ish function
 /// (only ever called for side effects, e.g. `fn log(msg) { print(msg) }`)
 /// apart from an untyped function that actually returns a `DynamicValue`.
-fn body_returns_value(stmts: &[Stmt]) -> bool {
+pub(crate) fn body_returns_value(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Return(Some(_)) => true,
         StmtKind::If { then_block, else_block, .. } => {

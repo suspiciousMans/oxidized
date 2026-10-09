@@ -2287,3 +2287,34 @@ fn running_a_program_without_main_is_a_clear_error() {
     assert!(err.contains("no `fn main()`"), "{err}");
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn unit_values_are_rejected_wherever_a_value_is_needed() {
+    for (src, want) in [
+        ("fn lt(a, b) { a < b }\nfn main() { print(lt(1, 2)) }", "produces no value"),
+        ("fn show(x) { print(x) }\nfn main() { let y = show(1) }", "produces no value"),
+        ("fn main() { print().0 }", "produces no value"),
+        ("fn main() { let t = (1, 2); match t { (1, 2) => (\"x\"), _ => print(\"y\") } }", "arms of this `match` disagree"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn unit_functions_still_work_as_statements_and_values() {
+    let src = r#"
+fn show(x) { print(x) }
+fn apply(f, x) { f(x) }
+fn main() {
+    show(1)
+    apply(show, 2)
+    let g = show
+    g(3)
+    match 1 { 1 => print("one"), _ => print("other") }
+}
+"#;
+    let rs = run_oxidized(src, "unit_fns.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "1\n2\n3\none");
+}

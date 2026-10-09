@@ -520,11 +520,14 @@ fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<Strin
                         .unwrap_or_else(|| "DynamicValue".into())
                 })
                 .collect();
-            let ret_ty = fd
-                .return_type
-                .as_ref()
-                .map(rust_type_for)
-                .unwrap_or_else(|| "DynamicValue".into());
+            // An unannotated function that never returns a value is a unit
+            // function: `"()"` (not `"DynamicValue"`) so a call to it can be
+            // told apart from one that produces something — see `is_unit_call`.
+            let ret_ty = match &fd.return_type {
+                Some(t) => rust_type_for(t),
+                None if fd.name != "main" && !crate::transpiler::body_returns_value(&fd.body) => "()".into(),
+                None => "DynamicValue".into(),
+            };
             funcs.insert(fd.name.clone(), (param_tys, ret_ty));
         }
     }
@@ -1205,6 +1208,7 @@ fn check_trait_impl(
 /// `span` is the enclosing statement's span — checks stay statement-granular
 /// (see `check_stmt`) rather than tracking a span per-expression.
 fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    forbid_unit_operands(expr, scope, errors, span);
     match expr {
         Expr::Literal(_) => {}
         Expr::Ident(name) if !scope.vars.contains_key(name)
@@ -1230,7 +1234,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             }
             if let Some((param_types, ret_ty)) = scope.funcs.get(name) {
                 let all_dynamic =
-                    ret_ty == "DynamicValue" && param_types.iter().all(|t| t == "DynamicValue");
+                    (ret_ty == "DynamicValue" || ret_ty == "()") && param_types.iter().all(|t| t == "DynamicValue");
                 if !all_dynamic {
                     push_diag(errors, span, format!(
                         "function `{name}` cannot be used as a value because it has static type annotations \
@@ -1241,9 +1245,6 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Unary { expr, op } => {
             check_expr(expr, scope, errors, span);
-            if is_unit_call(expr, scope) {
-                push_diag(errors, span, "a call to `print`/`assert` produces no value and can't be an operand".to_string());
-            }
             if let Some(method) = op.operator_method()
                 && let Some(struct_name) = struct_type_of(expr, scope)
             {
@@ -1255,9 +1256,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Binary { lhs, op, rhs } => {
             check_expr(lhs, scope, errors, span);
             check_expr(rhs, scope, errors, span);
-            if is_unit_call(lhs, scope) || is_unit_call(rhs, scope) {
-                push_diag(errors, span, "a call to `print`/`assert` produces no value and can't be an operand".to_string());
-            }
+
             use crate::ast::BinOp::*;
             // A struct on the left of an arithmetic operator dispatches to
             // the struct's own operator method.
@@ -2651,10 +2650,59 @@ fn collect_returns(stmts: &[Stmt], has_value: &mut bool, has_bare: &mut bool) {
     }
 }
 
-/// A call to a builtin that produces no value (`print`, `assert`): using its
-/// result in an expression can only fail later, inside `rustc`.
+/// An expression that produces no value: a call to `print`/`assert`, to a
+/// user function that never returns one, or a `match` whose arms all do.
+/// Using its result anywhere a value is expected can only fail later,
+/// inside `rustc`.
 fn is_unit_call(expr: &Expr, scope: &Scope) -> bool {
-    matches!(expr, Expr::Call { callee, .. }
-        if matches!(callee.as_ref(), Expr::Ident(n)
-            if matches!(n.as_str(), "print" | "assert" | "assert_expr") && !scope.funcs.contains_key(n)))
+    match expr {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Ident(n) => match scope.funcs.get(n) {
+                Some((_, ret)) => ret == "()",
+                None => matches!(n.as_str(), "print" | "assert" | "assert_expr") && !scope.vars.contains_key(n),
+            },
+            _ => false,
+        },
+        Expr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|(_, body)| is_unit_call(body, scope)),
+        _ => false,
+    }
+}
+
+/// Reports any direct child of `expr` that is a no-value expression.
+fn forbid_unit_operands(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    let mut bad = |e: &Expr| {
+        if is_unit_call(e, scope) {
+            push_diag(errors, span, "this expression produces no value and can't be used as one".to_string());
+        }
+    };
+    match expr {
+        Expr::Binary { lhs, rhs, .. } => {
+            bad(lhs);
+            bad(rhs);
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { value: expr, .. } => bad(expr),
+        Expr::Index { target, index } => {
+            bad(target);
+            bad(index);
+        }
+        Expr::FieldAccess { target, .. } => bad(target),
+        Expr::MethodCall { receiver, args, .. } => {
+            bad(receiver);
+            args.iter().for_each(&mut bad);
+        }
+        Expr::Call { args, .. } => args.iter().for_each(&mut bad),
+        Expr::List(items) | Expr::Tuple(items) => items.iter().for_each(&mut bad),
+        Expr::Match { scrutinee, arms } => {
+            bad(scrutinee);
+            // Arms that disagree: some produce nothing, others a concrete value.
+            let unit = arms.iter().any(|(_, b)| is_unit_call(b, scope));
+            let valued = arms.iter().any(|(_, b)| {
+                matches!(b, Expr::Literal(_) | Expr::Binary { .. } | Expr::List(_) | Expr::Tuple(_) | Expr::Cast { .. } | Expr::StructInit { .. })
+            });
+            if unit && valued {
+                push_diag(errors, span, "the arms of this `match` disagree: some produce a value and others (like `print`) produce none".to_string());
+            }
+        }
+        _ => {}
+    }
 }
