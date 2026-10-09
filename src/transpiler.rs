@@ -393,6 +393,25 @@ pub fn len(val: DynamicValue) -> DynamicValue {
     }
 }
 
+// WASI/CLI builtins: expose std::env::args and stdin::read_line as first-class
+// functions so oxidized programs can access them.
+pub fn __ox_args() -> DynamicValue {
+    let args: Vec<DynamicValue> = std::env::args()
+        .map(DynamicValue::Str)
+        .collect();
+    DynamicValue::List(args)
+}
+
+pub fn __ox_read_line() -> DynamicValue {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    match stdin.lock().read_line(&mut line) {
+        Ok(_) => DynamicValue::Str(line.trim_end().to_string()),
+        Err(e) => panic!("type error: read_line() failed: {}", e),
+    }
+}
+
 // Functional-style push: returns a new list with `val` appended, rather
 // than mutating `list` in place — fits the language's existing
 // reassign-via-`let`/`=` idiom (e.g. `xs = push(xs, 4)`) without needing
@@ -2263,7 +2282,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     let m = emit_expr_typed(&args[1], ctx, Some("String".into()));
                     m
                 } else {
-                    "\"assert\".to_string()".into()
+                    "\"assert\"".to_string().into()
                 };
                 format!("assert_expr({arg}, {msg})")
             } else if callee_str == "args" {
