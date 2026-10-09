@@ -1746,3 +1746,72 @@ fn e2e_const_eval_example_file_compiles() {
     let got = run_bin(&bin);
     assert!(!got.is_empty(), "output was empty");
 }
+
+// ===========================
+// Regressions from the bug-testing pass: comparisons as values, runtime
+// operator dispatch, and operand struct mismatches.
+// ===========================
+
+#[test]
+fn e2e_comparison_as_value_in_return_let_and_print() {
+    let src = r#"
+fn lt(a: Int, b: Int) -> Bool { return a < b }
+fn same(a: String) -> Bool { return a == "x" }
+const fn is_three(n: Int) -> Bool { return n == 3 }
+
+fn main() {
+    print(lt(1, 2))
+    print(same("y"))
+    print(is_three(3))
+    let b = 2 < 3
+    let c = b && 1 > 2
+    print(!b)
+    print(c)
+    print(1 == 1 || false)
+}
+"#;
+    let rs = run_oxidized(src, "cmp_as_value.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "true\nfalse\ntrue\nfalse\nfalse\ntrue");
+}
+
+const OP_V: &str = r#"
+struct V { x: Int }
+impl V {
+    fn __add__(self, o: V) -> V { return V(x: self.x + o.x) }
+}
+"#;
+
+#[test]
+fn e2e_operator_on_field_index_and_call_result_operands() {
+    let src = format!(
+        "{OP_V}
+struct W {{ v: V }}
+fn mk(n: Int) -> V {{ return V(x: n) }}
+fn main() {{
+    let w = W(v: V(x: 1))
+    print((w.v + w.v).x)
+    let l = [V(x: 1), V(x: 2)]
+    print((l[0] + l[1]).x)
+    print((mk(1) + mk(2)).x)
+}}"
+    );
+    let rs = run_oxidized(&src, "op_dynamic_dispatch.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "2\n3\n3");
+}
+
+#[test]
+fn operator_with_wrong_struct_operand_is_a_type_error() {
+    let src = format!(
+        "{OP_V}
+struct U {{ y: Int }}
+fn main() {{
+    let a = V(x: 1)
+    let u = U(y: 2)
+    print((a + u).x)
+}}"
+    );
+    let err = pipeline::compile(&src).expect_err("should be rejected");
+    assert!(format!("{err:?}").contains("expects a `V` operand"), "got: {err:?}");
+}

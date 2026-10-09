@@ -82,6 +82,12 @@ struct Scope {
     /// method call or an overloaded operator (`a + b + c`) to the struct
     /// the result holds.
     method_return_structs: HashMap<String, HashMap<String, String>>,
+    /// struct name -> method name -> the raw base name of the operand
+    /// param's annotation (params[1]) for two-param methods, for operator
+    /// overloads. `methods` can't answer this: `rust_type_for` collapses
+    /// a struct-typed param to `"DynamicValue"`, hiding a mismatch like
+    /// `a + 1` against `__add__(self, other: V)` from `check_arg_types`.
+    method_operand_types: HashMap<String, HashMap<String, Option<String>>>,
     /// enum name -> its declared variants (name, payload types), in
     /// declaration order.
     enums: HashMap<String, Vec<(String, Vec<TypeAnn>)>>,
@@ -137,6 +143,7 @@ impl Scope {
             structs: HashMap::new(),
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
+            method_operand_types: HashMap::new(),
             enums,
             generic_funcs: HashMap::new(),
             generic_structs: HashMap::new(),
@@ -212,7 +219,7 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     let mut scope = Scope::new();
     register_fn_signatures(program, &mut scope.funcs);
     register_struct_defs(program, &mut scope.structs);
-    register_methods(program, &mut scope.methods, &mut scope.method_return_structs);
+    register_methods(program, &mut scope.methods, &mut scope.method_return_structs, &mut scope.method_operand_types);
     register_enum_defs(program, &mut scope.enums);
     register_generic_funcs(program, &mut scope.generic_funcs);
     register_generic_structs(program, &mut scope.generic_structs);
@@ -623,6 +630,7 @@ fn register_methods(
     stmts: &[Stmt],
     methods: &mut HashMap<String, HashMap<String, (Vec<String>, String)>>,
     return_structs: &mut HashMap<String, HashMap<String, String>>,
+    operand_types: &mut HashMap<String, HashMap<String, Option<String>>>,
 ) {
     for stmt in stmts {
         // A trait impl's methods belong to the struct exactly like an
@@ -636,8 +644,19 @@ fn register_methods(
             _ => continue,
         };
         let entry = methods.entry(struct_name.clone()).or_default();
+        let operand_entry = operand_types.entry(struct_name.clone()).or_default();
         for fd in fns {
             entry.insert(fd.name.clone(), signature_of(fd));
+            // For two-param methods (the operator-overload shape), keep
+            // the operand param's raw annotation base name so the
+            // operator check can see `other: V` after `signature_of` has
+            // collapsed it to `"DynamicValue"`.
+            if fd.params.len() == 2 {
+                operand_entry.insert(
+                    fd.name.clone(),
+                    fd.params[1].1.as_ref().map(|t| t.base_name().to_string()),
+                );
+            }
         }
         // A declared return type that isn't a builtin is a struct (or enum)
         // name — recorded raw, since `signature_of` has already collapsed
@@ -770,6 +789,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
+            inner.method_operand_types = scope.method_operand_types.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -777,7 +797,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.trait_impls = scope.trait_impls.clone();
             register_fn_signatures(&fd.body, &mut inner.funcs);
             register_struct_defs(&fd.body, &mut inner.structs);
-            register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs);
+            register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
             register_enum_defs(&fd.body, &mut inner.enums);
             register_generic_funcs(&fd.body, &mut inner.generic_funcs);
             register_generic_structs(&fd.body, &mut inner.generic_structs);
@@ -919,6 +939,7 @@ fn check_impl_methods(
         inner.structs = scope.structs.clone();
         inner.methods = scope.methods.clone();
         inner.method_return_structs = scope.method_return_structs.clone();
+        inner.method_operand_types = scope.method_operand_types.clone();
         inner.enums = scope.enums.clone();
         inner.generic_funcs = scope.generic_funcs.clone();
         inner.generic_structs = scope.generic_structs.clone();
@@ -926,7 +947,7 @@ fn check_impl_methods(
         inner.trait_impls = scope.trait_impls.clone();
         register_fn_signatures(&fd.body, &mut inner.funcs);
         register_struct_defs(&fd.body, &mut inner.structs);
-        register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs);
+        register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
         register_enum_defs(&fd.body, &mut inner.enums);
         register_generic_funcs(&fd.body, &mut inner.generic_funcs);
         register_generic_structs(&fd.body, &mut inner.generic_structs);
@@ -1354,6 +1375,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
+            inner.method_operand_types = scope.method_operand_types.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -1364,7 +1386,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.var_enum_types = scope.var_enum_types.clone();
             register_fn_signatures(body, &mut inner.funcs);
             register_struct_defs(body, &mut inner.structs);
-            register_methods(body, &mut inner.methods, &mut inner.method_return_structs);
+            register_methods(body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
             register_enum_defs(body, &mut inner.enums);
             register_generic_funcs(body, &mut inner.generic_funcs);
             register_generic_structs(body, &mut inner.generic_structs);
@@ -1445,6 +1467,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 arm_scope.structs = scope.structs.clone();
                 arm_scope.methods = scope.methods.clone();
                 arm_scope.method_return_structs = scope.method_return_structs.clone();
+                arm_scope.method_operand_types = scope.method_operand_types.clone();
                 arm_scope.enums = scope.enums.clone();
                 arm_scope.generic_funcs = scope.generic_funcs.clone();
                 arm_scope.generic_structs = scope.generic_structs.clone();
@@ -1603,6 +1626,44 @@ fn check_operator_overload(
         errors,
         span,
     );
+    // A struct-typed operand collapses to `DynamicValue` in
+    // `param_types`, so `check_arg_types` can't see a mismatch like
+    // `a + 1` against `__add__(self, other: V)`. Consult the raw operand
+    // annotation instead: only when the programmer wrote a struct name
+    // there (the homogeneous-overload shape) do we flag an argument that
+    // definitely isn't one — a literal or a variable with a known
+    // primitive category. A scalar overload like `__mul__(self, k: Int)`
+    // expects a primitive, so `a * 3` passes. Unknown-typed args pass, as
+    // the checker is dynamic-by-default.
+    if scope.structs.contains_key(struct_name) && !args.is_empty() {
+        let declared_operand = scope
+            .method_operand_types
+            .get(struct_name)
+            .and_then(|m| m.get(method))
+            .and_then(|raw| raw.as_deref());
+        if let Some(declared) = declared_operand
+            && scope.structs.contains_key(declared)
+        {
+            let arg_struct = struct_type_of(args[0], scope);
+            let arg_cat = scope.category_of(args[0]);
+            let definitely_not_struct = arg_struct.is_none()
+                && matches!(arg_cat, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List);
+            let wrong_struct = arg_struct.as_deref().is_some_and(|got| got != declared);
+            if wrong_struct {
+                push_diag(errors, span, format!(
+                    "operator `{symbol}` on `{struct_name}` expects a `{declared}` operand but \
+                     was given a `{}` — dispatch won't convert between structs",
+                    arg_struct.as_deref().unwrap_or("?")
+                ));
+            } else if definitely_not_struct {
+                push_diag(errors, span, format!(
+                    "operator `{symbol}` on `{struct_name}` expects a `{declared}` operand but \
+                     was given a {arg_cat:?} value — write the operand as a `{declared}` or call \
+                     `{struct_name}.{method}` with an explicit conversion"
+                ));
+            }
+        }
+    }
 }
 
 /// An operator method's declaration has a fixed shape: `__add__` and

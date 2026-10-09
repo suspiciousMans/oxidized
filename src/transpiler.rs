@@ -112,7 +112,7 @@ impl std::ops::Add for DynamicValue {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a + b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a + b),
             (DynamicValue::Str(a), DynamicValue::Str(b)) => DynamicValue::Str(a + &b),
-            _ => panic!("type error in +"),
+            (l, r) => __ox_dispatch_op("__add__", l, Some(r)).unwrap_or_else(|| panic!("type error in +")),
         }
     }
 }
@@ -123,7 +123,7 @@ impl std::ops::Sub for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a - b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a - b),
-            _ => panic!("type error in -"),
+            (l, r) => __ox_dispatch_op("__sub__", l, Some(r)).unwrap_or_else(|| panic!("type error in -")),
         }
     }
 }
@@ -134,7 +134,7 @@ impl std::ops::Mul for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a * b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a * b),
-            _ => panic!("type error in *"),
+            (l, r) => __ox_dispatch_op("__mul__", l, Some(r)).unwrap_or_else(|| panic!("type error in *")),
         }
     }
 }
@@ -145,7 +145,7 @@ impl std::ops::Div for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a / b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a / b),
-            _ => panic!("type error in /"),
+            (l, r) => __ox_dispatch_op("__div__", l, Some(r)).unwrap_or_else(|| panic!("type error in /")),
         }
     }
 }
@@ -167,7 +167,7 @@ impl std::ops::Neg for DynamicValue {
         match self {
             DynamicValue::Int(a) => DynamicValue::Int(-a),
             DynamicValue::Float(a) => DynamicValue::Float(-a),
-            _ => panic!("type error in unary -"),
+            other => __ox_dispatch_op("__neg__", other, None).unwrap_or_else(|| panic!("type error in unary -")),
         }
     }
 }
@@ -1697,7 +1697,45 @@ pub fn transpile(program: &[Stmt]) -> String {
         emit_stmt(stmt, &mut ctx, &mut body, "");
     }
 
-    format!("{header}\n{body}\n")
+    let dispatch = emit_operator_dispatch(&ctx);
+    format!("{header}\n{dispatch}\n{body}\n")
+}
+
+/// The runtime fallback for an overloaded operator whose left operand's
+/// struct type wasn't known statically (`w.v + w.v`, `xs[0] + xs[1]`, a
+/// call result...): the runtime's arithmetic impls hand a struct operand
+/// here, and this routes it to the matching `Struct___op__` function by
+/// the struct's name. Statically resolved operators never come through.
+fn emit_operator_dispatch(ctx: &Ctx) -> String {
+    let mut arms = Vec::new();
+    let mut structs: Vec<_> = ctx.methods.keys().collect();
+    structs.sort();
+    for struct_name in structs {
+        let table = &ctx.methods[struct_name];
+        for (method, arity) in crate::ast::OPERATOR_METHODS {
+            let Some((param_types, ret_ty)) = table.get(*method) else { continue };
+            let mutating = ctx
+                .mutating_methods
+                .get(struct_name.as_str())
+                .is_some_and(|m| m.contains(*method));
+            if mutating || param_types.len() != *arity {
+                continue;
+            }
+            let mangled = rust_ident(&format!("{struct_name}_{method}"));
+            let call = if *arity == 1 {
+                format!("{mangled}(a)")
+            } else {
+                let operand = unwrap_from_dynamic("b?", param_types[1].as_str());
+                format!("{mangled}(a, {operand})")
+            };
+            let wrapped = convert_call_result(&call, ret_ty, Some("DynamicValue"));
+            arms.push(format!("        (\"{struct_name}\", \"{method}\") => Some({wrapped}),\n"));
+        }
+    }
+    format!(
+        "#[allow(unused_variables, unreachable_code)]\nfn __ox_dispatch_op(method: &str, a: DynamicValue, b: Option<DynamicValue>) -> Option<DynamicValue> {{\n    let name = match &a {{ DynamicValue::Struct(n, _) => n.clone(), _ => return None }};\n    match (name.as_str(), method) {{\n{}        _ => None,\n    }}\n}}\n",
+        arms.concat()
+    )
 }
 
 /// Registers one impl block's methods (inherent or trait — they're
@@ -2180,7 +2218,14 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     }
                     _ => format!("-{}", emit_expr(expr, ctx)),
                 },
-                UnOp::Not => format!("!({})", emit_bool_expr(expr, ctx)),
+                UnOp::Not => {
+                    let rendered = format!("!({})", emit_bool_expr(expr, ctx));
+                    if expected.as_deref() == Some("bool") {
+                        rendered
+                    } else {
+                        format!("DynamicValue::Bool({rendered})")
+                    }
+                }
             }
         }
         // An arithmetic operator whose left operand is a struct that
@@ -2208,7 +2253,12 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             let l = emit_bool_expr(lhs, ctx);
             let r = emit_bool_expr(rhs, ctx);
             let op_str = if *op == BinOp::And { "&&" } else { "||" };
-            format!("({l} {op_str} {r})")
+            let rendered = format!("({l} {op_str} {r})");
+            if expected.as_deref() == Some("bool") {
+                rendered
+            } else {
+                format!("DynamicValue::Bool({rendered})")
+            }
         }
         // `String + String` doesn't compile in Rust — only `String + &str`
         // does (`impl Add<&str> for String`) — so a native `String`-typed
@@ -2245,7 +2295,19 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 BinOp::Mod => "%",
                 BinOp::And | BinOp::Or => unreachable!("handled above"),
             };
-            format!("({l} {op_str} {r})")
+            let rendered = format!("({l} {op_str} {r})");
+            // A comparison yields a native `bool`. Anywhere a value is
+            // wanted (a `let`, a `return`, a call argument) it has to be a
+            // `DynamicValue`, so wrap it unless the caller asked for `bool`.
+            let is_comparison = matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+            );
+            if is_comparison && expected.as_deref() != Some("bool") {
+                format!("DynamicValue::Bool({rendered})")
+            } else {
+                rendered
+            }
         }
         Expr::Call { callee, args } => {
             // For a direct call `f(...)`, resolve `f`'s bare name rather
@@ -2613,7 +2675,7 @@ fn is_bool_producing(expr: &Expr) -> bool {
 /// treated as a `DynamicValue` and unwrapped via `is_truthy()`.
 fn emit_bool_expr(expr: &Expr, ctx: &Ctx) -> String {
     if is_bool_producing(expr) {
-        emit_expr(expr, ctx)
+        emit_expr_typed(expr, ctx, Some("bool".into()))
     } else {
         format!(
             "({}).is_truthy()",
