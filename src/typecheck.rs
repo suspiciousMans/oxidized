@@ -848,6 +848,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
     let span = stmt.span;
     match &stmt.kind {
         StmtKind::Let { name, ty, value } => {
+            check_binding_name(name, "a variable name", errors, span);
             check_expr(value, scope, errors, span);
             if is_unit_call(value, scope) {
                 push_diag(errors, span, format!("`{name}` can't hold the result of `print`/`assert`: it produces no value"));
@@ -900,6 +901,10 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
         }
         StmtKind::Fn(fd) => {
+            check_binding_name(&fd.name, "a function name", errors, span);
+            for (pname, _) in &fd.params {
+                check_binding_name(pname, "a parameter name", errors, span);
+            }
             for (pname, pty) in &fd.params {
                 if let Some(t) = pty {
                     check_type_ann(t, &fd.type_params, &format!("parameter `{pname}` of `{}`", fd.name), scope, errors, span);
@@ -1010,6 +1015,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::For { var, iterable, body } => {
             check_expr(iterable, scope, errors, span);
+            check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
                 scope.vars.insert(var.clone(), None);
                 scope.loop_depth += 1;
@@ -1076,6 +1082,9 @@ fn check_impl_methods(
     span: Span,
 ) {
     for fd in methods {
+        for (pname, _) in &fd.params {
+            check_binding_name(pname, "a parameter name", errors, span);
+        }
         if fd.params.first().map(|(n, _)| n.as_str()) != Some("self") {
             push_diag(errors, span, format!(
                 "method `{}` in `impl {struct_name}` must take `self` as its first parameter",
@@ -1627,6 +1636,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             }
         }
         Expr::Lambda { params, body } => {
+            for p in params {
+                check_binding_name(p, "a parameter name", errors, span);
+            }
             // Unlike a named `fn`'s inner scope (which starts fresh —
             // named functions don't capture), a lambda's body sees the
             // enclosing scope's bindings by value, so `vars` /
@@ -1721,6 +1733,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             let mut tuple_arity_seen: Option<usize> = None;
 
             for (pattern, body) in arms {
+                let mut pattern_names = Vec::new();
+                collect_pattern_names(pattern, &mut pattern_names);
+                for n in &pattern_names {
+                    check_binding_name(n, "a pattern binding", errors, span);
+                }
                 let mut arm_scope = Scope::new();
                 arm_scope.vars = scope.vars.clone();
                 arm_scope.var_struct_types = scope.var_struct_types.clone();
@@ -2821,5 +2838,25 @@ mod builtin_arity_tests {
             let declared = if params.is_empty() { 0 } else { params.matches(':').count() };
             assert_eq!(declared, *arity, "arity of `{name}` drifted from the runtime header");
         }
+    }
+}
+
+/// Words the generated Rust can't accept as a plain identifier: Rust's own
+/// keywords (the ones oxidized doesn't already treat as keywords itself) and
+/// the prelude / runtime names the generated code relies on.
+const RUST_RESERVED: &[&str] = &[
+    "abstract", "async", "await", "become", "box", "crate", "do", "dyn", "extern", "final", "gen",
+    "loop", "macro", "mod", "move", "mut", "override", "priv", "pub", "ref", "static", "super",
+    "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "yield",
+    "Self", "Some", "Ok", "Err", "Vec", "Option", "Result", "Box", "String", "Rc", "RefCell",
+    "DynamicValue", "OxFn",
+];
+
+/// Reports a binding name that would break the generated Rust.
+fn check_binding_name(name: &str, what: &str, errors: &mut Vec<Diagnostic>, span: Span) {
+    if RUST_RESERVED.contains(&name) {
+        push_diag(errors, span, format!(
+            "`{name}` can't be used as {what}: it is reserved by the generated Rust — pick another name"
+        ));
     }
 }

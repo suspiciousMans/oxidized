@@ -25,7 +25,7 @@ your `PATH` or you're invoking it as `./target/release/oxidized`.
 ```sh
 oxidized <file.ox> [-o <output.rs>]        # implicit `build`
 oxidized build <file.ox> [-o <output.rs>]  # transpile to Rust, write a .rs file
-oxidized run <file.ox>                     # compile and execute, streaming output
+oxidized run <file.ox> [args...]           # compile and execute, streaming output (args reach `args()`)
 oxidized check <file.ox>                   # typecheck only — no .rs file, no rustc
 ```
 
@@ -34,9 +34,24 @@ oxidized check <file.ox>                   # typecheck only — no .rs file, no 
 the input to read from stdin (writes transpiled Rust to stdout, and does not
 support `import` since there's no file to resolve relative paths against).
 
-`run`/`build` will sometimes print harmless `rustc` warnings (e.g.
-"unnecessary parentheses") about the *generated* Rust — the transpiler isn't
-trying to produce idiomatic output, just correct output.
+A located error is printed with the offending source line and a caret under
+it, so you can see where it is without opening the file:
+
+```
+ oxidized: type error: type mismatch: `x` expected `Int` but found `String` at line 2, col 5
+   --> 2:5
+    |
+  2 |     let x: Int = "hello"
+    |     ^^^
+```
+
+The generated Rust compiles warning-free for every program in `examples/`
+(a test enforces it), so any `rustc` output you do see points at a real problem.
+
+Everything after the file on `oxidized run` is passed to the program: inside
+it, `args()` is a `List` whose first element is the program's own path
+(`args()[1]` is the first argument you gave). Under `--wasm` the same arguments
+reach the module through WASI.
 
 ### WebAssembly
 
@@ -463,6 +478,133 @@ scrutinee whose type isn't statically known skips this check entirely,
 consistent with every other check in this language never flagging a value
 of unknown type.
 
+### String interpolation
+
+`{expr}` inside a string literal is replaced by the expression's value,
+converted to a `String` the way `as String` would convert it:
+
+```
+let name = "world"
+let n = 3
+print("hello {name}!")           # hello world!
+print("{n} + 1 = {n + 1}")       # 3 + 1 = 4
+print("first={xs[0]} p.x={p.x}") # any expression: indexing, fields, calls
+print("{{literal}} braces")      # {{ and }} are literal braces
+```
+
+An empty `{}` is left exactly as written, so placeholder-style text keeps
+working. An unclosed `{` or an expression that doesn't parse is a compile
+error. Interpolation is pure sugar — `"a{x}b"` is `"a" + (x as String) + "b"`.
+
+### Tuples
+
+A tuple is a fixed-size group of values of any types:
+
+```
+fn divmod(a: Int, b: Int) -> (Int, Int) {
+    return (a / b, a % b)
+}
+
+let t = ("bob", 41, true)       # (7,) is a one-element tuple
+print(t.0)                      # positional access, same as t[0]
+let (q, r) = divmod(17, 5)      # destructuring; nests, and `_` skips one
+let ((a, b), c) = ((1, 2), 3)
+
+let place = match (x, y) {      # tuple patterns: literals, names, _, nested
+    (0, 0) => "origin",
+    (0, y) => "on the y axis at {y}",
+    (x, y) => "at {x},{y}"
+}
+```
+
+`(Int, String)` is a tuple type, usable in parameters, returns and `let`
+annotations. The checker rejects a pattern or annotation whose size disagrees
+with a tuple literal; destructuring a tuple that comes out of a function call
+checks its size when it runs. A tuple prints as `(1, a)`.
+
+### Traits
+
+A `trait` declares bodyless method signatures; each `impl Trait for Struct`
+block must define every one with a matching signature:
+
+```
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+}
+
+impl Shape for Rect {
+    fn area(self) -> Float { return self.w * self.h }
+    fn name(self) -> String { return "rect" }
+}
+```
+
+A struct can implement several traits and also have a plain `impl` block.
+Dispatch is **static**: a method call needs a receiver whose struct type is
+known, so a trait name can't stand in for "any Shape" as a parameter type.
+There are no trait bounds on generics and no default method bodies. See
+[`examples/traits.ox`](examples/traits.ox).
+
+### Recursive structs
+
+A struct may refer to its own type through `Box<T>`, which marks the field as
+an indirection and is what lets the declaration be checked as finite:
+
+```
+struct Node { val: Int, next: Box<Node> }
+
+let list = Node(val: 1, next: Node(val: 2, next: None))
+```
+
+`None` ends a chain (`while cur != None { ... }`). A struct that contains
+itself *by value* (`next: Node`, or the mutual `A { b: B }` / `B { a: A }`)
+is rejected, naming the cycle. Fields may name structs declared later in the
+file. See [`examples/recursive.ox`](examples/recursive.ox).
+
+### Operator overloading
+
+A struct can define `__add__`, `__sub__`, `__mul__`, `__div__` (each takes
+`self` and one operand) and `__neg__` (just `self`) to use `+ - * /` and unary
+`-` on its values:
+
+```
+impl Vec2 {
+    fn __add__(self, other: Vec2) -> Vec2 {
+        return Vec2(x: self.x + other.x, y: self.y + other.y)
+    }
+}
+let c = a + b          # the same call as a.__add__(b)
+```
+
+Dispatch is on the **left** operand (`2 * v` is rejected; `v * 2` can be a
+scalar overload). Only arithmetic is overloadable — `==`, `<`, `&&` and `%`
+keep their built-in meaning. The right operand is checked against the declared
+parameter type, and chains like `a + b + c` resolve through the declared
+return type. See [`examples/operators.ox`](examples/operators.ox).
+
+### Const functions
+
+`const fn` marks a function the compiler may evaluate at compile time:
+
+```
+const fn factorial(n: Int) -> Int {
+    let acc = 1
+    let i = 1
+    while i <= n { acc = acc * i; i = i + 1 }
+    return acc
+}
+
+print(factorial(10))   # the generated Rust already contains 3628800
+```
+
+A call whose arguments are all literals is replaced by its result; a call with
+a runtime argument just runs normally. A const fn is limited to a pure subset
+(arithmetic, `if`/`while`, locals, casts, calls to other const fns — no I/O, no
+builtins), and violations are reported at the declaration. Anything the
+evaluator can't finish — overflow, division by zero, an endless loop (it has a
+step budget) — silently falls back to running at runtime. See
+[`examples/const_eval.ox`](examples/const_eval.ox).
+
 ### Calling Rust from oxidized (`fn native`)
 
 A `fn native` declaration says "this function is implemented by my Rust host,
@@ -673,15 +815,25 @@ returning a sentinel.
 
 ## Examples
 
-See [`examples/`](examples/): `fizzbuzz.ox`, `structs.ox`,
-`higher_order.ox`, and `modules/` (a two-file `import` example). Run any of
-them with `oxidized run examples/<name>.ox`.
+See [`examples/`](examples/): `fizzbuzz.ox`, `structs.ox`, `higher_order.ox`,
+`interpolation.ox`, `tuples.ox`, `traits.ox`, `recursive.ox`, `operators.ox`,
+`const_eval.ox`, and `modules/` (a two-file `import` example). Run any of them
+with `oxidized run examples/<name>.ox`.
 
 ## Testing
 
 ```sh
 cargo test
 ```
+
+Beyond the suite, two tools hunt for compiler bugs:
+
+- `FUZZ_ROUNDS=50000 cargo test --release --test fuzz` — feeds random and
+  mutated programs through lex → parse → check → transpile; the compiler must
+  return `Ok` or `Err`, never panic.
+- `python3 tools/soak.py 300` — mutates the examples and reports every program
+  the compiler *accepts* but `rustc` then rejects (a checker gap). Run it after
+  changing the checker or the transpiler; a clean run prints no problems.
 
 Unit tests live alongside each module (`src/*.rs`); `tests/integration.rs`
 and `tests/cli.rs` are true end-to-end tests that go all the way through
@@ -721,3 +873,13 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
+- Traits are static-dispatch only (no trait objects, bounds on generics, or
+  default methods), and operator overloading covers `+ - * /` and unary `-`
+  only, dispatched on the left operand.
+- A tuple's size is checked at compile time against a literal or an
+  annotation, but a tuple returned from a call is only checked when it is
+  destructured, at runtime.
+- `read_line()` returns `None` at end of input (and `""` for an empty line).
+- The checker is deliberately lenient about untyped values: it catches type
+  errors it can see (annotations, literals, declared signatures) but a wrongly
+  typed *unannotated* value is still found at runtime.

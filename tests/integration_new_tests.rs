@@ -2373,3 +2373,37 @@ fn negating_a_non_number_is_a_type_error() {
         assert!(format!("{err:?}").contains("cannot negate"), "{src}: {err:?}");
     }
 }
+
+#[test]
+fn names_reserved_by_the_generated_rust_are_rejected() {
+    for src in [
+        "fn main() { let loop = 1 }",
+        "fn f(type) { return type }\nfn main() { print(f(1)) }",
+        "fn main() { for ref in 0..2 { print(ref) } }",
+        "fn main() { let Some = 3 }",
+        "fn main() { let f = fn(where) { return where }\n print(f(1)) }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("reserved by the generated Rust"), "{src}: {err:?}");
+    }
+}
+
+#[test]
+fn user_functions_may_reuse_runtime_function_names() {
+    let src = r#"
+fn max(a, b) { if a > b { return a } return b }
+fn len(x) { return 99 }
+fn abs(x: Int) -> Int { if x < 0 { return 0 - x } return x }
+fn main() {
+    print(max(1, 2))
+    print(len([1]))
+    let f = max
+    print(f(5, 3))
+    print(abs(-4))
+    print(min(3, 2))
+}
+"#;
+    let rs = run_oxidized(src, "shadow_runtime_fns.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "2\n99\n5\n4\n2");
+}

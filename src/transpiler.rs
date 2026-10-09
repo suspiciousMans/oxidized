@@ -45,6 +45,35 @@ fn rust_ident(name: &str) -> String {
     name.replace("::", "__")
 }
 
+/// Names of the free functions the runtime header defines (`max`, `len`,
+/// `print`, ...). A user function with one of these names can't keep it in
+/// the generated Rust — both would be defined in the same scope — so it is
+/// emitted under `{name}__user` instead; see `user_fn_ident`.
+fn runtime_fn_names() -> &'static HashSet<String> {
+    static NAMES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        runtime_header()
+            .lines()
+            .filter_map(|l| {
+                let rest = l.strip_prefix("pub fn ").or_else(|| l.strip_prefix("fn "))?;
+                Some(rest.split('(').next()?.trim().to_string())
+            })
+            .collect()
+    })
+}
+
+/// The Rust identifier for a call to / declaration of the user function
+/// `name`: renamed when it would clash with a runtime function, unless it is
+/// a `fn native` (those must keep the host's exact name).
+fn user_fn_ident(name: &str, ctx: &Ctx) -> String {
+    let base = rust_ident(name);
+    if runtime_fn_names().contains(&base) && !ctx.native_fns.contains(name) {
+        format!("{base}__user")
+    } else {
+        base
+    }
+}
+
 pub fn runtime_header() -> String {
     r##"
 // A first-class function value: Rc gives cheap Clone regardless of the
@@ -779,6 +808,9 @@ struct Ctx {
     /// `MethodCall`'s receiver belongs to.
     var_struct_types: HashMap<String, String>,
     funcs: HashMap<String, (Vec<String>, String)>,
+    /// Names declared `fn native`: implemented by the host under exactly
+    /// that name, so never renamed (see `user_fn_ident`).
+    native_fns: HashSet<String>,
     /// struct name -> method name -> (param Rust types including `self`,
     /// return Rust type) — see `typecheck::Scope::methods`.
     methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
@@ -825,6 +857,7 @@ impl Ctx {
             vars: HashMap::new(),
             var_struct_types: HashMap::new(),
             funcs: HashMap::new(),
+            native_fns: HashSet::new(),
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
             enums,
@@ -1788,6 +1821,9 @@ pub fn transpile(program: &[Stmt]) -> String {
                     }
                 };
                 ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
+                if fd.is_native {
+                    ctx.native_fns.insert(fd.name.clone());
+                }
             }
             // A trait impl's methods are registered exactly like an
             // inherent impl's: dispatch is static either way, so each
@@ -2227,7 +2263,7 @@ fn emit_fn(
         .collect();
     out.push_str(&format!(
         "{indent}#[allow(non_snake_case, unused_variables, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
-        name = rust_ident(&fd.name),
+        name = user_fn_ident(&fd.name, parent),
         params = params.join(", "),
     ));
 
@@ -2374,7 +2410,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 let arg_exprs: Vec<String> = (0..param_types.len())
                     .map(|i| format!("args[{i}].clone()"))
                     .collect();
-                let call = format!("{}({})", rust_ident(name), arg_exprs.join(", "));
+                let call = format!("{}({})", user_fn_ident(name, ctx), arg_exprs.join(", "));
                 // A function that returns nothing still has to hand the
                 // closure a value back: `None`.
                 let body = if ctx.funcs.get(name).is_some_and(|(_, ret)| ret == "()") {
@@ -2611,7 +2647,8 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     .zip(param_types.iter())
                     .map(|(a, pt)| emit_arg(a, ctx, Some(pt.clone())))
                     .collect();
-                let call = format!("{}({})", rust_ident(&callee_str), args_str.join(", "));
+                let call_name = if ctx.funcs.contains_key(&callee_str) { user_fn_ident(&callee_str, ctx) } else { rust_ident(&callee_str) };
+                let call = format!("{}({})", call_name, args_str.join(", "));
                 convert_call_result(&call, &ret_ty, expected.as_deref())
             }
         }
@@ -2735,6 +2772,7 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
 
     let mut inner_ctx = Ctx::new();
     inner_ctx.funcs = ctx.funcs.clone();
+    inner_ctx.native_fns = ctx.native_fns.clone();
     inner_ctx.methods = ctx.methods.clone();
     inner_ctx.method_return_structs = ctx.method_return_structs.clone();
     inner_ctx.enums = ctx.enums.clone();
@@ -2864,6 +2902,7 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
         arm_ctx.vars = ctx.vars.clone();
         arm_ctx.var_struct_types = ctx.var_struct_types.clone();
         arm_ctx.funcs = ctx.funcs.clone();
+        arm_ctx.native_fns = ctx.native_fns.clone();
         arm_ctx.methods = ctx.methods.clone();
         arm_ctx.method_return_structs = ctx.method_return_structs.clone();
         arm_ctx.enums = ctx.enums.clone();
