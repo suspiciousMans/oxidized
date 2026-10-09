@@ -966,12 +966,103 @@ impl<'a> Parser<'a> {
         Ok(bindings)
     }
 
+    /// A string literal, with `{expr}` segments interpolated.
+    ///
+    /// `"hi {name}, {n + 1}"` desugars to
+    /// `"hi " + (name as String) + ", " + ((n + 1) as String)`, so nothing
+    /// downstream (checker, transpiler) needs to know interpolation exists.
+    /// `{{` and `}}` are literal braces; an empty `{}` is left as written so
+    /// placeholder-style text keeps working. A string with no braces at all
+    /// is returned untouched.
+    fn interpolated_string(&self, s: &str, err_idx: usize) -> Result<Expr, String> {
+        if !s.contains('{') && !s.contains('}') {
+            return Ok(Expr::Literal(Literal::Str(s.to_string())));
+        }
+        let chars: Vec<char> = s.chars().collect();
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut text = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '{' if chars.get(i + 1) == Some(&'{') => {
+                    text.push('{');
+                    i += 2;
+                }
+                '}' if chars.get(i + 1) == Some(&'}') => {
+                    text.push('}');
+                    i += 2;
+                }
+                '{' => {
+                    let mut depth = 1;
+                    let mut j = i + 1;
+                    while j < chars.len() && depth > 0 {
+                        match chars[j] {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth > 0 {
+                        return Err(format!(
+                            "unclosed `{{` in string interpolation (write `{{{{` for a literal brace){}",
+                            self.loc_at(err_idx)
+                        ));
+                    }
+                    let inner: String = chars[i + 1..j - 1].iter().collect();
+                    if inner.trim().is_empty() {
+                        text.push_str("{}");
+                    } else {
+                        if !text.is_empty() {
+                            parts.push(Expr::Literal(Literal::Str(std::mem::take(&mut text))));
+                        }
+                        parts.push(self.parse_interpolation(inner.trim(), err_idx)?);
+                    }
+                    i = j;
+                }
+                c => {
+                    text.push(c);
+                    i += 1;
+                }
+            }
+        }
+        if !text.is_empty() || parts.is_empty() {
+            parts.push(Expr::Literal(Literal::Str(text)));
+        }
+        // Start from a string so `"{a}{b}"` concatenates rather than adds.
+        let mut iter = parts.into_iter();
+        let mut acc = iter.next().expect("at least one part");
+        if !matches!(acc, Expr::Literal(Literal::Str(_))) {
+            acc = Expr::Binary {
+                lhs: Box::new(Expr::Literal(Literal::Str(String::new()))),
+                op: crate::ast::BinOp::Add,
+                rhs: Box::new(acc),
+            };
+        }
+        for part in iter {
+            acc = Expr::Binary { lhs: Box::new(acc), op: crate::ast::BinOp::Add, rhs: Box::new(part) };
+        }
+        Ok(acc)
+    }
+
+    /// Parses one `{...}` interpolation body into `(expr as String)`.
+    fn parse_interpolation(&self, inner: &str, err_idx: usize) -> Result<Expr, String> {
+        let fail = |why: String| format!("bad string interpolation `{{{inner}}}`: {why}{}", self.loc_at(err_idx));
+        let tokens = crate::lexer::tokenize(inner).map_err(&fail)?;
+        let mut sub = Parser::new(&tokens);
+        let expr = sub.parse_expr().map_err(&fail)?;
+        if sub.pos < tokens.len() {
+            return Err(fail("expected a single expression".into()));
+        }
+        Ok(Expr::Cast { value: Box::new(expr), ty: TypeAnn::Name("String".into()) })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let err_idx = self.pos.saturating_sub(1);
         match self.bump() {
             Token::Int(n) => Ok(Expr::Literal(Literal::Int(*n))),
             Token::Float(n) => Ok(Expr::Literal(Literal::Float(*n))),
-            Token::Str(s) => Ok(Expr::Literal(Literal::Str(s.clone()))),
+            Token::Str(s) => self.interpolated_string(s, err_idx),
             Token::True => Ok(Expr::Literal(Literal::Bool(true))),
             Token::False => Ok(Expr::Literal(Literal::Bool(false))),
             Token::None => Ok(Expr::Literal(Literal::None)),
