@@ -771,3 +771,44 @@ fn main() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "20\n6\n1\n-10\n6\n5\n0.5");
 }
+
+#[test]
+fn e2e_user_function_shadows_cli_builtin_names() {
+    let src = r#"
+fn int(x) { return x + 1 }
+fn args() { return 5 }
+fn main() {
+    print(int(1))
+    print(args())
+}
+"#;
+    let rs = run_oxidized(src, "shadow_cli_builtins.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "2\n5");
+}
+
+#[test]
+fn e2e_cast_builtins_in_typed_contexts() {
+    let src = r#"
+fn main() {
+    let n: Int = int("7")
+    let s: String = str(n)
+    let f: Float = float(n)
+    print(n + 1)
+    print(s + "!")
+    print(f / 2.0)
+}
+"#;
+    let rs = run_oxidized(src, "cast_typed_ctx.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "8\n7!\n3.5");
+}
+
+#[test]
+fn cli_builtin_wrong_arity_is_a_type_error_not_a_panic() {
+    for (call, name) in [("int(1, 2)", "int"), ("int()", "int"), ("args(1)", "args"), ("read_line(1)", "read_line")] {
+        let src = format!("fn main() {{ print({call}) }}");
+        let err = pipeline::compile(&src).expect_err("should be rejected");
+        assert!(format!("{err:?}").contains(&format!("builtin `{name}`")), "{call}: {err:?}");
+    }
+}

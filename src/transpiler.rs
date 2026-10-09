@@ -660,24 +660,6 @@ pub fn __ox_bool(v: DynamicValue) -> DynamicValue {
     }
 }
 
-// WASI/CLI builtins: expose std::env::args and stdin::read_line as first-class
-// functions so oxidized programs can access them.
-pub fn __ox_args() -> DynamicValue {
-    let args: Vec<DynamicValue> = std::env::args()
-        .map(DynamicValue::Str)
-        .collect();
-    DynamicValue::List(args)
-}
-
-pub fn __ox_read_line() -> DynamicValue {
-    use std::io::BufRead;
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    match stdin.lock().read_line(&mut line) {
-        Ok(_) => DynamicValue::Str(line.trim_end().to_string()),
-        Err(e) => panic!("type error: read_line() failed: {}", e),
-    }
-}
 
 pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     let is_zero = match &b {
@@ -2062,6 +2044,22 @@ fn emit_fn(
     out.push_str(&format!("{indent}}}\n"));
 }
 
+/// Builtins added for CLI/WASM programs and explicit casts. Unlike the
+/// older builtins they can collide with names programs already use, so a
+/// user-declared function or variable of the same name takes priority.
+pub(crate) fn is_cli_builtin(name: &str) -> bool {
+    cli_builtin_arity(name).is_some()
+}
+
+/// The fixed argument count of a CLI builtin, or `None` for any other name.
+pub(crate) fn cli_builtin_arity(name: &str) -> Option<usize> {
+    match name {
+        "args" | "read_line" => Some(0),
+        "int" | "float" | "str" | "bool" => Some(1),
+        _ => None,
+    }
+}
+
 fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
     match expr {
         Expr::Literal(lit) => match lit {
@@ -2285,29 +2283,21 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "\"assert\"".to_string().into()
                 };
                 format!("assert_expr({arg}, {msg})")
-            } else if callee_str == "args" {
-                if !args.is_empty() {
-                    panic!("type error: args() takes no arguments");
-                }
-                "__ox_args()".to_string()
-            } else if callee_str == "read_line" {
-                if !args.is_empty() {
-                    panic!("type error: read_line() takes no arguments");
-                }
-                "__ox_read_line()".to_string()
-            } else if callee_str == "int" || callee_str == "float" || callee_str == "str" || callee_str == "bool" {
-                if args.len() != 1 {
-                    panic!("type error: {}() takes exactly 1 argument", callee_str);
-                }
-                let arg = emit_expr_typed(&args[0], ctx, Some("DynamicValue".into()));
-                let builtin = match callee_str.as_str() {
-                    "int" => "__ox_int",
-                    "float" => "__ox_float",
-                    "str" => "__ox_str",
-                    "bool" => "__ox_bool",
-                    _ => unreachable!(),
+            } else if is_cli_builtin(&callee_str) && !ctx.funcs.contains_key(&callee_str) && !callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
+                // `args`, `read_line`, `int`, `float`, `str`, `bool`: a user
+                // function (or local variable) of the same name wins. Argument
+                // counts are checked by the typechecker (`cli_builtin_arity`).
+                let call = match callee_str.as_str() {
+                    "args" => "__ox_args()".to_string(),
+                    "read_line" => "__ox_read_line()".to_string(),
+                    other => {
+                        let arg = emit_expr_typed(&args[0], ctx, Some("DynamicValue".into()));
+                        format!("__ox_{other}({arg})")
+                    }
                 };
-                format!("{}({})", builtin, arg)
+                // These return a `DynamicValue`; unwrap it for a typed context
+                // such as `let n: Int = int("7")`.
+                convert_call_result(&call, "DynamicValue", expected.as_deref())
             } else if callee_name.is_some_and(|n| ctx.vars.contains_key(n) && !ctx.funcs.contains_key(n)) {
                 // `callee` names a local variable holding a function value
                 // (not a declared function) — dispatch through

@@ -732,7 +732,20 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         return;
                     }
                 }
-                if BUILTIN_FNS.contains(&name.as_str()) {
+                // A user function named like a CLI builtin (`int`, `args`, ...)
+                // shadows it; fall through to the ordinary function checks.
+                let shadowed = crate::transpiler::is_cli_builtin(name)
+                    && (scope.funcs.contains_key(name) || scope.vars.contains_key(name));
+                if !shadowed && let Some(want) = crate::transpiler::cli_builtin_arity(name) {
+                    if args.len() != want {
+                        push_diag(errors, span, format!(
+                            "call to builtin `{name}` has {} argument(s), expected {want}",
+                            args.len()
+                        ));
+                    }
+                    return;
+                }
+                if !shadowed && BUILTIN_FNS.contains(&name.as_str()) {
                     return;
                 }
                 if scope.vars.contains_key(name) {
