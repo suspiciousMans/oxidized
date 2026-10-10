@@ -1450,6 +1450,8 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 }
             }
         }
+        // Checked by the `Expr::Match` arm, which owns the arm's scope.
+        Expr::Block(_) => {}
         Expr::List(items) | Expr::Tuple(items) => {
             for i in items {
                 check_expr(i, scope, errors, span);
@@ -1921,7 +1923,10 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     }
                 }
 
-                check_expr(body, &arm_scope, errors, span);
+                match body {
+                    Expr::Block(stmts) => check_stmts(stmts, &mut arm_scope, errors),
+                    _ => check_expr(body, &arm_scope, errors, span),
+                }
             }
 
             // Skip exhaustiveness entirely when the scrutinee's enum type
@@ -2875,6 +2880,10 @@ fn is_unit_call(expr: &Expr, scope: &Scope) -> bool {
             .and_then(|s| scope.methods.get(&s).and_then(|m| m.get(method)).map(|(_, ret)| ret == "()"))
             .unwrap_or(false),
         Expr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|(_, body)| is_unit_call(body, scope)),
+        Expr::Block(stmts) => match stmts.last() {
+            Some(Stmt { kind: StmtKind::ExprStmt(e), .. }) => is_unit_call(e, scope),
+            _ => true,
+        },
         _ => false,
     }
 }
@@ -2909,6 +2918,7 @@ fn forbid_unit_operands(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>
             let unit = arms.iter().any(|(_, b)| is_unit_call(b, scope));
             let valued = arms.iter().any(|(_, b)| {
                 matches!(b, Expr::Literal(_) | Expr::Binary { .. } | Expr::List(_) | Expr::Tuple(_) | Expr::Cast { .. } | Expr::StructInit { .. })
+                    || (matches!(b, Expr::Block(_)) && !is_unit_call(b, scope))
             });
             if unit && valued {
                 push_diag(errors, span, "the arms of this `match` disagree: some produce a value and others (like `print`) produce none".to_string());

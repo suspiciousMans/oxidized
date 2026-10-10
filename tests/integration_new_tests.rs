@@ -2561,3 +2561,15 @@ fn composite_values_where_a_primitive_is_declared_are_type_errors() {
         assert!(format!("{err:?}").contains("struct, enum or tuple"), "{src}: {err:?}");
     }
 }
+
+#[test]
+fn match_arm_blocks_are_type_checked() {
+    for (src, want) in [
+        ("fn main() { let x = match 1 { 1 => { print(\"a\") }, _ => \"b\" }\n print(x) }", "disagree"),
+        ("fn main() { match 1 { 1 => { let y = 2 }, _ => { print(y) } } }", "undefined variable `y`"),
+        ("fn main() { match 1 { 1 => { zzz = 1 }, _ => { print(1) } } }", "undeclared variable"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}

@@ -294,6 +294,7 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
             }
         }
         Expr::Cast { value, .. } => qualify_expr(value, alias, names),
+        Expr::Block(stmts) => qualify_stmts(stmts, alias, names),
         Expr::Match { scrutinee, arms } => {
             qualify_expr(scrutinee, alias, names);
             for (_, body) in arms {

@@ -613,6 +613,32 @@ evaluator can't finish — overflow, division by zero, an endless loop (it has a
 step budget) — silently falls back to running at runtime. See
 [`examples/const_eval.ox`](examples/const_eval.ox).
 
+#### Match arms with blocks
+
+An arm's body is either one expression or a `{ ... }` block of statements. A
+block runs its statements in order and its value is its last statement when
+that is an expression (otherwise it produces no value, like `print`). Blocks
+can assign to variables from the enclosing function, use `return`, `break` and
+`continue`, and declare their own `let`s (scoped to the arm):
+
+```
+match op {
+    Op::Push(n) => { stack = push(stack, n) },
+    Op::Add() => {
+        let a = stack[len(stack) - 1]
+        let b = stack[len(stack) - 2]
+        stack = push(slice(stack, 0, len(stack) - 2), a + b)
+    },
+    n => {
+        if n > 50 { return "huge" }
+        "small"        # the arm's value
+    }
+}
+```
+
+As with single-expression arms, either every arm produces a value or none
+does — the checker rejects a `match` that mixes the two.
+
 ### Calling Rust from oxidized (`fn native`)
 
 A `fn native` declaration says "this function is implemented by my Rust host,
@@ -860,8 +886,7 @@ a failed run left stale generated files behind.
   receiver's struct type is statically known (see "Methods" above).
 - Enums (see "Enums and pattern matching" above) support only tuple-style
   payloads, no struct-style `Variant { field: Type }` payload; a pattern's
-  bindings are always plain names, no nested/sub-patterns; and a `match`
-  arm's body is a single expression, not a statement block.
+  bindings are always plain names, no nested/sub-patterns.
 - Imports are flat text-inclusion by default, with per-file namespacing
   available opt-in via `import ... as alias` (see "Modules" above) — an
   unaliased import still just detects a colliding name rather than

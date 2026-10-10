@@ -198,6 +198,7 @@ fn describe_expr(expr: &Expr) -> &'static str {
     match expr {
         Expr::List(_) => "a list literal",
         Expr::Tuple(_) => "a tuple literal",
+        Expr::Block(_) => "a block",
         Expr::Index { .. } => "an index expression",
         Expr::FieldAccess { .. } => "a field access",
         Expr::StructInit { .. } => "a struct construction",
@@ -300,7 +301,7 @@ fn fold_expr(expr: &mut Expr, ev: &Evaluator) {
             args.iter_mut().for_each(|a| fold_expr(a, ev));
         }
         Expr::EnumInit { args, .. } => args.iter_mut().for_each(|a| fold_expr(a, ev)),
-        Expr::Lambda { body, .. } => fold_stmts(body, ev),
+        Expr::Lambda { body, .. } | Expr::Block(body) => fold_stmts(body, ev),
         Expr::Match { scrutinee, arms } => {
             fold_expr(scrutinee, ev);
             for (_, body) in arms {

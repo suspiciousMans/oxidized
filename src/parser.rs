@@ -1219,7 +1219,12 @@ impl<'a> Parser<'a> {
                 while self.peek() != Some(&Token::RBrace) {
                     let pattern = self.parse_pattern()?;
                     self.expect(Token::FatArrow)?;
-                    let body = self.parse_expr()?;
+                    // `=> { stmts }` — a block arm; anything else is one expression.
+                    let body = if self.peek() == Some(&Token::LBrace) {
+                        Expr::Block(self.parse_block()?)
+                    } else {
+                        self.parse_expr()?
+                    };
                     arms.push((pattern, body));
                     if self.peek() == Some(&Token::Comma) {
                         self.bump();

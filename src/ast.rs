@@ -110,6 +110,11 @@ pub enum Expr {
     /// (or one with a trailing comma, `(1,)`). Read back with `t.0` / `t[0]`
     /// or by destructuring in `let (a, b) = ...` and `match` patterns.
     Tuple(Vec<Expr>),
+    /// `{ stmt ... }` as the body of a `match` arm: the statements run in
+    /// order, and the arm's value is its last statement if that is an
+    /// expression statement (otherwise the arm produces no value). Only the
+    /// parser's match-arm rule builds one, so it never appears elsewhere.
+    Block(Vec<Stmt>),
     /// Unary operation: `-expr` or `!expr`
     Unary {
         op: UnOp,
@@ -450,7 +455,7 @@ impl Expr {
                 callee.is_simple() && args.iter().all(|a| a.is_simple())
             }
             Expr::Binary { .. } | Expr::Unary { .. } | Expr::Index { .. } 
-            | Expr::FieldAccess { .. } | Expr::List(_) | Expr::Tuple(_) => false,
+            | Expr::FieldAccess { .. } | Expr::List(_) | Expr::Tuple(_) | Expr::Block(_) => false,
             // StructInit, MethodCall, Lambda, EnumInit — not simple, need parens
             _ => false,
         }

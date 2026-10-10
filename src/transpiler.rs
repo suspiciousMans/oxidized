@@ -800,6 +800,7 @@ pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
 "##.to_string()
 }
 
+#[derive(Clone)]
 struct Ctx {
     vars: HashMap<String, Option<String>>,
     /// name -> struct name, for a variable statically known to hold a
@@ -904,8 +905,61 @@ impl Ctx {
     }
 }
 
+/// The direct children of `expr` that are themselves expressions (a lambda's
+/// and a block's statements are separate scopes and aren't included).
+fn expr_children(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Literal(_) | Expr::Ident(_) | Expr::Lambda { .. } | Expr::Block(_) => Vec::new(),
+        Expr::Unary { expr, .. } | Expr::Cast { value: expr, .. } | Expr::FieldAccess { target: expr, .. } => vec![expr],
+        Expr::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+        Expr::Call { callee, args } => std::iter::once(callee.as_ref()).chain(args.iter()).collect(),
+        Expr::List(items) | Expr::Tuple(items) => items.iter().collect(),
+        Expr::Index { target, index } => vec![target, index],
+        Expr::StructInit { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
+        Expr::MethodCall { receiver, args, .. } => std::iter::once(receiver.as_ref()).chain(args.iter()).collect(),
+        Expr::EnumInit { args, .. } => args.iter().collect(),
+        Expr::Match { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().map(|(_, b)| b)).collect(),
+    }
+}
+
+/// Every `match`-arm block reachable from `expr` without crossing a lambda.
+fn blocks_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a [Stmt]>) {
+    if let Expr::Block(stmts) = expr {
+        out.push(stmts);
+        return;
+    }
+    for child in expr_children(expr) {
+        blocks_in_expr(child, out);
+    }
+}
+
+/// The match-arm blocks inside the expressions `stmt` itself evaluates
+/// (nested `if`/`while`/`for` bodies are the caller's business).
+fn nested_blocks(stmt: &Stmt) -> Vec<&[Stmt]> {
+    let mut out = Vec::new();
+    match &stmt.kind {
+        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::ExprStmt(value) | StmtKind::Return(Some(value)) => {
+            blocks_in_expr(value, &mut out)
+        }
+        StmtKind::FieldAssign { target, value, .. } => {
+            blocks_in_expr(target, &mut out);
+            blocks_in_expr(value, &mut out);
+        }
+        StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => blocks_in_expr(cond, &mut out),
+        StmtKind::For { iterable, .. } => blocks_in_expr(iterable, &mut out),
+        _ => {}
+    }
+    out
+}
+
 fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut Vec<String>) {
     for stmt in stmts {
+        // A match-arm block is its own scope that can still see (and assign
+        // to) the enclosing names.
+        for block in nested_blocks(stmt) {
+            let mut block_seen = seen.clone();
+            collect_assigned(block, &mut block_seen, assigned);
+        }
         match &stmt.kind {
             StmtKind::Assign { name, .. } => {
                 if !assigned.contains(name) {
@@ -987,6 +1041,7 @@ fn count_uses_weighted(stmts: &[Stmt], counts: &mut HashMap<String, usize>, w: u
                     count_in_expr(a, counts, w);
                 }
             }
+            Expr::Block(stmts) => count_uses_weighted(stmts, counts, w),
             Expr::List(items) | Expr::Tuple(items) => {
                 for i in items {
                     count_in_expr(i, counts, w);
@@ -1209,6 +1264,9 @@ fn infer_type(expr: &Expr, ctx: &Ctx) -> Option<String> {
 /// it.
 fn collect_bound_names(stmts: &[Stmt], bound: &mut HashSet<String>) {
     for stmt in stmts {
+        for block in nested_blocks(stmt) {
+            collect_bound_names(block, bound);
+        }
         match &stmt.kind {
             StmtKind::Let { name, .. } => {
                 bound.insert(name.clone());
@@ -1254,6 +1312,7 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                     walk_expr(a, out);
                 }
             }
+            Expr::Block(stmts) => collect_referenced_names(stmts, out),
             Expr::List(items) | Expr::Tuple(items) => {
                 for i in items {
                     walk_expr(i, out);
@@ -1526,6 +1585,7 @@ fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                 walk(callee, f);
                 args.iter().for_each(|a| walk(a, f));
             }
+            Expr::Block(stmts) => visit_exprs(stmts, f),
             Expr::List(items) | Expr::Tuple(items) => items.iter().for_each(|i| walk(i, f)),
             Expr::Index { target, index } => {
                 walk(target, f);
@@ -1700,6 +1760,7 @@ fn rename_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
                 rename_ident_in_expr(a, from, to);
             }
         }
+        Expr::Block(stmts) => rename_ident_in_stmts(stmts, from, to),
         Expr::List(items) | Expr::Tuple(items) => {
             for i in items {
                 rename_ident_in_expr(i, from, to);
@@ -2816,6 +2877,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             )
         }
         Expr::Match { scrutinee, arms } => emit_match(scrutinee, arms, ctx, expected.as_deref()),
+        Expr::Block(_) => unreachable!("a block only appears as a match arm body, which `emit_match` handles"),
     }
 }
 
@@ -2973,24 +3035,34 @@ fn pattern_code(pattern: &Pattern, subject: &str, ctx: &Ctx) -> (String, String,
     }
 }
 
+/// A `=> { ... }` arm: its statements, then its value — the last statement
+/// when that is an expression statement, otherwise nothing (the block is a
+/// unit expression, which the checker keeps from being used as a value).
+fn emit_block_arm(stmts: &[Stmt], ctx: &mut Ctx, expected: Option<&str>) -> String {
+    let mut out = String::new();
+    let (body, tail) = match stmts.split_last() {
+        Some((last, rest)) if matches!(last.kind, StmtKind::ExprStmt(_)) => (rest, Some(last)),
+        _ => (stmts, None),
+    };
+    for s in body {
+        emit_stmt(s, ctx, &mut out, "    ");
+    }
+    if let Some(Stmt { kind: StmtKind::ExprStmt(e), .. }) = tail {
+        out.push_str(&strip_outer_parens(emit_expr_typed(e, ctx, expected.map(|s| s.to_string()))));
+    }
+    out
+}
+
 fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: Option<&str>) -> String {
-    let scrutinee_code = emit_expr_typed(scrutinee, ctx, Some("DynamicValue".into()));
+    let scrutinee_code = strip_outer_parens(emit_expr_typed(scrutinee, ctx, Some("DynamicValue".into())));
 
     let mut chain = String::new();
     for (pattern, body) in arms {
         let (test, prelude, bound) = pattern_code(pattern, "__match_scrutinee", ctx);
 
-        let mut arm_ctx = Ctx::new();
-        arm_ctx.vars = ctx.vars.clone();
-        arm_ctx.var_struct_types = ctx.var_struct_types.clone();
-        arm_ctx.funcs = ctx.funcs.clone();
-        arm_ctx.native_fns = ctx.native_fns.clone();
-        arm_ctx.methods = ctx.methods.clone();
-        arm_ctx.method_return_structs = ctx.method_return_structs.clone();
-        arm_ctx.enums = ctx.enums.clone();
-        arm_ctx.mutable_captures = ctx.mutable_captures.clone();
-        arm_ctx.assigned = ctx.assigned.clone();
-        arm_ctx.use_counts = ctx.use_counts.clone();
+        // Everything the enclosing scope knows (including the return type, so a
+        // `return` inside a block arm converts its value correctly).
+        let mut arm_ctx = ctx.clone();
         for name in &bound {
             arm_ctx.vars.insert(name.clone(), None);
             // Each binding is a fresh, arm-local `let ... = ....clone();`
@@ -3000,7 +3072,10 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
             // than once in that one expression.
             arm_ctx.use_counts.insert(name.clone(), 2);
         }
-        let body_code = strip_outer_parens(emit_expr_typed(body, &arm_ctx, expected.map(|s| s.to_string())));
+        let body_code = match body {
+            Expr::Block(stmts) => emit_block_arm(stmts, &mut arm_ctx, expected),
+            _ => strip_outer_parens(emit_expr_typed(body, &arm_ctx, expected.map(|s| s.to_string()))),
+        };
 
         chain.push_str(&format!("if {test} {{\n{prelude}{body_code}\n}} else "));
     }
