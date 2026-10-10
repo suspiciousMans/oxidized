@@ -99,6 +99,10 @@ struct Scope {
     /// a struct-typed param to `"DynamicValue"`, hiding a mismatch like
     /// `a + 1` against `__add__(self, other: V)` from `check_arg_types`.
     method_operand_types: HashMap<String, HashMap<String, Option<String>>>,
+    /// struct name -> methods that assign to their receiver (`self.f = ...`),
+    /// so a call through an unknown-typed receiver can be checked to have a
+    /// variable to write the change back to.
+    mutating_methods: HashMap<String, std::collections::HashSet<String>>,
     /// enum name -> its declared variants (name, payload types), in
     /// declaration order.
     enums: HashMap<String, Vec<(String, Vec<TypeAnn>)>>,
@@ -155,6 +159,7 @@ impl Scope {
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
             method_operand_types: HashMap::new(),
+            mutating_methods: HashMap::new(),
             ret_category: Ty::Unknown,
             enums,
             generic_funcs: HashMap::new(),
@@ -259,6 +264,15 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     register_fn_signatures(program, &mut scope.funcs);
     register_struct_defs(program, &mut scope.structs);
     register_methods(program, &mut scope.methods, &mut scope.method_return_structs, &mut scope.method_operand_types);
+    for stmt in program {
+        if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
+            scope
+                .mutating_methods
+                .entry(struct_name.clone())
+                .or_default()
+                .extend(crate::transpiler::mutating_methods_of(methods));
+        }
+    }
     register_enum_defs(program, &mut scope.enums);
     register_generic_funcs(program, &mut scope.generic_funcs);
     register_generic_structs(program, &mut scope.generic_structs);
@@ -936,6 +950,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
             inner.method_operand_types = scope.method_operand_types.clone();
+            inner.mutating_methods = scope.mutating_methods.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -1123,6 +1138,7 @@ fn check_impl_methods(
         inner.methods = scope.methods.clone();
         inner.method_return_structs = scope.method_return_structs.clone();
         inner.method_operand_types = scope.method_operand_types.clone();
+        inner.mutating_methods = scope.mutating_methods.clone();
         inner.enums = scope.enums.clone();
         inner.generic_funcs = scope.generic_funcs.clone();
         inner.generic_structs = scope.generic_structs.clone();
@@ -1651,11 +1667,34 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         ));
                     }
                 },
+                // The receiver's struct isn't known statically (an element of
+                // a list, a parameter naming a trait, ...): the call is
+                // dispatched at runtime on the value's struct name, so it is
+                // valid as long as some struct defines the method with a
+                // matching argument count.
                 None => {
-                    push_diag(errors, span, format!(
-                        "cannot call method `{method}` on a value of unknown type — method calls \
-                         require a receiver whose struct type is statically known"
-                    ));
+                    let candidates: Vec<(&String, usize)> = scope
+                        .methods
+                        .iter()
+                        .filter_map(|(s, m)| m.get(method).map(|(params, _)| (s, params.len().saturating_sub(1))))
+                        .collect();
+                    if candidates.is_empty() {
+                        push_diag(errors, span, format!("no struct defines a method `{method}`"));
+                    }
+                    for (s, want) in &candidates {
+                        if *want != args.len() {
+                            push_diag(errors, span, format!(
+                                "call to method `{s}.{method}` has {} argument(s), expected {want}", args.len()
+                            ));
+                        }
+                    }
+                    let mutates = scope.mutating_methods.values().any(|m| m.contains(method));
+                    if mutates && !matches!(receiver.as_ref(), Expr::Ident(_)) {
+                        push_diag(errors, span, format!(
+                            "`{method}` changes its receiver, so it can only be called through a variable here — \
+                             the receiver is a temporary whose change would be lost"
+                        ));
+                    }
                 }
             }
         }
@@ -1673,6 +1712,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
             inner.method_operand_types = scope.method_operand_types.clone();
+            inner.mutating_methods = scope.mutating_methods.clone();
             inner.enums = scope.enums.clone();
             inner.generic_funcs = scope.generic_funcs.clone();
             inner.generic_structs = scope.generic_structs.clone();
@@ -1771,6 +1811,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 arm_scope.methods = scope.methods.clone();
                 arm_scope.method_return_structs = scope.method_return_structs.clone();
                 arm_scope.method_operand_types = scope.method_operand_types.clone();
+                arm_scope.mutating_methods = scope.mutating_methods.clone();
                 arm_scope.enums = scope.enums.clone();
                 arm_scope.generic_funcs = scope.generic_funcs.clone();
                 arm_scope.generic_structs = scope.generic_structs.clone();
@@ -2201,14 +2242,16 @@ assert(true, "ok")"#);
     }
 
     #[test]
-    fn catches_method_call_on_unknown_receiver() {
+    fn method_call_on_unknown_receiver_is_dispatched_at_runtime() {
         let errors = check_source(
             "struct Point {\n    x: Int,\n    y: Int\n}\n\
              impl Point {\n    fn dist(self) -> Int {\n        return self.x\n    }\n}\n\
              fn make() {\n    return Point(x: 1, y: 2)\n}\n\
              let p = make()\nprint(p.dist())",
         );
-        assert!(errors.iter().any(|e| e.contains("unknown type")));
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check_source("let p = 1\nprint(p.nobody())");
+        assert!(errors.iter().any(|e| e.contains("no struct defines a method `nobody`")));
     }
 
     #[test]

@@ -52,10 +52,10 @@ impl Shape for Circle {
     }
 }
 
-// Dispatch is static: a method call needs a receiver whose struct type the
-// checker knows, so a trait name can't be used as a dynamic "any Shape"
-// parameter type. `fn describe(s) { print(s.name()) }` is rejected for that
-// reason — write one call per concrete type instead.
+// Where the receiver's struct is known the call is resolved at compile time;
+// where it isn't (a list element, an unannotated parameter such as
+// `fn describe(s) { print(s.name()) }`) it is dispatched at runtime on the
+// value's struct name — see tests/programs/dynamic_dispatch.ox.
 
 fn main() {
     let r = Rect(w: 3.0, h: 4.0)

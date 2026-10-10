@@ -2512,3 +2512,25 @@ fn none_where_a_concrete_type_is_declared_is_a_type_error() {
     // Struct-typed (and unannotated) slots may still hold None.
     assert!(pipeline::compile("struct N { v: Int }\nfn f(n: N) { print(1) }\nfn main() { f(None) }").is_ok());
 }
+
+#[test]
+fn method_calls_on_receivers_of_unknown_type_are_checked() {
+    for (src, want) in [
+        ("struct C { n: Int }\nimpl C { fn tick(self) { self.n = self.n + 1 } }\nfn main() { let cs = [C(n: 1)]\n cs[0].tick() }", "can only be called through a variable"),
+        ("struct C { n: Int }\nimpl C { fn add(self, k: Int) -> Int { return self.n + k } }\nfn f(x) { return x.add(1, 2) }\nfn main() { print(f(C(n: 1))) }", "expected 1"),
+        ("fn f(x) { return x.nope() }\nfn main() { print(1) }", "no struct defines a method `nope`"),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn calling_a_missing_method_on_a_runtime_struct_panics_clearly() {
+    let src = "struct A { n: Int }\nstruct B { n: Int }\nimpl A { fn hi(self) -> Int { return 1 } }\nfn call(x) { return x.hi() }\nfn main() { print(call(B(n: 1))) }";
+    let rs = run_oxidized(src, "dyn_missing_method.ox");
+    let bin = rustc(&rs);
+    let out = pipeline::run_captured(&bin).expect("ran");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("struct `B` has no method `hi`"));
+}

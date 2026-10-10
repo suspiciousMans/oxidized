@@ -1588,7 +1588,7 @@ fn assigns_field_of(stmts: &[Stmt], name: &str) -> bool {
 /// The methods (by unmangled name) in one `impl` block that mutate their
 /// receiver: those assigning to a field of `self`, plus — to a fixpoint —
 /// those calling such a method on `self`.
-fn mutating_methods_of(methods: &[FunctionDef]) -> HashSet<String> {
+pub(crate) fn mutating_methods_of(methods: &[FunctionDef]) -> HashSet<String> {
     let mut mutating = HashSet::new();
     loop {
         let before = mutating.len();
@@ -1872,10 +1872,71 @@ pub fn transpile(program: &[Stmt]) -> String {
         ""
     };
 
-    let dispatch = emit_operator_dispatch(&ctx);
+    let dispatch = format!("{}\n{}", emit_operator_dispatch(&ctx), emit_method_dispatch(&ctx));
     format!("{header}\n{natives_use}\n{dispatch}\n{body}\n")
 }
 
+
+/// A method call whose receiver's struct type isn't known statically: routed
+/// through the generated `__ox_call_method`, which looks the struct up by its
+/// runtime name. A method that changes its receiver writes the result back to
+/// the receiver variable (the checker guarantees there is one).
+fn emit_dynamic_method_call(receiver: &Expr, method: &str, args: &[Expr], ctx: &Ctx, expected: Option<&str>) -> String {
+    let args_code: Vec<String> = args.iter().map(|a| emit_arg(a, ctx, Some("DynamicValue".into()))).collect();
+    let recv = emit_expr_typed(receiver, ctx, Some("DynamicValue".into()));
+    let mutates = ctx.mutating_methods.values().any(|m| m.contains(method));
+    let call = format!("__ox_call_method(\"{method}\", &mut __ox_recv, vec![{}])", args_code.join(", "));
+    let code = match receiver {
+        Expr::Ident(name) if mutates => {
+            let write_back = assign_target("", name, "__ox_recv", ctx);
+            format!("{{ let mut __ox_recv = {recv}; let __ox_ret = {call}; {write_back} __ox_ret }}")
+        }
+        _ => format!("{{ let mut __ox_recv = {recv}; {call} }}"),
+    };
+    match expected {
+        None | Some("DynamicValue") => code,
+        Some(et) => unwrap_from_dynamic(&code, et),
+    }
+}
+
+/// `__ox_call_method(name, &mut receiver, args)`: runtime dispatch of a method
+/// call on a struct value of statically unknown type, to `{Struct}_{method}`.
+fn emit_method_dispatch(ctx: &Ctx) -> String {
+    let mut arms = Vec::new();
+    let mut structs: Vec<_> = ctx.methods.keys().collect();
+    structs.sort();
+    for struct_name in structs {
+        let table = &ctx.methods[struct_name];
+        let mut names: Vec<_> = table.keys().collect();
+        names.sort();
+        for method in names {
+            let (param_types, ret_ty) = &table[method];
+            let mutating = ctx
+                .mutating_methods
+                .get(struct_name.as_str())
+                .is_some_and(|m| m.contains(method.as_str()));
+            let mangled = rust_ident(&format!("{struct_name}_{method}"));
+            let wanted = param_types.len().saturating_sub(1);
+            let mut call_args = vec![if mutating { "recv".to_string() } else { "recv.clone()".to_string() }];
+            for (i, pt) in param_types.iter().enumerate().skip(1) {
+                call_args.push(unwrap_from_dynamic(&format!("args[{}].clone()", i - 1), pt));
+            }
+            let call = format!("{mangled}({})", call_args.join(", "));
+            let value = if ret_ty == "()" {
+                format!("{{ {call}; DynamicValue::None }}")
+            } else {
+                convert_call_result(&call, ret_ty, Some("DynamicValue"))
+            };
+            arms.push(format!(
+                "        (\"{struct_name}\", \"{method}\") => {{\n            if args.len() != {wanted} {{ panic!(\"method `{struct_name}.{method}` takes {wanted} argument(s), got {{}}\", args.len()); }}\n            {value}\n        }}\n"
+            ));
+        }
+    }
+    format!(
+        "#[allow(unused_variables, unreachable_code, unused_mut, dead_code)]\nfn __ox_call_method(name: &str, recv: &mut DynamicValue, args: Vec<DynamicValue>) -> DynamicValue {{\n    let sname = match &*recv {{ DynamicValue::Struct(n, _) => n.clone(), other => panic!(\"type error: cannot call method `{{}}` on {{:?}}\", name, other) }};\n    match (sname.as_str(), name) {{\n{}        (s, m) => panic!(\"struct `{{}}` has no method `{{}}`\", s, m),\n    }}\n}}\n",
+        arms.concat()
+    )
+}
 
 /// The runtime fallback for an overloaded operator whose left operand's
 /// struct type wasn't known statically (`w.v + w.v`, `xs[0] + xs[1]`, a
@@ -2676,9 +2737,10 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             // typecheck already rejected any receiver whose struct type
             // isn't statically resolvable this same way — see
             // `typecheck::struct_type_of`.
-            let struct_name = struct_type_of(receiver, ctx)
-                .expect("typecheck guarantees a resolvable struct receiver for a MethodCall");
-            emit_method_call(&struct_name, method, receiver, args, ctx, expected.as_deref())
+            match struct_type_of(receiver, ctx) {
+                Some(struct_name) => emit_method_call(&struct_name, method, receiver, args, ctx, expected.as_deref()),
+                None => emit_dynamic_method_call(receiver, method, args, ctx, expected.as_deref()),
+            }
         }
         Expr::List(items) => {
             let items_str: Vec<String> = items.iter().map(|i| emit_expr(i, ctx)).collect();

@@ -541,10 +541,17 @@ impl Shape for Rect {
 ```
 
 A struct can implement several traits and also have a plain `impl` block.
-Dispatch is **static**: a method call needs a receiver whose struct type is
-known, so a trait name can't stand in for "any Shape" as a parameter type.
-There are no trait bounds on generics and no default method bodies. See
-[`examples/traits.ox`](examples/traits.ox).
+Where the receiver's struct is known (a `let` of a construction, an annotated
+parameter) the call is resolved at compile time. Where it isn't — an element of
+a list, or an unannotated parameter like `fn describe(s) { s.area() }` — the call
+is dispatched at runtime on the value's struct name, so a trait works as an
+"any Shape" without a trait object type. The checker requires some struct to
+define the method with a matching argument count; a struct that doesn't have it
+panics clearly when the call runs. A method that *changes* its receiver can only
+be called through a variable in that case (so there is somewhere to write the
+change back), and values are passed by value, so `fn bump(c) { c.tick() }`
+changes only its own copy. There are no trait bounds on generics and no default
+method bodies. See [`examples/traits.ox`](examples/traits.ox).
 
 ### Recursive structs
 
@@ -874,8 +881,7 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
-- Traits are static-dispatch only (no trait objects, bounds on generics, or
-  default methods), and operator overloading covers `+ - * /` and unary `-`
+- Traits have no bounds on generics and no default method bodies, and operator overloading covers `+ - * /` and unary `-`
   only, dispatched on the left operand.
 - A tuple's size is checked at compile time against a literal or an
   annotation, but a tuple returned from a call is only checked when it is

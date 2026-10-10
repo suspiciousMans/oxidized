@@ -298,11 +298,13 @@ These require architectural decisions and system-level thinking. Safer after Pha
 - **Status:** ✅ Done
 - **Depends on:** Nothing hard, but big change to type system
 - **Design decisions (as built):**
-  - **Static dispatch only** — a trait impl's methods join the struct's one
-    flat method table and transpile to `{Struct}_{method}` free functions,
-    exactly like inherent methods. No vtables, and no trait-typed values:
-    a method call still needs a receiver whose struct type is statically
-    known, so a trait name can't be used as an "any Shape" parameter type.
+  - **Static first, runtime when needed** — a trait impl's methods join the
+    struct's one flat method table and transpile to `{Struct}_{method}` free
+    functions, exactly like inherent methods. A call whose receiver's struct
+    is known is resolved at compile time; one whose receiver isn't (a list
+    element, an unannotated parameter) goes through a generated
+    `__ox_call_method` that dispatches on the value's struct name — which is
+    what lets a function take "any Shape" without trait-object syntax.
   - **No trait bounds on generics** — out of scope; generics stay the
     existing lenient consistency check.
   - **No default implementations** — a trait method is a bodyless
@@ -428,8 +430,7 @@ Each Opus item is independent; pick based on what matters most (recursive struct
   indirection, `__add__`-style arithmetic-only operator methods dispatched
   on the left operand, and literal-argument-only const folding that falls
   back to runtime on any failure.
-- Still open (deliberately out of scope): dynamic dispatch / trait objects,
-  trait bounds on generics, default trait method implementations,
+- Still open (deliberately out of scope): trait bounds on generics, default trait method implementations,
   overloadable comparison operators, and const folding through
   non-literal-but-known values.
 
