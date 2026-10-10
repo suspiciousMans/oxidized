@@ -1119,6 +1119,84 @@ pub fn map_try_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
     }
 }
 
+// Fallible counterparts of the functions that panic: same arguments, but a
+// bad input gives `Result::Err(message)` instead of a panic.
+pub fn try_index(target: DynamicValue, i: DynamicValue) -> DynamicValue {
+    let i = i.as_i64();
+    let len = match &target {
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => items.len(),
+        DynamicValue::Str(s) => s.chars().count(),
+        other => panic!("type error: try_index() expects a List, Tuple or String, got {:?}", other),
+    };
+    if i < 0 || i as usize >= len {
+        return __ox_result_err(format!("index {i} out of bounds (len {len})"));
+    }
+    __ox_result_ok(target.index(i))
+}
+
+pub fn try_slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> DynamicValue {
+    let (s, e) = (start.as_i64(), end.as_i64());
+    let len = match &val {
+        DynamicValue::List(items) => items.len(),
+        DynamicValue::Str(t) => t.chars().count(),
+        other => panic!("type error: try_slice() expects a List or String, got {:?}", other),
+    } as i64;
+    if s < 0 || e < s || e > len {
+        return __ox_result_err(format!("slice {s}..{e} out of range (len {len})"));
+    }
+    __ox_result_ok(slice(val, start, end))
+}
+
+pub fn try_ord(s: DynamicValue) -> DynamicValue {
+    let s = s.as_string();
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => __ox_result_ok(DynamicValue::Int(c as i64)),
+        _ => __ox_result_err(format!("ord() expects a one-character String, got \"{s}\"")),
+    }
+}
+
+pub fn try_chr(n: DynamicValue) -> DynamicValue {
+    let n = n.as_i64();
+    match if (0..=0x10FFFF).contains(&n) { std::char::from_u32(n as u32) } else { None } {
+        Some(c) => __ox_result_ok(DynamicValue::Str(c.to_string())),
+        None => __ox_result_err(format!("{n} is not a valid code point")),
+    }
+}
+
+pub fn checked_add(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_add(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in +".to_string()),
+    }
+}
+
+pub fn checked_sub(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_sub(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in -".to_string()),
+    }
+}
+
+pub fn checked_mul(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_mul(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in *".to_string()),
+    }
+}
+
+/// Turns the exit value of `main` into a process exit code: an `Err`
+/// escaping `main` prints `error: <message>` to stderr and exits 1.
+fn __ox_main_result(v: DynamicValue) -> i32 {
+    match v {
+        DynamicValue::Enum(name, variant, payload) if name == "Result" && variant == "Err" => {
+            eprintln!("error: {}", payload[0].to_string());
+            1
+        }
+        _ => 0,
+    }
+}
+
 fn __ox_expect_result(r: &DynamicValue, caller: &str) {
     if !matches!(r, DynamicValue::Enum(name, ..) if name == "Result") {
         panic!("type error: {caller}() expects a Result, got {:?}", r);
@@ -1158,6 +1236,38 @@ pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
         DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" => payload.remove(0),
         DynamicValue::Enum(..) => default,
         _ => unreachable!(),
+    }
+}
+
+/// `map_err(r, f)`: an `Err(e)` becomes `Err(f(e))`; an `Ok` is unchanged.
+pub fn map_err(r: DynamicValue, f: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "map_err");
+    match (r, f) {
+        (DynamicValue::Enum(n, v, payload), DynamicValue::Function(f)) if v == "Err" => {
+            let e = f.call(vec![payload[0].clone()]);
+            let e = match e { DynamicValue::Str(s) => s, other => other.to_string() };
+            DynamicValue::Enum(n, v, vec![DynamicValue::Str(e)])
+        }
+        (r, DynamicValue::Function(_)) => r,
+        (_, other) => panic!("type error: map_err() expects a function, got {:?}", other),
+    }
+}
+
+/// `ok_or(v, msg)`: `None` becomes `Err(msg)`, any other value `Ok(v)`.
+pub fn ok_or(v: DynamicValue, msg: DynamicValue) -> DynamicValue {
+    match v {
+        DynamicValue::None => __ox_result_err(msg.to_string()),
+        other => __ox_result_ok(other),
+    }
+}
+
+/// `unwrap_or_else(r, f)`: the `Ok` payload, or `f(message)` for an `Err`.
+pub fn unwrap_or_else(r: DynamicValue, f: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "unwrap_or_else");
+    match (r, f) {
+        (DynamicValue::Enum(_, v, mut payload), _) if v == "Ok" => payload.remove(0),
+        (DynamicValue::Enum(_, _, payload), DynamicValue::Function(f)) => f.call(vec![payload[0].clone()]),
+        (_, other) => panic!("type error: unwrap_or_else() expects a function, got {:?}", other),
     }
 }
 "##.to_string()
@@ -2332,7 +2442,7 @@ pub fn transpile(program: &[Stmt]) -> String {
                     })
                     .collect();
                 let ret_ty = if fd.name == "main" {
-                    "()".into()
+                    if body_returns_value(&fd.body) { "DynamicValue".into() } else { "()".into() }
                 } else {
                     match &fd.return_type {
                         Some(t) => rust_type_for(t),
@@ -2386,7 +2496,9 @@ pub fn transpile(program: &[Stmt]) -> String {
     let has_main = program
         .iter()
         .any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native));
-    let wrapper = if has_main { MAIN_WRAPPER } else { "" };
+    let main_returns_value = program.iter().any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native && body_returns_value(&fd.body)));
+    let main_call = if main_returns_value { "__ox_main_result(main__user())" } else { "{ main__user(); 0 }" };
+    let wrapper = if has_main { MAIN_WRAPPER.replace("__OX_MAIN_CALL__", main_call) } else { String::new() };
     format!("{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
 }
 
@@ -2400,19 +2512,20 @@ pub fn transpile(program: &[Stmt]) -> String {
 const MAIN_WRAPPER: &str = r##"
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    let run = || { __ox_set_stack_base(); main__user() };
+    let run = || { __ox_set_stack_base(); __OX_MAIN_CALL__ };
     match std::thread::Builder::new().stack_size(1 << 30).spawn(run) {
-        Ok(handle) => {
-            if handle.join().is_err() {
-                std::process::exit(101);
-            }
-        }
-        Err(_) => main__user(),
+        Ok(handle) => match handle.join() {
+            Ok(0) => {}
+            Ok(code) => std::process::exit(code),
+            Err(_) => std::process::exit(101),
+        },
+        Err(_) => { let code = { __OX_MAIN_CALL__ }; if code != 0 { std::process::exit(code); } }
     }
 }
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    main__user();
+    let code = { __OX_MAIN_CALL__ };
+    if code != 0 { std::process::exit(code); }
 }
 "##;
 
@@ -2903,13 +3016,25 @@ fn emit_place(expr: &Expr, ctx: &Ctx, pre: &mut Vec<String>) -> String {
 /// (only ever called for side effects, e.g. `fn log(msg) { print(msg) }`)
 /// apart from an untyped function that actually returns a `DynamicValue`.
 pub(crate) fn body_returns_value(stmts: &[Stmt]) -> bool {
+    body_has_value_return(stmts) || body_has_try(stmts)
+}
+
+/// Whether the body (not nested fns/closures) contains an `expr?`, which
+/// `return`s the `Err` from inside an expression.
+pub(crate) fn body_has_try(stmts: &[Stmt]) -> bool {
+    let mut found = false;
+    visit_exprs(stmts, &mut |e| found |= crate::parser::is_try_match(e));
+    found
+}
+
+fn body_has_value_return(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Return(Some(_)) => true,
         StmtKind::If { then_block, else_block, .. } => {
-            body_returns_value(then_block)
-                || else_block.as_ref().is_some_and(|eb| body_returns_value(eb))
+            body_has_value_return(then_block)
+                || else_block.as_ref().is_some_and(|eb| body_has_value_return(eb))
         }
-        StmtKind::While { body, .. } | StmtKind::For { body, .. } => body_returns_value(body),
+        StmtKind::While { body, .. } | StmtKind::For { body, .. } => body_has_value_return(body),
         _ => false,
     })
 }
@@ -2926,7 +3051,7 @@ pub(crate) fn body_returns_value(stmts: &[Stmt]) -> bool {
 /// declared return type.
 fn fn_return_type(fd: &FunctionDef) -> String {
     if fd.name == "main" {
-        "()".into()
+        if body_returns_value(&fd.body) { "DynamicValue".into() } else { "()".into() }
     } else if let Some(t) = fd.return_type.as_ref() {
         rust_type_for(t)
     } else if body_returns_value(&fd.body) {

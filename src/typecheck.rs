@@ -582,7 +582,7 @@ fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>
     // can't coexist with `return <value>` (untyped) or a declared return type.
     let (mut has_value, mut has_bare) = (false, false);
     collect_returns(&fd.body, &mut has_value, &mut has_bare);
-    if fd.name == "main" && has_value {
+    if fd.name == "main" && has_value && main_returns_non_result(&fd.body) {
         push_diag(errors, span, "`main` can't return a value".to_string());
     }
     if has_bare && (has_value || (fd.return_type.is_some() && fd.name != "main")) {
@@ -966,6 +966,16 @@ const BUILTIN_FNS: &[&str] = &[
     "is_err",
     "unwrap",
     "unwrap_or",
+    "try_index",
+    "try_slice",
+    "try_ord",
+    "try_chr",
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "map_err",
+    "ok_or",
+    "unwrap_or_else",
     "sort",
     "sort_by",
     "reverse",
@@ -992,7 +1002,9 @@ const BUILTIN_ARITY: &[(&str, usize)] = &[
     ("round", 1), ("upper", 1), ("lower", 1), ("trim", 1), ("split", 2), ("join", 2),
     ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("replace", 3), ("parse_int", 1),
     ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1),
-    ("unwrap", 1), ("unwrap_or", 2), ("sort", 1), ("sort_by", 2), ("reverse", 1), ("sum", 1),
+    ("unwrap", 1), ("unwrap_or", 2), ("try_index", 2), ("try_slice", 3), ("try_ord", 1),
+    ("try_chr", 1), ("checked_add", 2), ("checked_sub", 2), ("checked_mul", 2), ("map_err", 2),
+    ("ok_or", 2), ("unwrap_or_else", 2), ("sort", 1), ("sort_by", 2), ("reverse", 1), ("sum", 1),
     ("chars", 1), ("ord", 1), ("chr", 1), ("index_of", 2), ("bit_and", 2), ("bit_or", 2),
     ("bit_xor", 2), ("bit_not", 1), ("shl", 2), ("shr", 2),
 ];
@@ -2098,6 +2110,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Match { scrutinee, arms } => {
             check_expr(scrutinee, scope, errors, span);
+            if crate::parser::is_try_match(expr) {
+                check_try_operand(scrutinee, scope, errors, span);
+            }
             let enum_name = enum_type_of(scrutinee, scope);
             let declared_variants = enum_name.as_ref().and_then(|n| scope.enums.get(n));
 
@@ -3258,6 +3273,10 @@ fn pattern_is_irrefutable(pattern: &Pattern) -> bool {
 /// Whether `stmts` (not descending into nested `fn`s) contain a
 /// `return <value>` and/or a bare `return`.
 fn collect_returns(stmts: &[Stmt], has_value: &mut bool, has_bare: &mut bool) {
+    // An `expr?` returns the `Err` from inside an expression.
+    if crate::transpiler::body_has_try(stmts) {
+        *has_value = true;
+    }
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Return(Some(_)) => *has_value = true,
@@ -3274,6 +3293,37 @@ fn collect_returns(stmts: &[Stmt], has_value: &mut bool, has_bare: &mut bool) {
             _ => {}
         }
     }
+}
+
+/// `expr?` needs a `Result`: reject an operand whose type is statically
+/// known to be anything else (unknown types are left to the runtime).
+fn check_try_operand(operand: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    let known = match scope.category_of(operand) {
+        Ty::Unknown => enum_type_of(operand, scope)
+            .filter(|n| n != "Result")
+            .map(|n| format!("a `{n}` enum value"))
+            .or_else(|| struct_type_of(operand, scope).map(|n| format!("a `{n}` struct value"))),
+        t => Some(format!("{t:?}")),
+    };
+    if let Some(what) = known {
+        push_diag(errors, span, format!(
+            "`?` needs a Result (Ok/Err) to the left of it, but this expression is {what}"
+        ));
+    }
+}
+
+/// Whether `main` has a `return <value>` whose value isn't a literal
+/// `Result::Ok(..)`/`Result::Err(..)` — `main` may only end with a Result
+/// (an `Err` becomes `error: ..` on stderr and exit code 1; see README).
+fn main_returns_non_result(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(Some(e)) => !matches!(e, Expr::EnumInit { enum_name, .. } if enum_name == "Result"),
+        StmtKind::If { then_block, else_block, .. } => {
+            main_returns_non_result(then_block) || else_block.as_ref().is_some_and(|b| main_returns_non_result(b))
+        }
+        StmtKind::While { body, .. } | StmtKind::For { body, .. } => main_returns_non_result(body),
+        _ => false,
+    })
 }
 
 /// An expression that produces no value: a call to `print`/`assert`, to a

@@ -5,6 +5,16 @@
 use crate::ast::{Expr, Literal, Pattern, Span, Stmt, StmtKind, TypeAnn};
 use crate::lexer::Token;
 
+/// Reserved binding names of the `match` that `expr?` desugars to.
+pub const TRY_OK: &str = "__try_v";
+pub const TRY_ERR: &str = "__try_e";
+
+/// Whether `e` is the `match` built by `expr?` (see `Parser::try_postfix`).
+pub fn is_try_match(e: &Expr) -> bool {
+    matches!(e, Expr::Match { arms, .. } if arms.len() == 2
+        && matches!(&arms[0].0, Pattern::EnumVariant { bindings, .. } if bindings.len() == 1 && bindings[0] == TRY_OK))
+}
+
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -18,11 +28,14 @@ pub struct Parser<'a> {
     /// temporary plus one `let` per name); the statement-list loops drain it.
     pending: Vec<Stmt>,
     tuple_temps: usize,
+    /// Where `?` is being parsed: 0 = top level, 1 = a function body,
+    /// 2 = a closure body — see `try_postfix`.
+    fn_ctx: u8,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: None, pending: Vec::new(), tuple_temps: 0 };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: None, pending: Vec::new(), tuple_temps: 0, fn_ctx: 0 };
         p.advance();
         p
     }
@@ -30,7 +43,7 @@ impl<'a> Parser<'a> {
     /// Like `new`, but threads per-token source locations (from
     /// `lexer::tokenize_with_spans`) into parse-error messages.
     pub fn new_with_positions(tokens: &'a [Token], positions: &'a [(usize, usize)]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions), pending: Vec::new(), tuple_temps: 0 };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions), pending: Vec::new(), tuple_temps: 0, fn_ctx: 0 };
         p.advance();
         p
     }
@@ -375,7 +388,10 @@ impl<'a> Parser<'a> {
                 self.loc_at(self.pos.saturating_sub(1))
             ));
         } else {
-            self.parse_block()?
+            let saved = std::mem::replace(&mut self.fn_ctx, 1);
+            let body = self.parse_block();
+            self.fn_ctx = saved;
+            body?
         };
         Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body, is_native, is_const: false, is_default: false }))
     }
@@ -1048,6 +1064,9 @@ impl<'a> Parser<'a> {
                         field,
                     };
                 }
+            } else if self.peek() == Some(&Token::Question) {
+                self.bump();
+                expr = self.try_postfix(expr)?;
             } else if self.peek() == Some(&Token::As) {
                 // `expr as TypeName` — type cast suffix, binds tighter than
                 // binary ops (same precedence tier as `.` field access).
@@ -1062,6 +1081,41 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    /// `expr?` — desugared right here into
+    /// `match expr { Result::Ok(__try_v) => __try_v, Result::Err(__try_e) => { return Result::Err(__try_e) } }`
+    /// so every later pass already understands it. The names are reserved
+    /// markers (`is_try_match` recognizes the shape for the checker and for
+    /// return-type inference).
+    fn try_postfix(&mut self, expr: Expr) -> Result<Expr, String> {
+        let at = self.loc_at(self.pos.saturating_sub(2));
+        match self.fn_ctx {
+            0 => return Err(format!("`?` can only be used inside a function body{at}")),
+            2 => return Err(format!(
+                "`?` can't be used inside a closure: its `return` would only leave the closure — `match` on the Result there instead{at}"
+            )),
+            _ => {}
+        }
+        let sp = self.span_at(self.pos.saturating_sub(2));
+        let stmt = |kind| Stmt { kind, span: sp };
+        Ok(Expr::Match {
+            scrutinee: Box::new(expr),
+            arms: vec![
+                (
+                    Pattern::EnumVariant { variant: "Ok".into(), bindings: vec![TRY_OK.into()] },
+                    Expr::Ident(TRY_OK.into()),
+                ),
+                (
+                    Pattern::EnumVariant { variant: "Err".into(), bindings: vec![TRY_ERR.into()] },
+                    Expr::Block(vec![stmt(StmtKind::Return(Some(Expr::EnumInit {
+                        enum_name: "Result".into(),
+                        variant: "Err".into(),
+                        args: vec![Expr::Ident(TRY_ERR.into())],
+                    })))]),
+                ),
+            ],
+        })
     }
 
     /// Parses a comma-separated argument list up to (and consuming) the
@@ -1327,6 +1381,7 @@ impl<'a> Parser<'a> {
         let fail = |why: String| format!("bad string interpolation `{{{inner}}}`: {why}{}", self.loc_at(err_idx));
         let tokens = crate::lexer::tokenize(inner).map_err(&fail)?;
         let mut sub = Parser::new(&tokens);
+        sub.fn_ctx = self.fn_ctx;
         let expr = sub.parse_expr().map_err(&fail)?;
         if sub.pos < tokens.len() {
             return Err(fail("expected a single expression".into()));
@@ -1352,8 +1407,10 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some(&Token::RArrow) {
                     return Err(format!("lambda cannot have a return type annotation{}", self.loc()));
                 }
-                let body = self.parse_block()?;
-                Ok(Expr::Lambda { params, body })
+                let saved = std::mem::replace(&mut self.fn_ctx, 2);
+                let body = self.parse_block();
+                self.fn_ctx = saved;
+                Ok(Expr::Lambda { params, body: body? })
             }
             Token::If => self.parse_if_expr(),
             Token::Match => {
