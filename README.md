@@ -493,7 +493,8 @@ print("{{literal}} braces")      # {{ and }} are literal braces
 ```
 
 An empty `{}` is left exactly as written, so placeholder-style text keeps
-working. An unclosed `{` or an expression that doesn't parse is a compile
+working. The expression may contain string literals of its own
+(`"{map_get(m, "k")}"`). An unclosed `{` or an expression that doesn't parse is a compile
 error. Interpolation is pure sugar — `"a{x}b"` is `"a" + (x as String) + "b"`.
 
 ### Tuples
