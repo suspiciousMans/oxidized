@@ -80,6 +80,29 @@ fn user_fn_ident(name: &str, ctx: &Ctx) -> String {
 
 pub fn runtime_header() -> String {
     r##"
+// Stack guard: the generated `main` runs the program on a big-stack thread and
+// records where that stack starts; every user function entry calls
+// `__ox_stack_check`, so unbounded recursion becomes a readable panic (exit
+// code 101) rather than a native stack-overflow abort. Base 0 (wasm, or the
+// thread could not be created) disables the check.
+const __OX_STACK_BUDGET: usize = (1 << 30) - (32 << 20);
+thread_local! { static __OX_STACK_BASE: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+pub fn __ox_set_stack_base() {
+    let marker = 0u8;
+    __OX_STACK_BASE.with(|b| b.set(&marker as *const u8 as usize));
+}
+#[inline]
+pub fn __ox_stack_check() {
+    let base = __OX_STACK_BASE.with(|b| b.get());
+    if base != 0 {
+        let marker = 0u8;
+        let here = &marker as *const u8 as usize;
+        if base.wrapping_sub(here) > __OX_STACK_BUDGET {
+            panic!("recursion limit exceeded: the call stack is full (unbounded recursion?)");
+        }
+    }
+}
+
 // A first-class function value: Rc gives cheap Clone regardless of the
 // underlying closure's own Cloneness (dyn Fn can't derive it), and the
 // manual Debug/PartialEq/PartialOrd impls below let DynamicValue keep
@@ -215,6 +238,8 @@ impl PartialEq for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => a == b,
             (DynamicValue::Float(a), DynamicValue::Float(b)) => (a - b).abs() < 1e-9,
+            // `<` already compares Int with Float numerically; `==` must agree.
+            (DynamicValue::Int(a), DynamicValue::Float(b)) | (DynamicValue::Float(b), DynamicValue::Int(a)) => (*a as f64 - b).abs() < 1e-9,
             (DynamicValue::Str(a), DynamicValue::Str(b)) => a == b,
             (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
             (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
@@ -1955,7 +1980,8 @@ pub fn transpile(program: &[Stmt]) -> String {
 const MAIN_WRAPPER: &str = r##"
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    match std::thread::Builder::new().stack_size(1 << 30).spawn(main__user) {
+    let run = || { __ox_set_stack_base(); main__user() };
+    match std::thread::Builder::new().stack_size(1 << 30).spawn(run) {
         Ok(handle) => {
             if handle.join().is_err() {
                 std::process::exit(101);
@@ -2438,6 +2464,7 @@ fn emit_fn(
         name = user_fn_ident(&fd.name, parent),
         params = params.join(", "),
     ));
+    out.push_str(&format!("{indent}    __ox_stack_check();\n"));
 
     let mut inner_ctx = Ctx::new();
     inner_ctx.enter_fn(&fd.name, &fd.params, return_type.clone());

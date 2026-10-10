@@ -1325,9 +1325,15 @@ fn check_trait_impl(
             Some(fd) => {
                 let (got_params, got_ret) = signature_of(fd);
                 if &got_params != want_params || &got_ret != want_ret {
+                    let hint = if &got_ret != want_ret {
+                        " — a method with no `-> Type` is unit unless it returns a value; \
+                         annotate the return type on both the trait and the impl"
+                    } else {
+                        ""
+                    };
                     push_diag(errors, span, format!(
                         "method `{mname}` in `impl {trait_name} for {struct_name}` has a signature that \
-                         doesn't match the trait: expected `{}`, found `{}`",
+                         doesn't match the trait: expected `{}`, found `{}`{hint}",
                         format_signature(mname, want_params, want_ret),
                         format_signature(mname, &got_params, &got_ret)
                     ));

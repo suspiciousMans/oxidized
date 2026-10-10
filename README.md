@@ -877,8 +877,9 @@ a failed run left stale generated files behind.
 ## Known limitations
 
 - Recursion runs on a 1 GiB stack (hundreds of thousands of frames); unbounded
-  recursion still ends in a native stack-overflow abort after a few seconds.
-  Under `--wasm` there are no threads, so the default (much smaller) stack applies.
+  recursion stops with a `recursion limit exceeded` panic (exit code 101) after a
+  few seconds. Under `--wasm` there are no threads, so the default (much
+  smaller) stack applies and the guard is off.
 - Closures (see "Closures" above) capture by value at each call to the
   enclosing function — mutating a captured variable persists only within
   that one closure's own lifetime (and anything nested inside it), never

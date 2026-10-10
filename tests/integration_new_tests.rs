@@ -2602,3 +2602,68 @@ fn no_value_expressions_are_rejected_in_every_value_position() {
         assert!(format!("{err:?}").contains("produces no value"), "{src}: {err:?}");
     }
 }
+
+#[test]
+fn e2e_unbounded_recursion_is_a_readable_panic() {
+    let src = r#"
+fn is_even(n) {
+    return is_odd(n + 1)
+}
+
+fn is_odd(n) {
+    return is_even(n + 1)
+}
+
+fn main() {
+    print(is_even(0))
+}
+"#;
+    let rs = run_oxidized(src, "unbounded_recursion.ox");
+    let bin = rustc(&rs);
+    let out = std::process::Command::new(&bin).output().expect("binary failed to run");
+    assert_eq!(out.status.code(), Some(101), "should exit via a panic, not an abort");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("recursion limit exceeded"), "stderr: {stderr}");
+}
+
+#[test]
+fn e2e_deep_method_recursion_works() {
+    let src = r#"
+struct Counter { n: Int }
+
+impl Counter {
+    fn down(self, k) {
+        if k == 0 {
+            return self.n
+        }
+        return self.down(k - 1)
+    }
+}
+
+fn main() {
+    let c = Counter(n: 7)
+    print(c.down(20000))
+}
+"#;
+    let rs = run_oxidized(src, "deep_method.ox");
+    let bin = rustc(&rs);
+    let out = std::process::Command::new(&bin).output().expect("binary failed to run");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+}
+
+#[test]
+fn e2e_int_float_equality_agrees_with_ordering() {
+    let src = r#"
+fn main() {
+    let xs = [1, 2.0]
+    print(xs[0] == 1.0)
+    print(xs[1] == 2)
+    print(xs[0] == 2.0)
+    print(xs[0] < 1.5)
+}
+"#;
+    let rs = run_oxidized(src, "int_float_eq.ox");
+    let bin = rustc(&rs);
+    let out = std::process::Command::new(&bin).output().expect("binary failed to run");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true\ntrue\nfalse\ntrue");
+}
