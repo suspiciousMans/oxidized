@@ -218,6 +218,19 @@ impl Scope {
             Expr::Cast { ty, .. } => ann_category(ty),
             // `a..b` desugars to `range(a, b)`, which is always a list.
             Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if n == "range" && !self.funcs.contains_key("range")) => Ty::List,
+            // A call evaluates to its declared return type, when it has one: a
+            // user function by name (unless a variable of that name shadows it),
+            // a method through its receiver's statically known struct.
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(n) if !self.vars.contains_key(n) => {
+                    self.funcs.get(n).map(|(_, ret)| category_from_type_name(ret)).unwrap_or(Ty::Unknown)
+                }
+                _ => Ty::Unknown,
+            },
+            Expr::MethodCall { receiver, method, .. } => struct_type_of(receiver, self)
+                .and_then(|st| self.methods.get(&st).and_then(|m| m.get(method.as_str())))
+                .map(|(_, ret)| category_from_type_name(ret))
+                .unwrap_or(Ty::Unknown),
             // Comparisons and logical operators always yield a Bool.
             Expr::Binary {
                 op: crate::ast::BinOp::Eq | crate::ast::BinOp::Ne | crate::ast::BinOp::Lt | crate::ast::BinOp::Gt

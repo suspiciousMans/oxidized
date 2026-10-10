@@ -2695,3 +2695,18 @@ fn main() {
     let out = std::process::Command::new(&bin).output().expect("binary failed to run");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true\ntrue\nfalse\ntrue");
 }
+
+#[test]
+fn call_results_keep_their_declared_category_in_arithmetic() {
+    // Method and function call results were `Unknown` to the checker, so
+    // these reached rustc instead of being rejected.
+    let method = "struct S { x: Int }\nimpl S { fn a(self) -> Int { return 1 } }\nfn main() { let s = S(x: 1)\n print(s.a() + \"x\") }";
+    let err = pipeline::compile(method).unwrap_err();
+    assert!(err.contains("type error"), "error was: {err}");
+    let func = "fn f() -> Float { return 1.5 }\nfn main() { print(\"n=\" + f()) }";
+    let err = pipeline::compile(func).unwrap_err();
+    assert!(err.contains("type error"), "error was: {err}");
+    // An unannotated return type says nothing, so no false positive.
+    let ok = "fn f() { return \"a\" }\nfn main() { print(f() + \"b\") }";
+    assert!(pipeline::compile(ok).is_ok());
+}
