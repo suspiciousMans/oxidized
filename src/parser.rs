@@ -197,8 +197,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
+    /// An identifier optionally qualified by an import alias: `Name` or
+    /// `alias::Name`, returned joined as `"alias::Name"` (the form
+    /// `pipeline::qualify_stmts` gives the aliased file's own declarations).
+    fn parse_qualified_name(&mut self, what: &str) -> Result<String, String> {
         let err_idx = self.pos.saturating_sub(1);
+        let mut name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        if self.peek() == Some(&Token::ColonColon) {
+            self.bump();
+            let err_idx = self.pos.saturating_sub(1);
+            match self.bump() {
+                Token::Ident(member) => {
+                    name.push_str("::");
+                    name.push_str(member);
+                }
+                other => return Err(format!("expected a name after `{name}::`, found {:?}{}", other, self.loc_at(err_idx))),
+            }
+        }
+        Ok(name)
+    }
+
+    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
         if self.peek() == Some(&Token::LParen) {
             self.bump();
             let mut items = Vec::new();
@@ -216,10 +238,7 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             return Ok(TypeAnn::Tuple(items));
         }
-        let name = match self.bump() {
-            Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
-        };
+        let name = self.parse_qualified_name(what)?;
         // `Box` is only ever a type constructor, never a type of its own —
         // `<`/`>` can't start anything else in a type position, so one token
         // of lookahead is unambiguous here.
@@ -402,11 +421,8 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(&Token::Colon) {
                 self.bump();
                 loop {
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(t) => bounds.push((name.clone(), t.clone())),
-                        other => return Err(format!("expected a trait name after `{name}:`, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    let trait_name = self.parse_qualified_name(&format!("a trait name after `{name}:`"))?;
+                    bounds.push((name.clone(), trait_name));
                     if self.peek() == Some(&Token::Plus) {
                         self.bump();
                     } else {
@@ -672,21 +688,13 @@ impl<'a> Parser<'a> {
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
         self.bump(); // consume `impl`
-        let err_idx = self.pos.saturating_sub(1);
-        let first_name = match self.bump() {
-            Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected struct or trait name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
-        };
+        let first_name = self.parse_qualified_name("struct or trait name after `impl`")?;
         // One token of lookahead separates `impl Trait for Struct { ... }`
         // from a plain inherent `impl Struct { ... }`; `for` can't start
         // anything else in this grammar position.
         if self.peek() == Some(&Token::For) {
             self.bump(); // consume `for`
-            let err_idx = self.pos.saturating_sub(1);
-            let struct_name = match self.bump() {
-                Token::Ident(name) => name.clone(),
-                other => return Err(format!("expected struct name after `for`, found {:?}{}", other, self.loc_at(err_idx))),
-            };
+            let struct_name = self.parse_qualified_name("struct name after `for`")?;
             let methods = self.parse_method_block()?;
             Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
         } else {
