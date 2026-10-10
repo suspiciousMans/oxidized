@@ -936,14 +936,63 @@ counterpart to `map_get`). `is_ok(r)`/`is_err(r)` check which variant a
 panics with the `Err` message; `unwrap_or(r, default)` returns the `Ok`
 payload or `default`.
 
-This is deliberately scoped: it doesn't extend to the rest of the
-language — indexing out of bounds, `as_i64()` on the wrong variant, an
-undefined map key via `map_get`, and so on all still panic exactly as
-before. Only the specific functions listed above are fallible; there's no
-general mechanism (like a `?` operator) for propagating a `Result` out of
-an ordinary function, and no way to make your own operations fallible this
-way short of returning `Result::Ok`/`Result::Err` yourself and having
-callers `match` on it.
+This is deliberately scoped: most panic points (`index`, `map_get`, `as_i64()`
+on the wrong variant, ...) still panic exactly as before; the fallible
+counterparts listed below exist for the common ones.
+
+#### Propagating errors with `?`
+
+```
+fn parse_all(text) {
+    let total = 0
+    for part in split(text, ",") {
+        let n = parse_int(trim(part))?      # Ok(v) -> v, Err(e) -> return Err(e)
+        total = checked_add(total, n)?
+    }
+    return Result::Ok(total)
+}
+
+fn main() {
+    print(parse_all("1, 2, 3"))      # Ok(6)
+    print(parse_all("1, x, 3"))      # Err(cannot parse "x" as an Int)
+    let n = parse_all("4,5")?        # `?` in main: an Err ends the program
+    print(n)
+    let m = parse_all("4,oops")?
+    print("never printed")
+}
+```
+
+`expr?` is postfix and works anywhere an expression does (nested in calls,
+arithmetic, loops, `match` arms, methods, string interpolation). If `expr`
+is `Result::Ok(v)` the whole expression is `v`; if it is `Result::Err(e)`
+the enclosing function immediately returns `Result::Err(e)`. It is sugar for
+`match expr { Result::Ok(v) => v, Result::Err(e) => { return Result::Err(e) } }`.
+
+- A function that uses `?` should return `Result::Ok(..)`/`Result::Err(..)`
+  itself; falling off its end returns `None`, as for any untyped function.
+- `?` on an expression the checker knows is not a Result (an `Int`, a
+  struct, a non-`Result` enum, ...) is a compile error. Where the type isn't
+  known statically the check happens at run time (a panic).
+- `?` is rejected outside a function body and inside a closure
+  (`fn(x) { ... }`): its `return` would only leave the closure, so `match`
+  on the Result there instead. A closure may of course call functions that
+  use `?`.
+- **`main`**: `?` is allowed (and `return Result::Err(..)`/`Result::Ok(..)`).
+  When an `Err` escapes `main`, the program prints `error: <message>` to
+  stderr and exits with status 1; an `Ok`/falling off the end exits 0.
+  `main` still can't return any other value.
+- The `Err` payload is always a String.
+
+Fallible counterparts of panicking functions (all return a `Result`):
+`try_index(xs, i)` (List/Tuple/String; negative or past the end is `Err`),
+`try_slice(xs, a, b)` (List/String; unlike `slice` it does not clamp),
+`try_ord(s)`, `try_chr(n)`, and the overflow-checked `checked_add(a, b)`,
+`checked_sub(a, b)`, `checked_mul(a, b)` (alongside the existing
+`checked_div`). Helpers for working with a `Result`: `map_err(r, f)` rewrites
+the message of an `Err` with `f(msg)`; `ok_or(v, msg)` turns `None` into
+`Err(msg)` and anything else into `Ok(v)`; `unwrap_or_else(r, f)` gives the
+`Ok` payload or `f(msg)`. Like every builtin they yield to a user function
+of the same name.
 
 ### Comments
 
@@ -1012,12 +1061,12 @@ a failed run left stale generated files behind.
   builtin or operator this way.
 - `Map` (see "Maps" above) is a linear association list, not a hash table —
   fine for small maps, not for anything performance-sensitive.
-- Error handling (see "Error handling" above) is a built-in `Result` enum
-  plus a handful of fallible stdlib functions, not a language-wide
-  mechanism — every other panic point (indexing, `map_get`, a type
-  mismatch, ...) still panics, there's no `?`-style propagation operator,
-  and user code can't make its own operations "fallible" beyond returning
-  `Result::Ok`/`Result::Err` and asking callers to `match` on it.
+- Error handling (see "Error handling" above) is a built-in `Result` enum,
+  a postfix `?` for propagating it, and a small set of fallible stdlib
+  functions (`parse_int`, `try_index`, `try_slice`, `checked_*`, ...). Other
+  panic points (plain indexing, `map_get`, a type mismatch, ...) still panic;
+  `?` only works in named functions and methods, not in closures; the `Err`
+  payload is always a String (no custom error types or `From` conversion).
 - Trait bounds apply to free functions only (not structs or methods). Arithmetic operator overloading covers `+ - * /` and unary `-`
   (dispatched on the left operand); comparisons overload through `__eq__` and `__lt__` only.
 - A tuple's size is checked at compile time against a literal or an
