@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release
+
+      # Unit, CLI, integration, corpus and warning-free-output tests. The
+      # `cli_run_wasm_*` tests need the wasm32-wasip1 target and node above.
+      - name: Test
+        run: cargo test --no-fail-fast
+
+      # Mutates the corpus programs and fails on any program the compiler
+      # accepts but rustc rejects (a checker gap) or that panics the compiler.
+      # Fixed seed so a failure reproduces locally:
+      #   python3 tools/soak.py 90 <seed> tests/programs
+      - name: Soak
+        run: python3 tools/soak.py 90 ${{ github.run_number }} tests/programs
+
+      - name: Panic fuzz
+        run: FUZZ_ROUNDS=20000 cargo test --release --test fuzz
+
+      # Time-budget regression guards (whole-list clones once made these O(n)
+      # per access). `run.py` rewrites results.json; the check is its exit code.
+      - name: Benchmarks
+        run: python3 benchmarks/run.py

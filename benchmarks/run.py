@@ -63,6 +63,39 @@ fn main() {
     }
     print(len(xs))
 }""", 150),
+
+    # Regression guards for by-reference reads and copy-on-write lists: each of
+    # these was once O(n) per access / per call (whole-list clones).
+    ("list_index_loop", """fn main() {
+    let xs = []
+    for i in range(0, 100000) { xs = push(xs, i) }
+    let total = 0
+    for round in range(0, 20) {
+        let i = 0
+        while i < 100000 {
+            total += xs[i]
+            i += 1
+        }
+    }
+    print(total)
+}""", 1000),
+    ("list_pass_by_value_calls", """fn first(xs) { return xs[0] }
+fn main() {
+    let xs = range(0, 10000)
+    let t = 0
+    for k in range(0, 20000) { t += first(xs) }
+    print(t)
+}""", 500),
+    ("recursive_list_param", """fn sum_from(xs, i) {
+    if i >= len(xs) { return 0 }
+    return xs[i] + sum_from(xs, i + 1)
+}
+fn main() {
+    let xs = range(0, 3000)
+    let t = 0
+    for k in range(0, 20) { t += sum_from(xs, 0) }
+    print(t)
+}""", 500),
 ]
 
 def run_benchmark(name: str, source: str, expected_ms: int) -> dict:
@@ -149,6 +182,12 @@ def main():
     output_file = REPO_ROOT / "benchmarks" / "results.json"
     output_file.write_text(json.dumps(output, indent=2))
     print(f"\nResults saved to {output_file}")
+
+    # Fail (for CI) on a benchmark that errored or ran past twice its budget.
+    bad = [r["name"] for r in results if "error" in r or r.get("status") != "ok"]
+    if bad:
+        print(f"FAILED: {', '.join(bad)}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
