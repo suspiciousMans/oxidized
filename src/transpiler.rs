@@ -252,7 +252,7 @@ impl std::ops::DerefMut for OxList {
     }
 }
 
-#[derive(Clone, Debug, PartialOrd)]
+#[derive(Clone, Debug)]
 pub enum DynamicValue {
     Int(i64),
     Float(f64),
@@ -358,11 +358,95 @@ impl PartialEq for DynamicValue {
             (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
             (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
             (DynamicValue::Tuple(a), DynamicValue::Tuple(b)) => a == b,
-            (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => an == bn && af == bf,
+            (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => {
+                // A struct that defines `__eq__` decides for itself; any other
+                // struct is equal when every field is.
+                if an == bn {
+                    if let Some(answer) = __ox_dispatch_op("__eq__", self.clone(), Some(other.clone())) {
+                        return answer.is_truthy();
+                    }
+                }
+                an == bn && af == bf
+            }
             (DynamicValue::Enum(an, av, ap), DynamicValue::Enum(bn, bv, bp)) => an == bn && av == bv && ap == bp,
             (DynamicValue::Map(a), DynamicValue::Map(b)) => a == b,
             (DynamicValue::None, DynamicValue::None) => true,
             _ => false,
+        }
+    }
+}
+
+impl PartialOrd for DynamicValue {
+    // `<`, `<=`, `>` and `>=` on two Ints are the hottest comparisons in
+    // loops; answer them without building an `Ordering`.
+    #[inline]
+    fn lt(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a < b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_lt()),
+        }
+    }
+    #[inline]
+    fn le(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a <= b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_le()),
+        }
+    }
+    #[inline]
+    fn gt(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a > b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_gt()),
+        }
+    }
+    #[inline]
+    fn ge(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a >= b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_ge()),
+        }
+    }
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        type V = DynamicValue;
+        // Values of different kinds order by kind, in declaration order.
+        fn rank(v: &DynamicValue) -> u8 {
+            match v {
+                V::Int(_) => 0, V::Float(_) => 1, V::Str(_) => 2, V::Bool(_) => 3, V::List(_) => 4,
+                V::Tuple(_) => 5, V::Struct(..) => 6, V::Enum(..) => 7, V::Map(_) => 8,
+                V::Function(_) => 9, V::None => 10,
+            }
+        }
+        match (self, other) {
+            (V::Int(a), V::Int(b)) => a.partial_cmp(b),
+            (V::Float(a), V::Float(b)) => a.partial_cmp(b),
+            // Int and Float compare by value, as `==` does.
+            (V::Int(a), V::Float(b)) => (*a as f64).partial_cmp(b),
+            (V::Float(a), V::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (V::Str(a), V::Str(b)) => a.partial_cmp(b),
+            (V::Bool(a), V::Bool(b)) => a.partial_cmp(b),
+            (V::List(a), V::List(b)) | (V::Tuple(a), V::Tuple(b)) => a.partial_cmp(b),
+            (V::Struct(an, af), V::Struct(bn, bf)) => {
+                // A struct that defines `__lt__` orders by it: less when
+                // `self < other`, greater when `other < self`, else equal.
+                // That one method gives `<`, `>`, `<=` and `>=`.
+                if an == bn {
+                    if let Some(less) = __ox_dispatch_op("__lt__", self.clone(), Some(other.clone())) {
+                        if less.is_truthy() {
+                            return Some(std::cmp::Ordering::Less);
+                        }
+                        let greater = __ox_dispatch_op("__lt__", other.clone(), Some(self.clone()))
+                            .is_some_and(|g| g.is_truthy());
+                        return Some(if greater { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+                    }
+                }
+                (an, af).partial_cmp(&(bn, bf))
+            }
+            (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => (an, av, ap).partial_cmp(&(bn, bv, bp)),
+            (V::Map(a), V::Map(b)) => a.partial_cmp(b),
+            (V::Function(a), V::Function(b)) => a.partial_cmp(b),
+            (V::None, V::None) => Some(std::cmp::Ordering::Equal),
+            _ => rank(self).partial_cmp(&rank(other)),
         }
     }
 }
@@ -752,6 +836,8 @@ fn __ox_cmp(a: &DynamicValue, b: &DynamicValue) -> std::cmp::Ordering {
         (DynamicValue::Bool(x), DynamicValue::Bool(y)) => x.cmp(y),
         (DynamicValue::Float(_), DynamicValue::Float(_) | DynamicValue::Int(_))
         | (DynamicValue::Int(_), DynamicValue::Float(_)) => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Equal),
+        // Structs of one type order by their `__lt__` (or field by field without one).
+        (DynamicValue::Struct(x, _), DynamicValue::Struct(y, _)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
         _ => panic!("sort(): can't order {:?} against {:?}", a, b),
     }
 }

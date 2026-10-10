@@ -637,10 +637,28 @@ let c = a + b          # the same call as a.__add__(b)
 ```
 
 Dispatch is on the **left** operand (`2 * v` is rejected; `v * 2` can be a
-scalar overload). Only arithmetic is overloadable — `==`, `<`, `&&` and `%`
-keep their built-in meaning. The right operand is checked against the declared
+scalar overload). `&&`, `||` and `%` keep their built-in meaning. The right operand is checked against the declared
 parameter type, and chains like `a + b + c` resolve through the declared
 return type. See [`examples/operators.ox`](examples/operators.ox).
+
+**Comparisons** are overloaded by two methods, so the family can't contradict
+itself: `__eq__` decides `==` and `!=`, and `__lt__` decides `<`, `>`, `<=` and
+`>=` (`a > b` is `b < a`; `a <= b` is `not (b < a)`). Both take `self` and another
+value of the same struct (`other: V` or unannotated), must be declared `-> Bool`,
+and can't change `self`. A struct that defines neither compares field by field,
+as before.
+
+```
+impl Version {
+    fn __eq__(self, other: Version) -> Bool { return self.major == other.major }
+    fn __lt__(self, other: Version) -> Bool { return self.major < other.major }
+}
+```
+
+They apply wherever values are compared, including `sort(xs)`, `contains` and
+`==` on lists of structs. Unlike arithmetic they dispatch at runtime on the value,
+so they work whether or not the struct type is known statically. `Int` and `Float`
+operands order by value (`1 < 0.5` is `false`; it was `true`).
 
 ### Const functions
 
@@ -982,8 +1000,8 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
-- Traits have no bounds on generics, and operator overloading covers `+ - * /` and unary `-`
-  only, dispatched on the left operand.
+- Traits have no bounds on generics. Arithmetic operator overloading covers `+ - * /` and unary `-`
+  (dispatched on the left operand); comparisons overload through `__eq__` and `__lt__` only.
 - A tuple's size is checked at compile time against a literal or an
   annotation, but a tuple returned from a call is only checked when it is
   destructured, at runtime.

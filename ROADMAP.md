@@ -430,11 +430,10 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 ### Design Unknowns
 - Resolved for every Phase 3 item — see each item's "Design decisions (as
   built)" above: static-only trait dispatch, `Box<T>` as explicit struct
-  indirection, `__add__`-style arithmetic-only operator methods dispatched
-  on the left operand, and literal-argument-only const folding that falls
+  indirection, `__add__`-style arithmetic operator methods dispatched
+  on the left operand (comparisons: `__eq__`/`__lt__`, runtime-dispatched), and literal-argument-only const folding that falls
   back to runtime on any failure.
-- Still open (deliberately out of scope): trait bounds on generics,
-  overloadable comparison operators, and const folding through
+- Still open (deliberately out of scope): trait bounds on generics, and const folding through
   non-literal-but-known values.
 
 ---

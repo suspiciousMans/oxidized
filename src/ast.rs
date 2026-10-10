@@ -228,15 +228,21 @@ pub enum UnOp {
 /// Every overloadable operator method, paired with the exact number of
 /// parameters its declaration must have (`self` included): the binary ones
 /// take `self` plus the right-hand operand, `__neg__` takes just `self`.
-/// Only arithmetic operators are overloadable — comparison and logical
-/// operators keep their built-in meaning for every value, so that `==`,
-/// `<` and `&&` can't be made to lie.
+/// Arithmetic operators are overloadable by name (`__add__`...). Comparisons
+/// are overloaded by two methods only: `__eq__` decides `==` and `!=`, and
+/// `__lt__` decides `<`, `>`, `<=` and `>=` (a > b is b < a; a <= b is
+/// not b < a), so the family can't contradict itself. They are not in
+/// `BinOp::operator_method`: comparisons always run through the runtime's
+/// `PartialEq`/`PartialOrd`, which consult these methods. `&&` and `||`
+/// keep their built-in meaning.
 pub const OPERATOR_METHODS: &[(&str, usize)] = &[
     ("__add__", 2),
     ("__sub__", 2),
     ("__mul__", 2),
     ("__div__", 2),
     ("__neg__", 1),
+    ("__eq__", 2),
+    ("__lt__", 2),
 ];
 
 impl BinOp {

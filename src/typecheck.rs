@@ -2254,6 +2254,31 @@ fn check_operator_method_arity(
     else {
         return;
     };
+    if matches!(fd.name.as_str(), "__eq__" | "__lt__") && fd.params.len() == *want {
+        // Comparison methods are consulted by `==` / `<` on any two values of
+        // the struct, so they must answer a Bool, never change the receiver,
+        // and accept another value of the same struct.
+        let returns_bool = matches!(&fd.return_type, Some(TypeAnn::Name(n)) if n == "Bool");
+        if !returns_bool {
+            push_diag(errors, span, format!(
+                "comparison method `{struct_name}.{}` must be declared `-> Bool`", fd.name
+            ));
+        }
+        if !crate::transpiler::mutating_methods_of(std::slice::from_ref(fd)).is_empty() {
+            push_diag(errors, span, format!(
+                "comparison method `{struct_name}.{}` can't change `self` — comparing must not mutate", fd.name
+            ));
+        }
+        if let Some((pname, Some(ann))) = fd.params.get(1)
+            && ann.base_name() != struct_name
+        {
+            push_diag(errors, span, format!(
+                "comparison method `{struct_name}.{}` compares two `{struct_name}` values, so \
+                 parameter `{pname}` must be `{struct_name}` (or unannotated), not `{}`",
+                fd.name, ann.base_name()
+            ));
+        }
+    }
     if fd.params.len() != *want {
         push_diag(errors, span, format!(
             "operator method `{struct_name}.{}` must take exactly {want} parameter(s) \

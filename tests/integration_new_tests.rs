@@ -2710,3 +2710,31 @@ fn call_results_keep_their_declared_category_in_arithmetic() {
     let ok = "fn f() { return \"a\" }\nfn main() { print(f() + \"b\") }";
     assert!(pipeline::compile(ok).is_ok());
 }
+
+#[test]
+fn comparison_methods_must_return_bool_not_mutate_and_take_their_own_struct() {
+    let wrap = |method: &str| {
+        format!("struct S {{ n: Int }}\nstruct T {{ n: Int }}\nimpl S {{ {method} }}\nfn main() {{ print(S(n: 1) == S(n: 1)) }}")
+    };
+    let cases = [
+        ("fn __eq__(self, other: S) { return true }", "-> Bool"),
+        ("fn __lt__(self, other: S) -> Int { return 1 }", "-> Bool"),
+        ("fn __eq__(self, other: T) -> Bool { return true }", "must be `S`"),
+        ("fn __lt__(self, other: S) -> Bool { self.n = 2 return true }", "can't change `self`"),
+        ("fn __eq__(self) -> Bool { return true }", "exactly 2"),
+    ];
+    for (method, want) in cases {
+        let err = pipeline::compile(&wrap(method)).unwrap_err();
+        assert!(err.contains(want), "{method}: error was: {err}");
+    }
+    assert!(pipeline::compile(&wrap("fn __eq__(self, other: S) -> Bool { return self.n == other.n }")).is_ok());
+    assert!(pipeline::compile(&wrap("fn __lt__(self, other) -> Bool { return self.n < other.n }")).is_ok());
+}
+
+#[test]
+fn int_and_float_order_by_value() {
+    let src = "fn main() { print(1 < 0.5) print(0.5 < 1) print(3 > 2.5) print(2 <= 2.0) }";
+    let rs = run_oxidized(src, "int_float_order.ox");
+    let got = run_bin(&rustc(&rs));
+    assert_eq!(got, "false\ntrue\ntrue\ntrue");
+}
