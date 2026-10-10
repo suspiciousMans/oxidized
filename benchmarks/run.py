@@ -96,6 +96,22 @@ fn main() {
     for k in range(0, 20) { t += sum_from(xs, 0) }
     print(t)
 }""", 500),
+
+    ("map_100k", """fn main() {
+    let m = map_new()
+    let i = 0
+    while i < 100000 {
+        m[i * 7] = i
+        i = i + 1
+    }
+    let hits = 0
+    i = 0
+    while i < 100000 {
+        if map_has(m, i * 7) { hits = hits + 1 }
+        i = i + 1
+    }
+    print(len(m), hits)
+}""", 300),
 ]
 
 def run_benchmark(name: str, source: str, expected_ms: int) -> dict:
