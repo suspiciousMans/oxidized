@@ -2260,6 +2260,48 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
     }
 }
 
+/// Moves impl blocks declared inside function bodies out to the top level. An
+/// impl's methods are free functions that capture nothing, so where they are
+/// written makes no difference to what they do — but only top-level methods
+/// are visible to the first-pass signature table and to the runtime's
+/// `__ox_call_method` / `__ox_dispatch_op` dispatchers.
+fn hoist_local_impls(program: &[Stmt]) -> Option<Vec<Stmt>> {
+    fn has_local_impl(body: &[Stmt]) -> bool {
+        body.iter().any(|s| match &s.kind {
+            StmtKind::ImplBlock { .. } | StmtKind::ImplTraitFor { .. } => true,
+            StmtKind::Fn(fd) => has_local_impl(&fd.body),
+            _ => false,
+        })
+    }
+    fn take_impls(body: &mut Vec<Stmt>, hoisted: &mut Vec<Stmt>) {
+        let mut kept = Vec::with_capacity(body.len());
+        for mut stmt in std::mem::take(body) {
+            match &mut stmt.kind {
+                StmtKind::ImplBlock { .. } | StmtKind::ImplTraitFor { .. } => hoisted.push(stmt),
+                StmtKind::Fn(fd) => {
+                    take_impls(&mut fd.body, hoisted);
+                    kept.push(stmt);
+                }
+                _ => kept.push(stmt),
+            }
+        }
+        *body = kept;
+    }
+    let local = program.iter().any(|s| matches!(&s.kind, StmtKind::Fn(fd) if has_local_impl(&fd.body)));
+    if !local {
+        return None;
+    }
+    let mut program = program.to_vec();
+    let mut hoisted = Vec::new();
+    for stmt in &mut program {
+        if let StmtKind::Fn(fd) = &mut stmt.kind {
+            take_impls(&mut fd.body, &mut hoisted);
+        }
+    }
+    program.extend(hoisted);
+    Some(program)
+}
+
 /// Whether any top-level declaration is `fn native` — decides whether the
 /// generated file needs the `__oxidized_natives` import (see `transpile`).
 fn has_natives(program: &[Stmt]) -> bool {
@@ -2270,6 +2312,8 @@ fn has_natives(program: &[Stmt]) -> bool {
 }
 
 pub fn transpile(program: &[Stmt]) -> String {
+    let hoisted = hoist_local_impls(program);
+    let program = hoisted.as_deref().unwrap_or(program);
     let header = runtime_header();
     let mut ctx = Ctx::new();
     let mut body = String::new();
