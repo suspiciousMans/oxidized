@@ -249,3 +249,81 @@ fn b_method_bound_on_undefined_trait_is_an_error() {
     let e = src_err("struct A { n: Int }\nimpl A { fn m<T: Nope>(self, x: T) -> Int { return 1 } }\nfn main() { print(1) }");
     assert!(e.contains("undefined trait `Nope`"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// (c) generic impl blocks and methods with their own type parameters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c_generic_impl_block_and_method_type_params_run() {
+    let src = r#"
+struct Wrapper<T> { v: T }
+impl Wrapper<T> {
+    fn get(self) -> T { return self.v }
+    fn or_else(self, other: T) -> T { return other }
+    fn pair<U>(self, u: U) -> U { return u }
+}
+fn main() {
+    let w = Wrapper(v: 5)
+    print(w.get())
+    print(w.or_else(9))
+    print(w.pair("s"))
+    let s = Wrapper(v: "str")
+    print(s.get())
+}
+"#;
+    assert_eq!(run_src(src, "c_run"), "5\n9\ns\nstr");
+}
+
+#[test]
+fn c_generic_impl_trait_for() {
+    let src = r#"
+trait Show { fn show(self) -> String }
+struct Box2<T> { v: T }
+impl Show for Box2<T> {
+    fn show(self) -> String { return "<" + str(self.v) + ">" }
+}
+fn main() { print(Box2(v: 4).show()) }
+"#;
+    assert_eq!(run_src(src, "c_trait"), "<4>");
+}
+
+#[test]
+fn c_impl_generic_param_is_consistency_checked_per_call() {
+    let src = r#"
+struct Wrapper<T> { v: T }
+impl Wrapper<T> {
+    fn both(self, a: T, b: T) -> T { return a }
+}
+fn main() { let w = Wrapper(v: 1)
+ print(w.both(1, "x")) }
+"#;
+    let e = src_err(src);
+    assert!(e.contains("both"), "{e}");
+}
+
+#[test]
+fn c_method_generic_param_must_be_declared_somewhere() {
+    let src = r#"
+struct Wrapper<T> { v: T }
+impl Wrapper<T> {
+    fn get(self) -> Q { return self.v }
+}
+fn main() { print(1) }
+"#;
+    let e = src_err(src);
+    assert!(e.contains("Q"), "{e}");
+}
+
+#[test]
+fn c_impl_header_bounds_are_enforced_at_calls() {
+    let src = format!("{SHAPES}
+struct Holder<T> {{ v: T }}
+impl Holder<T: Shape> {{
+    fn put(self, x: T) -> Float {{ return x.area() }}
+}}
+fn main() {{ let h = Holder(v: 1)\n print(h.put(Tri(b: 1.0))) }}
+");
+    let e = src_err(&src);
+    assert!(e.contains("doesn't implement trait `Shape`"), "{e}");
+}

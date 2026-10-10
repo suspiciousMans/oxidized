@@ -688,10 +688,17 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(&Token::For) {
             self.bump(); // consume `for`
             let struct_name = self.parse_qualified_name("struct name after `for`")?;
-            let methods = self.parse_method_block()?;
+            let generics = self.parse_optional_type_params()?;
+            let mut methods = self.parse_method_block()?;
+            merge_impl_generics(&mut methods, generics);
             Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
         } else {
-            let methods = self.parse_method_block()?;
+            // `impl Wrapper<T> { ... }`: the impl's type parameters are in
+            // scope in every method, so they are folded into each method's
+            // own `type_params`/`bounds` (no separate AST slot needed).
+            let generics = self.parse_optional_type_params()?;
+            let mut methods = self.parse_method_block()?;
+            merge_impl_generics(&mut methods, generics);
             Ok(StmtKind::ImplBlock { struct_name: first_name, methods })
         }
     }
@@ -1505,6 +1512,27 @@ impl<'a> Parser<'a> {
                 Ok(Expr::List(items))
             }
             other => Err(format!("unexpected token {:?} in expression{}", other, self.loc_at(err_idx))),
+        }
+    }
+}
+
+/// Adds an `impl Name<T: Bound, ...>` header's type parameters and bounds to
+/// each of its methods (skipping names a method already declares itself).
+fn merge_impl_generics(methods: &mut [crate::ast::FunctionDef], generics: (Vec<String>, Vec<(String, String)>)) {
+    let (type_params, bounds) = generics;
+    if type_params.is_empty() {
+        return;
+    }
+    for fd in methods {
+        for tp in &type_params {
+            if !fd.type_params.contains(tp) {
+                fd.type_params.push(tp.clone());
+            }
+        }
+        for b in &bounds {
+            if !fd.bounds.contains(b) {
+                fd.bounds.push(b.clone());
+            }
         }
     }
 }
