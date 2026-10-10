@@ -2548,3 +2548,16 @@ fn bool_and_string_operands_are_rejected_in_arithmetic() {
     }
     assert!(pipeline::compile("fn main() { print(\"a\" + \"b\") }").is_ok());
 }
+
+#[test]
+fn composite_values_where_a_primitive_is_declared_are_type_errors() {
+    for src in [
+        "struct V { x: Int }\nfn f() -> Int { return V(x: 1) }\nfn main() { print(f()) }",
+        "struct V { x: Int }\nfn main() { let a: Int = V(x: 1) }",
+        "struct V { x: Int }\nfn f(n: Int) -> Int { return n }\nfn main() { print(f(V(x: 1))) }",
+        "fn f(n: Int) -> Int { return n }\nfn main() { print(f((1, 2))) }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("struct, enum or tuple"), "{src}: {err:?}");
+    }
+}

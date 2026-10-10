@@ -499,6 +499,14 @@ fn check_arg_types(
         let expected = category_from_type_name(pt);
         let actual = scope.category_of(arg);
         let widening = actual == Ty::Int && expected == Ty::Float;
+        if expected != Ty::Unknown && matches!(arg, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+            push_diag(errors, span, format!(
+                "argument {} of {what} expects `{pt}` but was given a struct, enum or tuple value",
+                i + 1
+            ));
+            any = true;
+            continue;
+        }
         if expected != Ty::Unknown && matches!(arg, Expr::Literal(Literal::None)) {
             push_diag(errors, span, format!(
                 "argument {} of {what} expects `{pt}`, so `None` isn't allowed there",
@@ -891,6 +899,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 check_type_ann(t, &[], &format!("`{name}`"), scope, errors, span);
             }
             if let Some(t) = ty {
+                if ann_category(t) != Ty::Unknown && matches!(value, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+                    push_diag(errors, span, format!("`{name}` is annotated `{t}` but assigned a struct, enum or tuple value"));
+                }
                 if ann_category(t) != Ty::Unknown && matches!(value, Expr::Literal(Literal::None)) {
                     push_diag(errors, span, format!("`{name}` is annotated `{t}`, so it can't be `None`"));
                 }
@@ -1014,6 +1025,12 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if scope.ret_category != Ty::Unknown && matches!(e, Expr::Literal(Literal::None)) {
                 push_diag(errors, span, format!(
                     "this function is declared to return a {:?}, so `return None` isn't allowed", scope.ret_category
+                ));
+            }
+            if scope.ret_category != Ty::Unknown && matches!(e, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+                push_diag(errors, span, format!(
+                    "this function is declared to return a {:?} but this `return` gives a struct, enum or tuple value",
+                    scope.ret_category
                 ));
             }
             let (want, got) = (scope.ret_category, scope.category_of(e));
