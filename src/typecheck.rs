@@ -509,6 +509,9 @@ fn check_return_paths(fd: &crate::ast::FunctionDef, errors: &mut Vec<Diagnostic>
     // can't coexist with `return <value>` (untyped) or a declared return type.
     let (mut has_value, mut has_bare) = (false, false);
     collect_returns(&fd.body, &mut has_value, &mut has_bare);
+    if fd.name == "main" && has_value {
+        push_diag(errors, span, "`main` can't return a value".to_string());
+    }
     if has_bare && (has_value || (fd.return_type.is_some() && fd.name != "main")) {
         push_diag(errors, span, format!(
             "function `{}` returns a value elsewhere, so a bare `return` (without a value) isn't allowed",
@@ -667,11 +670,13 @@ fn signature_of(fd: &crate::ast::FunctionDef) -> (Vec<String>, String) {
                 .unwrap_or_else(|| "DynamicValue".into())
         })
         .collect();
-    let ret_ty = fd
-        .return_type
-        .as_ref()
-        .map(rust_type_for)
-        .unwrap_or_else(|| "DynamicValue".into());
+    // Mirrors `register_fn_signatures`: an unannotated method that never
+    // returns a value is a unit method (`"()"`), which `is_unit_call` relies on.
+    let ret_ty = match &fd.return_type {
+        Some(t) => rust_type_for(t),
+        None if !crate::transpiler::body_returns_value(&fd.body) => "()".into(),
+        None => "DynamicValue".into(),
+    };
     (param_tys, ret_ty)
 }
 
@@ -1373,6 +1378,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             {
                 push_diag(errors, span, format!("`None` can't be used with the arithmetic operator `{}`", op.symbol()));
             }
+            if matches!(op, Add | Sub | Mul | Div | Mod)
+                && (matches!(lhs.as_ref(), Expr::Tuple(_) | Expr::List(_)) || matches!(rhs.as_ref(), Expr::Tuple(_) | Expr::List(_)))
+            {
+                push_diag(errors, span, format!("a tuple or list literal can't be used with the arithmetic operator `{}`", op.symbol()));
+            }
             if matches!(op, Add | Sub | Mul | Div | Mod) {
                 let l = scope.category_of(lhs);
                 let r = scope.category_of(rhs);
@@ -1412,6 +1422,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Call { callee, args } => {
             for a in args {
                 check_expr(a, scope, errors, span);
+            }
+            if matches!(callee.as_ref(), Expr::Literal(_) | Expr::Tuple(_) | Expr::List(_) | Expr::Binary { .. } | Expr::Unary { .. } | Expr::Cast { .. }) {
+                push_diag(errors, span, "this expression is not a function and can't be called".to_string());
             }
             if let Expr::Ident(name) = callee.as_ref() {
                 // `push`/`slice`/`len` called as plain functions (rather
@@ -2775,6 +2788,9 @@ fn is_unit_call(expr: &Expr, scope: &Scope) -> bool {
             },
             _ => false,
         },
+        Expr::MethodCall { receiver, method, .. } => struct_type_of(receiver, scope)
+            .and_then(|s| scope.methods.get(&s).and_then(|m| m.get(method)).map(|(_, ret)| ret == "()"))
+            .unwrap_or(false),
         Expr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|(_, body)| is_unit_call(body, scope)),
         _ => false,
     }

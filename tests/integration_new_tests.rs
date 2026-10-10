@@ -2470,3 +2470,32 @@ fn main() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "v=7 s=A1!\n{} 5");
 }
+
+#[test]
+fn more_programs_rustc_would_reject_are_caught_by_the_checker() {
+    for (src, want) in [
+        ("fn main() { return(1) }", "`main` can't return a value"),
+        ("fn f(xs) { return 1 / (1, 2)(xs) }\nfn main() { print(f(3)) }", "arithmetic operator"),
+        (
+            "struct C { n: Int }\nimpl C { fn tick(self) { self.n = self.n + 1 } }\nfn main() { let a = C(n: 1)\n let b = C(n: 2)\n print(a.tick() - b.tick()) }",
+            "produces no value",
+        ),
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
+    }
+}
+
+#[test]
+fn e2e_bare_return_inside_a_closure_yields_none() {
+    let src = r#"
+fn main() {
+    let f = fn(x) { if x > 1 { return } return x }
+    print(f(5))
+    print(f(0))
+}
+"#;
+    let rs = run_oxidized(src, "closure_bare_return.ox");
+    let bin = rustc(&rs);
+    assert_eq!(run_bin(&bin), "None\n0");
+}

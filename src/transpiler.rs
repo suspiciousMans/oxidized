@@ -2080,7 +2080,14 @@ fn emit_stmt(
                     val = strip_outer_parens(emit_expr_typed(e, ctx, ctx.return_type.clone()))
                 ));
             } else {
-                out.push_str(&format!("{indent}return;\n"));
+                // A closure (no declared return type) and a value-returning
+                // function must hand back *something*; only a unit function
+                // may `return;`.
+                if ctx.return_type.as_deref() == Some("()") {
+                    out.push_str(&format!("{indent}return;\n"));
+                } else {
+                    out.push_str(&format!("{indent}return DynamicValue::None;\n"));
+                }
             }
         }
         StmtKind::If {
