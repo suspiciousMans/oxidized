@@ -2202,6 +2202,27 @@ mod tests {
     }
 
     #[test]
+    fn compound_assignment_desugars_and_is_checked_like_plain_assignment() {
+        let ok = check_source("fn main() { let a: Int = 1\n a += 2\n a *= 3 + 4 }");
+        assert!(ok.is_empty(), "unexpected errors: {ok:?}");
+        let bad = check_source("fn main() { let a: Int = 1\n a += 2.5 }");
+        assert!(bad.iter().any(|e| e.contains("type mismatch in arithmetic")), "got {bad:?}");
+        let undeclared = check_source("fn main() { z += 1 }");
+        assert!(undeclared.iter().any(|e| e.contains("undeclared variable `z`")), "got {undeclared:?}");
+        let field = check_source("struct P { x: Int } fn main() { let p = P(x: 1)\n p.x -= 1 }");
+        assert!(field.is_empty(), "unexpected errors: {field:?}");
+    }
+
+    #[test]
+    fn compound_assignment_rejects_index_and_call_targets() {
+        for src in ["fn main() { let xs = [1]\n xs[0] += 1 }", "fn f() { return 1 } fn main() { f().x += 1 }"] {
+            let tokens = tokenize(src).expect("lex");
+            let err = Parser::new(&tokens).parse_program().expect_err(src);
+            assert!(err.contains("compound assignment"), "got {err}");
+        }
+    }
+
+    #[test]
     fn valid_program_has_no_errors() {
         let errors = check_source("fn add(a: i32, b: i32) -> i32 { return a + b } let y = add(1, 2)");
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);

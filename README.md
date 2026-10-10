@@ -169,6 +169,17 @@ is a typecheck error. There's no C-style numeric `for` — use `range(a, b)`
 Arithmetic: `+ - * / %`. Comparison: `== != < > <= >=`. Logical: `&& || !`,
 with real short-circuit evaluation. Unary: `-x`, `!x`.
 
+Compound assignment: `x += 1`, `-=`, `*=`, `/=`, `%=`. It is sugar for
+`x = x + (1)` — the right side is evaluated first as a whole, so
+`x *= 3 + 4` is `x = x * (3 + 4)` — and works on a variable or a struct field
+(`self.balance -= fee`), including operator-overloaded structs and strings
+(`s += "!"`). Index and call targets (`xs[0] += 1`, `f().x += 1`) are
+rejected with a clear error.
+
+Trailing commas are allowed in every comma-separated list: call arguments,
+parameters, list and tuple literals, struct fields and constructions, enum
+variants and payloads, patterns, and `match` arms.
+
 ### Lists and strings
 
 ```

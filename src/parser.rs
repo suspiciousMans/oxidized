@@ -257,7 +257,9 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(_)) => {
                 // Could be `let x = ...` (already handled above) or `x = ...` (assignment).
                 // Look ahead: if the next token is `=`, it's an assignment statement.
-                if self.tokens.get(self.pos) == Some(&Token::Assign) {
+                if self.tokens.get(self.pos) == Some(&Token::Assign)
+                    || self.tokens.get(self.pos).is_some_and(|t| compound_op(t).is_some())
+                {
                     self.parse_assign()
                 } else {
                     self.parse_expr_stmt()
@@ -387,6 +389,10 @@ impl<'a> Parser<'a> {
             params.push(name);
             if self.peek() == Some(&Token::Comma) {
                 self.bump();
+                // A trailing comma before the closer is allowed.
+                if self.peek() == Some(&Token::Gt) {
+                    break;
+                }
             } else {
                 break;
             }
@@ -413,6 +419,10 @@ impl<'a> Parser<'a> {
                 params.push((name, ty));
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -451,6 +461,17 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected identifier in assignment, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        // `x op= e` is sugar for `x = x op (e)`.
+        if let Some(op) = self.peek().and_then(compound_op) {
+            self.bump();
+            let rhs = self.parse_expr()?;
+            let value = Expr::Binary {
+                lhs: Box::new(Expr::Ident(name.clone())),
+                op,
+                rhs: Box::new(rhs),
+            };
+            return Ok(StmtKind::Assign { name, value });
+        }
         self.expect(Token::Assign)?;
         let value = self.parse_expr()?;
         Ok(StmtKind::Assign { name, value })
@@ -523,6 +544,10 @@ impl<'a> Parser<'a> {
                 fields.push((field_name, ty));
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RBrace) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -556,6 +581,10 @@ impl<'a> Parser<'a> {
                             payload.push(self.parse_type_ann("type name in variant payload")?);
                             if self.peek() == Some(&Token::Comma) {
                                 self.bump();
+                                // A trailing comma before the closer is allowed.
+                                if self.peek() == Some(&Token::RParen) {
+                                    break;
+                                }
                             } else {
                                 break;
                             }
@@ -566,6 +595,10 @@ impl<'a> Parser<'a> {
                 variants.push((variant_name, payload));
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RBrace) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -699,6 +732,28 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_stmt(&mut self) -> Result<StmtKind, String> {
         let expr = self.parse_expr()?;
+        if let Some(op) = self.peek().and_then(compound_op) {
+            let err_idx = self.pos;
+            // The target is read once to build the sum and once to store, so it
+            // must be a plain chain of fields on a variable (no calls or indexing).
+            return match expr {
+                Expr::FieldAccess { target, field } if is_plain_place(&target) => {
+                    self.bump();
+                    let rhs = self.parse_expr()?;
+                    let value = Expr::Binary {
+                        lhs: Box::new(Expr::FieldAccess { target: target.clone(), field: field.clone() }),
+                        op,
+                        rhs: Box::new(rhs),
+                    };
+                    Ok(StmtKind::FieldAssign { target, field, value })
+                }
+                _ => Err(format!(
+                    "compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) works on a variable or a \
+                     plain struct field (`x.field += ...`){}",
+                    self.loc_at(err_idx)
+                )),
+            };
+        }
         if self.peek() == Some(&Token::Assign) {
             let err_idx = self.pos;
             return match expr {
@@ -941,6 +996,10 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr()?);
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -975,6 +1034,10 @@ impl<'a> Parser<'a> {
             fields.push((field_name, value));
             if self.peek() == Some(&Token::Comma) {
                 self.bump();
+                // A trailing comma before the closer is allowed.
+                if self.peek() == Some(&Token::RParen) {
+                    break;
+                }
             } else {
                 break;
             }
@@ -1002,6 +1065,10 @@ impl<'a> Parser<'a> {
                 params.push(name);
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -1086,6 +1153,10 @@ impl<'a> Parser<'a> {
                 bindings.push(name);
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
+                    // A trailing comma before the closer is allowed.
+                    if self.peek() == Some(&Token::RParen) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -1228,6 +1299,10 @@ impl<'a> Parser<'a> {
                     arms.push((pattern, body));
                     if self.peek() == Some(&Token::Comma) {
                         self.bump();
+                        // A trailing comma before the closer is allowed.
+                        if self.peek() == Some(&Token::RBrace) {
+                            break;
+                        }
                     } else {
                         break;
                     }
@@ -1336,6 +1411,10 @@ impl<'a> Parser<'a> {
                         items.push(self.parse_expr()?);
                         if self.peek() == Some(&Token::Comma) {
                             self.bump();
+                            // A trailing comma before the closer is allowed.
+                            if self.peek() == Some(&Token::RBracket) {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -2256,4 +2335,26 @@ mod tests {
         assert!(err.contains("expected Lt"), "error was: {err}");
     }
 
+}
+
+/// The binary operator a compound-assignment token stands for.
+fn compound_op(tok: &Token) -> Option<crate::ast::BinOp> {
+    use crate::ast::BinOp;
+    match tok {
+        Token::PlusAssign => Some(BinOp::Add),
+        Token::MinusAssign => Some(BinOp::Sub),
+        Token::StarAssign => Some(BinOp::Mul),
+        Token::SlashAssign => Some(BinOp::Div),
+        Token::PercentAssign => Some(BinOp::Mod),
+        _ => None,
+    }
+}
+
+/// A variable, or a chain of field accesses on one (`a`, `a.b`, `a.b.c`).
+fn is_plain_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::FieldAccess { target, .. } => is_plain_place(target),
+        _ => false,
+    }
 }

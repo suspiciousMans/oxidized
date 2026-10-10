@@ -45,6 +45,11 @@ pub enum Token {
     Le,        // <=
     Ge,        // >=
     Assign,    // =
+    PlusAssign,    // +=
+    MinusAssign,   // -=
+    StarAssign,    // *=
+    SlashAssign,   // /=
+    PercentAssign, // %=
     Colon,     // :
     RArrow,    // ->
     Semicolon, // ;
@@ -141,11 +146,12 @@ fn next_token(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         '0'..='9' => read_number(chars, pos),
         '.' => read_leading_dot_float(chars, pos),
         '"' => read_string(chars, pos),
-        '+' => { *pos += 1; Ok(Token::Plus) }
+        '+' => one_or_two(chars, pos, '=', '=', Token::PlusAssign, Token::Plus),
+        '-' if chars.get(*pos + 1) == Some(&'=') => { *pos += 2; Ok(Token::MinusAssign) }
         '-' => one_or_two(chars, pos, '>', '>', Token::RArrow, Token::Minus),
-        '*' => { *pos += 1; Ok(Token::Star) }
-        '/' => { *pos += 1; Ok(Token::Slash) }
-        '%' => { *pos += 1; Ok(Token::Percent) }
+        '*' => one_or_two(chars, pos, '=', '=', Token::StarAssign, Token::Star),
+        '/' => one_or_two(chars, pos, '=', '=', Token::SlashAssign, Token::Slash),
+        '%' => one_or_two(chars, pos, '=', '=', Token::PercentAssign, Token::Percent),
         '=' => {
             if *pos + 1 < chars.len() && chars[*pos + 1] == '=' {
                 *pos += 2;
