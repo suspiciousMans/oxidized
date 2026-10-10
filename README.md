@@ -454,10 +454,9 @@ no-payload variant (`Shape::Point()`), for the same reason struct
 construction always uses `()`: keeping construction syntax uniform and
 unambiguous.
 
-`match` is an **expression** (its arms are single expressions, not
-statement blocks — `match` for its side effects still works via a single
-call per arm, e.g. `match s { A => log(1), B => log(2) }`), evaluated
-against a scrutinee expression. A pattern is one of:
+`match` is an **expression** (each arm is one expression or a `{ ... }`
+block — see "Match arms with blocks" below), evaluated against a scrutinee
+expression. A pattern is one of:
 
 - `EnumName::Variant(a, b)` or the unqualified `Variant(a, b)` — matches
   that variant and binds its payload positionally; a no-payload variant's

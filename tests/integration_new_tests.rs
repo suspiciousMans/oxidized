@@ -2573,3 +2573,18 @@ fn match_arm_blocks_are_type_checked() {
         assert!(format!("{err:?}").contains(want), "{src}: wanted {want:?}, got {err:?}");
     }
 }
+
+#[test]
+fn assigning_a_value_of_the_wrong_kind_to_a_typed_variable_is_an_error() {
+    for src in [
+        "fn f(n: Int) -> Int { n = 3 || n + 1\n return n }\nfn main() { print(f(1)) }",
+        "fn main() { let n: Int = 1\n n = \"s\" }",
+        "fn main() { let s: String = \"a\"\n s = 5 }",
+        "fn main() { let n: Int = 1\n n = None }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("cannot assign this value"), "{src}: {err:?}");
+    }
+    // Int -> Float widening stays legal.
+    assert!(pipeline::compile("fn main() { let x: Float = 1.5\n x = 2\n print(x) }").is_ok());
+}

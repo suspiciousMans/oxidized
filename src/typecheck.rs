@@ -940,6 +940,22 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if !scope.vars.contains_key(name) {
                 push_diag(errors, span, format!("cannot assign to undeclared variable `{name}` — declare it first with `let {name} = ...`"));
             }
+            // Assigning to a variable of a known type: the value must fit it.
+            if let Some(Some(declared)) = scope.vars.get(name) {
+                let want = category_from_type_name(declared);
+                let got = scope.category_of(value);
+                let composite = matches!(
+                    value,
+                    Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_) | Expr::Literal(Literal::None)
+                );
+                let widening = want == Ty::Float && got == Ty::Int;
+                if want != Ty::Unknown && (composite || (got != Ty::Unknown && got != want && !widening)) {
+                    push_diag(errors, span, format!(
+                        "cannot assign this value to `{name}`, which holds {}",
+                        oxidized_type_name(declared)
+                    ));
+                }
+            }
         }
         StmtKind::Fn(fd) => {
             check_binding_name(&fd.name, "a function name", errors, span);
