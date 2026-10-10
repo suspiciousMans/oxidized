@@ -524,6 +524,9 @@ impl DynamicValue {
     pub fn enum_variant_name(&self) -> &str {
         match self {
             DynamicValue::Enum(_, variant, _) => variant.as_str(),
+            // `None` (end of a chain, a missing lookup) matches no variant,
+            // so it falls through to a `_` arm instead of panicking.
+            DynamicValue::None => "",
             other => panic!("type error: expected an enum value, got {:?}", other),
         }
     }
