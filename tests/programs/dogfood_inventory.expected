@@ -1,0 +1,9 @@
+ok, 11 left
+error: not enough gadget: have 3, need 5
+error: no such item: doohickey
+57.5
+add widget x10
+add gadget x3
+add widget x5
+remove widget x4
+WIDGET, GADGET

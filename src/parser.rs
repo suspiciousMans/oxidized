@@ -65,6 +65,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the current token sits on the same source line as the one before
+    /// it (always false when the parser has no position info).
+    fn on_line_of_previous_token(&self) -> bool {
+        match self.positions {
+            Some(positions) if self.pos >= 2 => {
+                matches!((positions.get(self.pos - 1), positions.get(self.pos - 2)), (Some(a), Some(b)) if a.0 == b.0)
+            }
+            _ => false,
+        }
+    }
+
     /// `span_at` for the current (not-yet-bumped) token.
     fn span(&self) -> Span {
         self.span_at(self.pos.saturating_sub(1))
@@ -444,6 +455,10 @@ impl<'a> Parser<'a> {
                 Token::Fn if self.tokens.get(self.pos) == Some(&Token::LParen) => {
                     Some(self.parse_expr()?)
                 }
+                // Likewise `return if c { a } else { b }` returns a value when the
+                // `if` shares the `return`'s line; an `if` on the next line is a
+                // statement after a bare `return`.
+                Token::If if self.on_line_of_previous_token() => Some(self.parse_expr()?),
                 Token::RBrace | Token::Eof | Token::Let | Token::Fn
                 | Token::If | Token::While | Token::Return | Token::Else
                 | Token::For | Token::Break | Token::Continue | Token::Struct | Token::Import => None,
@@ -496,6 +511,29 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(StmtKind::If { cond, then_block, else_block })
+    }
+
+    /// `if cond { a } else { b }` used as a value (the `if` keyword has already
+    /// been consumed). It is sugar for `match cond { true => a, _ => b }`, so a
+    /// branch is one expression or a block whose last statement is the value,
+    /// exactly like a `match` arm; the `else` is required.
+    fn parse_if_expr(&mut self) -> Result<Expr, String> {
+        let cond = self.parse_expr()?;
+        let mut then_stmts = self.parse_block()?;
+        tail_if_to_value(&mut then_stmts);
+        if self.peek() != Some(&Token::Else) {
+            return Err(format!("an `if` used as a value needs an `else` branch{}", self.loc()));
+        }
+        self.bump();
+        let else_body = if self.peek() == Some(&Token::If) {
+            self.bump();
+            self.parse_if_expr()?
+        } else {
+            let mut stmts = self.parse_block()?;
+            tail_if_to_value(&mut stmts);
+            branch_body(stmts)
+        };
+        Ok(if_as_match(cond, branch_body(then_stmts), else_body))
     }
 
     fn parse_while(&mut self) -> Result<StmtKind, String> {
@@ -1282,6 +1320,7 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block()?;
                 Ok(Expr::Lambda { params, body })
             }
+            Token::If => self.parse_if_expr(),
             Token::Match => {
                 // Scrutinee is parsed the same way `if`/`while` parse their
                 // condition — `parse_expr()` directly, never a
@@ -1296,7 +1335,9 @@ impl<'a> Parser<'a> {
                     self.expect(Token::FatArrow)?;
                     // `=> { stmts }` — a block arm; anything else is one expression.
                     let body = if self.peek() == Some(&Token::LBrace) {
-                        Expr::Block(self.parse_block()?)
+                        let mut stmts = self.parse_block()?;
+                        tail_if_to_value(&mut stmts);
+                        Expr::Block(stmts)
                     } else {
                         self.parse_expr()?
                     };
@@ -1502,6 +1543,42 @@ mod tests {
             StmtKind::Fn(fd) => assert_eq!(fd.return_type.as_ref(), Some(&TypeAnn::Name("i32".into()))),
             other => panic!("expected Fn, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn if_as_a_value_is_a_two_armed_match() {
+        let stmts = parse("let y = if a > 1 { 10 } else if a > 0 { 5 } else { 0 }").unwrap();
+        let StmtKind::Let { value: Expr::Match { arms, .. }, .. } = &stmts[0].kind else {
+            panic!("expected a match, got {:?}", stmts[0].kind)
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(arms[0].0, Pattern::Literal(Literal::Bool(true))));
+        assert!(matches!(arms[1].0, Pattern::Wildcard));
+        // The `else if` nests as the second arm's value.
+        assert!(matches!(arms[1].1, Expr::Match { .. }));
+        // A non-Bool-looking condition keeps statement-`if` truthiness via `!!`.
+        let stmts = parse("let y = if a { 1 } else { 2 }").unwrap();
+        let StmtKind::Let { value: Expr::Match { scrutinee, .. }, .. } = &stmts[0].kind else { panic!() };
+        assert!(matches!(scrutinee.as_ref(), Expr::Unary { op: crate::ast::UnOp::Not, .. }));
+    }
+
+    #[test]
+    fn if_as_a_value_requires_else() {
+        let err = parse("let y = if a { 1 }").unwrap_err();
+        assert!(err.contains("needs an `else`"), "{err}");
+    }
+
+    #[test]
+    fn a_trailing_if_else_in_a_match_arm_block_gives_the_block_its_value() {
+        let stmts = parse("let r = match e { E::A() => { if c { 1 } else { 2 } }, E::B() => { 3 } }").unwrap();
+        let StmtKind::Let { value: Expr::Match { arms, .. }, .. } = &stmts[0].kind else { panic!() };
+        let Expr::Block(body) = &arms[0].1 else { panic!("expected a block") };
+        assert!(matches!(&body[0].kind, StmtKind::ExprStmt(Expr::Match { .. })), "{:?}", body[0].kind);
+        // Without an `else` the `if` stays a statement.
+        let stmts = parse("match e { E::A() => { if c { f() } }, E::B() => { g() } }").unwrap();
+        let StmtKind::ExprStmt(Expr::Match { arms, .. }) = &stmts[0].kind else { panic!() };
+        let Expr::Block(body) = &arms[0].1 else { panic!("expected a block") };
+        assert!(matches!(&body[0].kind, StmtKind::If { .. }));
     }
 
     #[test]
@@ -2365,4 +2442,78 @@ fn is_pure(expr: &Expr) -> bool {
         Expr::Unary { expr, .. } => is_pure(expr),
         _ => false,
     }
+}
+
+/// A branch of an `if` used as a value: a lone expression stands for itself,
+/// anything else is a block whose last statement gives the value.
+fn branch_body(mut stmts: Vec<Stmt>) -> Expr {
+    if stmts.len() == 1 && matches!(stmts[0].kind, StmtKind::ExprStmt(_)) {
+        match stmts.pop().map(|s| s.kind) {
+            Some(StmtKind::ExprStmt(e)) => e,
+            _ => unreachable!(),
+        }
+    } else {
+        Expr::Block(stmts)
+    }
+}
+
+/// `if cond { then } else { otherwise }` as a two-armed `match` on the
+/// condition's truth value. A condition that isn't evidently a Bool is wrapped
+/// in `!!` so it keeps the statement `if`'s truthiness rules (only `false` and
+/// `None` are falsy) instead of being compared against `true`.
+fn if_as_match(cond: Expr, then_body: Expr, else_body: Expr) -> Expr {
+    use crate::ast::{BinOp, UnOp};
+    let evidently_bool = matches!(
+        &cond,
+        Expr::Literal(Literal::Bool(_))
+            | Expr::Unary { op: UnOp::Not, .. }
+            | Expr::Binary {
+                op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::And | BinOp::Or,
+                ..
+            }
+    );
+    let scrutinee = if evidently_bool {
+        cond
+    } else {
+        let not = |e| Expr::Unary { op: UnOp::Not, expr: Box::new(e) };
+        not(not(cond))
+    };
+    Expr::Match {
+        scrutinee: Box::new(scrutinee),
+        arms: vec![
+            (Pattern::Literal(Literal::Bool(true)), then_body),
+            (Pattern::Wildcard, else_body),
+        ],
+    }
+}
+
+/// In a `match` arm block (or a value-`if` branch), a final `if ... else ...`
+/// statement gives the block its value, so it is rewritten into the
+/// equivalent match expression. An `if` without `else` (or an `else if` chain
+/// that ends without one) can't give a value and stays a statement.
+fn tail_if_to_value(stmts: &mut Vec<Stmt>) {
+    let Some(last) = stmts.last_mut() else { return };
+    if let StmtKind::If { cond, then_block, else_block } = &last.kind
+        && let Some(expr) = if_stmt_as_expr(cond, then_block, else_block.as_deref())
+    {
+        last.kind = StmtKind::ExprStmt(expr);
+    }
+}
+
+fn if_stmt_as_expr(cond: &Expr, then_block: &[Stmt], else_block: Option<&[Stmt]>) -> Option<Expr> {
+    let else_stmts = else_block?;
+    let mut then_stmts = then_block.to_vec();
+    tail_if_to_value(&mut then_stmts);
+    let else_body = match else_stmts {
+        // `else if ...`: the parser stores the nested `if` as the sole statement.
+        [Stmt { kind: StmtKind::If { cond: c2, then_block: t2, else_block: e2 }, .. }] => {
+            if_stmt_as_expr(c2, t2, e2.as_deref())?
+        }
+        other => {
+            let mut stmts = other.to_vec();
+            tail_if_to_value(&mut stmts);
+            branch_body(stmts)
+        }
+    };
+    Some(if_as_match(cond.clone(), branch_body(then_stmts), else_body))
 }

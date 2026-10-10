@@ -166,6 +166,15 @@ for item in xs {              # xs must be a List
 }
 ```
 
+`if` is also an **expression**: `let label = if n % 2 == 0 { "even" } else { "odd" }`,
+`return if a > b { a - b } else { b - a }`, `print(if ok { 1 } else { 0 })`. The
+`else` is required, `else if` chains work, and each branch is one expression or
+a block whose last line is the value (`if c { let t = f(x)\n t * 2 } else { 0 }`).
+It is sugar for a two-armed `match` on the condition, so it follows the same
+rules as one: all branches produce a value, or none do. The same holds for an
+`if ... else ...` that ends a `match` arm block — it gives the block its value.
+(`return` followed by `if` on the *next* line is still a bare `return`.)
+
 `break` and `continue` work inside `while`/`for`; using either outside a loop
 is a typecheck error. There's no C-style numeric `for` — use `range(a, b)`
 (see Builtins) with a `for` loop instead.
@@ -811,6 +820,11 @@ by a plain association list rather than a real hash table — lookups are
 O(n), not O(1) — so this is fine for small maps, not a performance-minded
 dictionary.
 
+A map also takes **index syntax**: `m[key]` reads (panicking on a missing key,
+like `map_get`), and `m[key] = v` / `m[key] += 1` write — inserting the key
+when it is new — exactly like assigning into a list element, including nested
+(`m["xs"][0] = 9`, `self.counts["a"] += 1`).
+
 ### Math and string builtins
 
 Math: `abs(x)`, `min(a, b)`, `max(a, b)` (all preserve `Int`-vs-`Float`,
@@ -822,7 +836,22 @@ String: `upper(s)`, `lower(s)`, `trim(s)`, `split(s, sep)` (returns a
 `List` of `String`s), `join(list, sep)` (space-of-any-values — like
 `print`, each element is stringified before joining), `contains(x, val)`
 (works on a `String`, substring — or a `List`, membership), `starts_with(s,
-prefix)`, `ends_with(s, suffix)`, `replace(s, old, new)`.
+prefix)`, `ends_with(s, suffix)`, `replace(s, old, new)`, `chars(s)` (a `List` of
+one-character `String`s), `ord(c)` / `chr(n)` (a one-character `String`'s
+Unicode code point, and back), `index_of(x, needle)` (position of the first
+matching element of a `List` or substring of a `String`, or `-1`).
+
+Lists: `sort(xs)` returns a new list in ascending order (Ints and Floats
+together, Strings, or Bools — mixed kinds panic), `sort_by(xs, cmp)` orders by
+`cmp(a, b)` returning a negative, zero or positive `Int`, `reverse(x)` works on
+a `List` or `String`, and `sum(xs)` adds up a list of numbers (`0` when empty).
+None of them modify their argument.
+
+Bits: `bit_and(a, b)`, `bit_or(a, b)`, `bit_xor(a, b)`, `bit_not(a)`,
+`shl(a, n)`, `shr(a, n)` (`n` in `0..63`), all on `Int`s.
+
+Like every builtin, a name here yields to a function or variable of the same
+name that you declare yourself (`fn sum(a, b)` is fine).
 
 ### Error handling
 

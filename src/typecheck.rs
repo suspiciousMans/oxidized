@@ -863,6 +863,20 @@ const BUILTIN_FNS: &[&str] = &[
     "is_err",
     "unwrap",
     "unwrap_or",
+    "sort",
+    "sort_by",
+    "reverse",
+    "sum",
+    "chars",
+    "ord",
+    "chr",
+    "index_of",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bit_not",
+    "shl",
+    "shr",
 ];
 
 /// Fixed argument counts of the runtime-library builtins (`print` and
@@ -875,7 +889,9 @@ const BUILTIN_ARITY: &[(&str, usize)] = &[
     ("round", 1), ("upper", 1), ("lower", 1), ("trim", 1), ("split", 2), ("join", 2),
     ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("replace", 3), ("parse_int", 1),
     ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1),
-    ("unwrap", 1), ("unwrap_or", 2),
+    ("unwrap", 1), ("unwrap_or", 2), ("sort", 1), ("sort_by", 2), ("reverse", 1), ("sum", 1),
+    ("chars", 1), ("ord", 1), ("chr", 1), ("index_of", 2), ("bit_and", 2), ("bit_or", 2),
+    ("bit_xor", 2), ("bit_not", 1), ("shl", 2), ("shr", 2),
 ];
 
 /// The collection builtins that generalize to a user struct's own
@@ -1050,7 +1066,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
             check_expr(index, scope, errors, span);
-            if matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List) {
+            if matches!(scope.category_of(target), Ty::List | Ty::Str)
+                && matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List)
+            {
                 push_diag(errors, span, "a list index must be an Int".to_string());
             }
             check_place(target, "an element", scope, errors, span);
@@ -1584,7 +1602,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Index { target, index } => {
             check_expr(target, scope, errors, span);
             check_expr(index, scope, errors, span);
-            if matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List) {
+            // A Map takes any key, so only a target known to be a List or String
+            // pins the index to an Int.
+            if matches!(scope.category_of(target), Ty::List | Ty::Str)
+                && matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List)
+            {
                 push_diag(errors, span, "a list index must be an Int".to_string());
             }
         }
@@ -3193,8 +3215,10 @@ mod builtin_arity_tests {
 /// Words the generated Rust can't accept as a plain identifier: Rust's own
 /// keywords (the ones oxidized doesn't already treat as keywords itself) and
 /// the prelude / runtime names the generated code relies on.
+// `gen` is deliberately absent: it is only reserved from edition 2024, and the
+// generated code targets editions up to 2021 (a variable called `gen` is common).
 const RUST_RESERVED: &[&str] = &[
-    "abstract", "async", "await", "become", "box", "crate", "do", "dyn", "extern", "final", "gen",
+    "abstract", "async", "await", "become", "box", "crate", "do", "dyn", "extern", "final",
     "loop", "macro", "mod", "move", "mut", "override", "priv", "pub", "ref", "static", "super",
     "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "yield",
     "Self", "Some", "Ok", "Err", "Vec", "Option", "Result", "Box", "String", "Rc", "RefCell",
