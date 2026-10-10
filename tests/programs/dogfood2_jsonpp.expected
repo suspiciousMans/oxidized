@@ -1,0 +1,17 @@
+{
+  "name": "ox",
+  "version": 3,
+  "tags": [
+    "fast",
+    null,
+    -7
+  ],
+  "empty": [],
+  "nested": {
+    "deep": {
+      "x": 1
+    },
+    "none": {}
+  }
+}
+3

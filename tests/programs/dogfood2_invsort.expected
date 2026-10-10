@@ -1,0 +1,10 @@
+hardware/bolt: 100 x 2
+hardware/nut: 80 x 2
+supplies/paint: 7 x 18
+tools/drill: 2 x 90
+tools/hammer: 5 x 25
+tools/saw: 3 x 25
+hardware = 360
+supplies = 126
+tools = 380
+drill, saw

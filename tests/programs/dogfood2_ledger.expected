@@ -1,0 +1,11 @@
+ok -> 150
+ok -> 120
+error: insufficient: need 500, have 120
+ok -> 50
+error: cannot transfer 100 to cy
+ok -> 55
+ok -> 60
+ann: 60 after 5 txs
+true
+errors=2
+[Deposit(50), Withdraw(30), Transfer(bob, 70), Deposit(5), Deposit(5)]

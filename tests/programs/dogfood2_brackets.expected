@@ -1,0 +1,15 @@
+'([]{})' true
+'([)]' false
+'((' false
+'' true
+'a(b)c]' false
+14
+14
+4 IV
+9 IX
+14 XIV
+1994 MCMXCIV
+2024 MMXXIV
+11111111
+ff
+2626

@@ -85,3 +85,29 @@ fn builtins_reject_a_scalar_where_a_collection_or_string_is_needed() {
     rejects("upper_list", "fn main() { print(upper([1])) }", "`upper` expects a String");
     rejects("push_int", "fn main() { let n = 1\n print(push(n, 2)) }", "`push` expects a List");
 }
+
+#[test]
+fn braces_in_match_string_patterns_are_unescaped_like_expression_strings() {
+    let (ok, out, err) = run_src(
+        "pat_braces",
+        r#"fn m(c) {
+    return match c {
+        "}}" => "close",
+        "{{" => "open",
+        _ => "other",
+    }
+}
+fn main() {
+    print(m("}"))
+    print(m("{{"))
+    print(m("x"))
+}"#,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), "close\nopen\nother");
+    rejects(
+        "pat_interp",
+        "fn main() { let x = 1\n let r = match \"a\" { \"{x}\" => 1, _ => 2 }\n print(r) }",
+        "string pattern",
+    );
+}
