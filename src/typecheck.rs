@@ -220,8 +220,27 @@ impl Scope {
             } => Ty::Bool,
             Expr::Unary { op: crate::ast::UnOp::Not, .. } => Ty::Bool,
             // An overloaded operator evaluates to whatever its method declares.
-            Expr::Binary { lhs, op, .. } => self.operator_result_category(lhs, op.operator_method()),
-            Expr::Unary { expr, op } => self.operator_result_category(expr, op.operator_method()),
+            // Built-in arithmetic on two operands of one known category stays in
+            // that category, so `-7.5 + 2` and `(1 + 2) + "a"` are still caught.
+            Expr::Binary { lhs, op, rhs } => {
+                let (l, r) = (self.category_of(lhs), self.category_of(rhs));
+                let arithmetic = matches!(
+                    op,
+                    crate::ast::BinOp::Add | crate::ast::BinOp::Sub | crate::ast::BinOp::Mul
+                        | crate::ast::BinOp::Div | crate::ast::BinOp::Mod
+                );
+                if arithmetic && l == r && matches!(l, Ty::Int | Ty::Float) {
+                    l
+                } else if matches!(op, crate::ast::BinOp::Add) && l == Ty::Str && r == Ty::Str {
+                    Ty::Str
+                } else {
+                    self.operator_result_category(lhs, op.operator_method())
+                }
+            }
+            Expr::Unary { expr, op } => match (op, self.category_of(expr)) {
+                (crate::ast::UnOp::Neg, c @ (Ty::Int | Ty::Float)) => c,
+                _ => self.operator_result_category(expr, op.operator_method()),
+            },
             _ => Ty::Unknown,
         }
     }
@@ -2156,6 +2175,30 @@ mod tests {
             .parse_program()
             .expect("parse");
         check(&program)
+    }
+
+    #[test]
+    fn arithmetic_keeps_its_category_through_negation_and_nesting() {
+        for src in [
+            "fn main() { print(-7.5 + 2) }",
+            "fn main() { print((1 + 2) + \"a\") }",
+            "fn main() { print(-1.5 * 2) }",
+            "fn main() { let a: Int = 1\n print(-a + 2.5) }",
+        ] {
+            let errors = check_source(src);
+            assert!(
+                errors.iter().any(|e| e.contains("type mismatch in arithmetic")),
+                "`{src}` should be rejected, got {errors:?}"
+            );
+        }
+        for src in [
+            "fn main() { print(-7.5 + 2.0) }",
+            "fn main() { print((1 + 2) * -3) }",
+            "fn main() { print((\"a\" + \"b\") + \"c\") }",
+        ] {
+            let errors = check_source(src);
+            assert!(errors.is_empty(), "`{src}` should be accepted, got {errors:?}");
+        }
     }
 
     #[test]
