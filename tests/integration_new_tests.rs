@@ -2588,3 +2588,17 @@ fn assigning_a_value_of_the_wrong_kind_to_a_typed_variable_is_an_error() {
     // Int -> Float widening stays legal.
     assert!(pipeline::compile("fn main() { let x: Float = 1.5\n x = 2\n print(x) }").is_ok());
 }
+
+#[test]
+fn no_value_expressions_are_rejected_in_every_value_position() {
+    for src in [
+        "fn g(x) { print(x) }\nfn main() { let a = 1\n a = g(1) }",
+        "fn g(x) { print(x) }\nfn f() { return g(1) }\nfn main() { f() }",
+        "fn g(x) { print(x) }\nfn main() { if g(1) { print(2) } }",
+        "fn g(x) { print(x) }\nfn main() { while g(1) { print(2) } }",
+        "fn g(x) { print(x) }\nstruct S { v: Int }\nfn main() { let s = S(v: g(1)) }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("produces no value"), "{src}: {err:?}");
+    }
+}

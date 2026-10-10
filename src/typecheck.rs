@@ -937,6 +937,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
+            forbid_unit_value(value, scope, errors, span);
             if !scope.vars.contains_key(name) {
                 push_diag(errors, span, format!("cannot assign to undeclared variable `{name}` — declare it first with `let {name} = ...`"));
             }
@@ -1038,6 +1039,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::Return(Some(e)) => {
             check_expr(e, scope, errors, span);
+            forbid_unit_value(e, scope, errors, span);
             if scope.ret_category != Ty::Unknown && matches!(e, Expr::Literal(Literal::None)) {
                 push_diag(errors, span, format!(
                     "this function is declared to return a {:?}, so `return None` isn't allowed", scope.ret_category
@@ -1064,6 +1066,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             else_block,
         } => {
             check_expr(cond, scope, errors, span);
+            forbid_unit_value(cond, scope, errors, span);
             in_block_scope(scope, |scope| check_stmts(then_block, scope, errors));
             if let Some(eb) = else_block {
                 in_block_scope(scope, |scope| check_stmts(eb, scope, errors));
@@ -1071,6 +1074,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::While { cond, body } => {
             check_expr(cond, scope, errors, span);
+            forbid_unit_value(cond, scope, errors, span);
             in_block_scope(scope, |scope| {
                 scope.loop_depth += 1;
                 check_stmts(body, scope, errors);
@@ -1079,6 +1083,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::For { var, iterable, body } => {
             check_expr(iterable, scope, errors, span);
+            forbid_unit_value(iterable, scope, errors, span);
             check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
                 scope.vars.insert(var.clone(), None);
@@ -2904,6 +2909,14 @@ fn is_unit_call(expr: &Expr, scope: &Scope) -> bool {
     }
 }
 
+/// Reports `expr` itself when it is a no-value expression used where a value
+/// is required (an assignment's right side, a `return`, a condition, ...).
+fn forbid_unit_value(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    if is_unit_call(expr, scope) {
+        push_diag(errors, span, "this expression produces no value and can't be used as one".to_string());
+    }
+}
+
 /// Reports any direct child of `expr` that is a no-value expression.
 fn forbid_unit_operands(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
     let mut bad = |e: &Expr| {
@@ -2928,6 +2941,8 @@ fn forbid_unit_operands(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>
         }
         Expr::Call { args, .. } => args.iter().for_each(&mut bad),
         Expr::List(items) | Expr::Tuple(items) => items.iter().for_each(&mut bad),
+        Expr::StructInit { fields, .. } => fields.iter().for_each(|(_, v)| bad(v)),
+        Expr::EnumInit { args, .. } => args.iter().for_each(&mut bad),
         Expr::Match { scrutinee, arms } => {
             bad(scrutinee);
             // Arms that disagree: some produce nothing, others a concrete value.
