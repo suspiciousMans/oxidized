@@ -111,3 +111,13 @@ fn main() {
         "string pattern",
     );
 }
+
+#[test]
+fn mixed_int_float_arithmetic_panic_names_the_operand_kinds() {
+    let (ok, _out, err) = run_src(
+        "mix_div",
+        "fn half(a, b) { return a / b }\nfn main() { print(half(1.5, 2)) }",
+    );
+    assert!(!ok);
+    assert!(err.contains("type error in /: cannot apply it to Float and Int"), "{err}");
+}
