@@ -2499,3 +2499,16 @@ fn main() {
     let bin = rustc(&rs);
     assert_eq!(run_bin(&bin), "None\n0");
 }
+
+#[test]
+fn none_where_a_concrete_type_is_declared_is_a_type_error() {
+    for src in [
+        "fn f(a: Int) -> Int { return a }\nfn main() { print(f(None)) }",
+        "fn main() { let x: Int = None }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("None"), "{src}: {err:?}");
+    }
+    // Struct-typed (and unannotated) slots may still hold None.
+    assert!(pipeline::compile("struct N { v: Int }\nfn f(n: N) { print(1) }\nfn main() { f(None) }").is_ok());
+}

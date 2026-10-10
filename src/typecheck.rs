@@ -485,6 +485,14 @@ fn check_arg_types(
         let expected = category_from_type_name(pt);
         let actual = scope.category_of(arg);
         let widening = actual == Ty::Int && expected == Ty::Float;
+        if expected != Ty::Unknown && matches!(arg, Expr::Literal(Literal::None)) {
+            push_diag(errors, span, format!(
+                "argument {} of {what} expects `{pt}`, so `None` isn't allowed there",
+                i + 1
+            ));
+            any = true;
+            continue;
+        }
         if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual && !widening {
             push_diag(errors, span, format!(
                 "argument {} of {what} expects `{pt}` but was given a {actual:?} value",
@@ -867,6 +875,11 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
             if let Some(t) = ty {
                 check_type_ann(t, &[], &format!("`{name}`"), scope, errors, span);
+            }
+            if let Some(t) = ty {
+                if ann_category(t) != Ty::Unknown && matches!(value, Expr::Literal(Literal::None)) {
+                    push_diag(errors, span, format!("`{name}` is annotated `{t}`, so it can't be `None`"));
+                }
             }
             let ann_ty = ty.as_ref().map(rust_type_for);
             if let Some(t) = &ann_ty {

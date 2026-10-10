@@ -1,6 +1,6 @@
 # Oxidized Language — Development Roadmap
 
-Triaged by model fit and implementation complexity. Last updated: October 2026.
+Triaged by model fit and implementation complexity. Last updated: October 2026. **All 13 items are complete** — each entry below records what was built and any deliberate limits.
 
 ## Quick Reference
 
@@ -57,6 +57,20 @@ These are pure plumbing exercises with zero architectural risk.
 - **Implementation:** Search `src/transpiler.rs` for paren/clone generation patterns, apply targeted rewrites
 - **Status:** ✅ Done
 - **Notes:** This is cosmetic but real — current output is functionally correct but syntactically noisy
+- **As built:**
+  - Every binary expression is parenthesised when spliced into a parent; the
+    *outermost* redundant parens are stripped only where nothing can be
+    affected — `return`/`let`/assignment values, call arguments, `if`/`while`
+    conditions, `match` arm bodies. (An earlier version dropped parens by
+    looking only at an expression's own operands and miscompiled
+    `(a + b) * c`; a regression test now pins precedence.)
+  - Generated functions carry `#[allow(...)]` for lints that don't apply to
+    generated code, and a test compiles every program in `examples/` and
+    `tests/programs/` with rustc, failing on any warning.
+  - Defensive cloning: a value read inside a loop is now cloned (it used to be
+    *moved*, a use-after-move rustc error), and `xs = push(xs, v)` appends in
+    place — the `list_ops` benchmark went from ~2.3 s to ~3 ms. Other clones
+    remain: a read of a non-`Copy` value used more than once is still cloned.
 
 ### 4. WASM CLI args + stdin
 - **Effort:** 1-2 hours
@@ -66,6 +80,10 @@ These are pure plumbing exercises with zero architectural risk.
 - **Implementation:** Add builtins to transpiler runtime header, test under Node with WASI
 - **Status:** ✅ Done
 - **Depends on:** WASM support (already implemented)
+- **As built:** `args()` returns the program path followed by whatever follows
+  the file on `oxidized run file.ox a b` (native and `--wasm` alike);
+  `read_line()` returns the line without its newline, or `None` at end of input
+  so a read loop can stop. Both are covered by CLI tests.
 
 ### 5. Benchmark suite
 - **Effort:** 2-3 hours
@@ -74,6 +92,8 @@ These are pure plumbing exercises with zero architectural risk.
 - **Why:** Establish baseline, catch regressions, inform optimization priorities
 - **Implementation:** Write representative `.ox` programs, measure via `time` and `size`, track in CI
 - **Status:** ✅ Done
+- **As built:** `python3 benchmarks/run.py` (transpile / rustc / run time and
+  binary size per program, written to `benchmarks/results.json`).
 
 ### 6. Fuzz testing
 - **Effort:** 1-2 hours (initial), ongoing
@@ -90,6 +110,12 @@ These are pure plumbing exercises with zero architectural risk.
 **Duration:** ~8-11 hours | **Risk:** Low-Medium | **Run sequentially**
 
 These have design choices but clear, isolated scope. Build on Haiku's foundations.
+- **As built:** no `cargo-fuzz` (it needs nightly); instead `tests/fuzz.rs`
+  does property-based fuzzing on stable — random token soup and *mutated
+  example programs* run through the whole lex → parse → check → transpile
+  pipeline, asserting the compiler never panics (`FUZZ_ROUNDS=50000` for a
+  long soak) — plus `tools/soak.py`, which finds programs the compiler accepts
+  but `rustc` rejects. Between them they found and fixed ~15 checker gaps.
 
 ### 1. String interpolation
 - **Effort:** 2 hours
@@ -103,6 +129,11 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
 - **Status:** ✅ Done
 - **Depends on:** Nothing hard; works standalone
 - **Unlocks:** Sets foundation for template-like string work
+- **As built:** `"hello {name}, {n + 1}"` desugars in the parser to string
+  concatenation of `(expr as String)` parts. `{{`/`}}` are literal braces, an
+  empty `{}` stays literal, and the interpolated expression may itself contain
+  string literals (`"{map_get(m, "k")}"`) — the lexer copies a `{...}` through
+  verbatim so nesting works.
 
 ### 2. Tuples
 - **Effort:** 3-4 hours
@@ -118,6 +149,13 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
 - **Status:** ✅ Done
 - **Depends on:** Pattern matching (already exists for enums, reuse)
 - **Notes:** Good foundation feature; enables cleaner multi-value returns
+- **As built:** `(a, b)` literals (`(a,)` for one element), `(Int, String)`
+  types in parameters/returns/lets/struct fields, positional access `t.0` /
+  `t[0]` (`n.0.1` nests), destructuring `let (a, (b, _)) = t`, and tuple
+  patterns in `match` (literals, names, `_`, nested tuples). A tuple is a
+  `DynamicValue::Tuple` at runtime and prints `(1, a)`. Sizes are checked at
+  compile time against literals and annotations; a tuple coming out of a
+  function call is checked when destructured.
 
 ### 3. Better error messages
 - **Effort:** 3-4 hours
@@ -142,6 +180,11 @@ These have design choices but clear, isolated scope. Build on Haiku's foundation
 **Duration:** ~17-26 hours | **Risk:** High | **Run one at a time**
 
 These require architectural decisions and system-level thinking. Safer after Phase 1-2 stabilize.
+- **As built:** every located diagnostic — lex, parse and type errors — is
+  printed with the source line and a caret under the offending token, using
+  the spans from Phase 1 #2. Messages name Oxidized types (`Int`, not `i64`),
+  suggest fixes (`did you mean to declare it with let`), and list the arms a
+  non-exhaustive `match` is missing.
 
 ### 1. Recursive data structures
 - **Effort:** 4-5 hours
@@ -369,12 +412,15 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 ## Known Challenges
 
 ### Typecheck Limitations
-- Error diagnostics currently have no source location (being fixed in Phase 1 #2)
-- No source location means finding the offending line requires reading code manually
+- The checker is deliberately lenient about *unannotated* values: it catches
+  what it can see (annotations, literals, declared signatures, builtin arities)
+  but a wrongly typed untyped value is still found at runtime.
+- A tuple returned from a call is size-checked when destructured, at runtime.
 
 ### Transpiler Limitations
-- Generated Rust has defensive cloning (being addressed in Phase 1 #3)
-- `rustc` generates warnings about generated code style (harmless, not errors)
+- Values read more than once are still cloned (correct, not minimal).
+- Variables can't be named with Rust keywords (`loop`, `type`, ...) — the
+  checker says so — but a user function may reuse a runtime name like `max`.
 
 ### Design Unknowns
 - Resolved for every Phase 3 item — see each item's "Design decisions (as
