@@ -67,7 +67,11 @@ fn runtime_fn_names() -> &'static HashSet<String> {
 /// a `fn native` (those must keep the host's exact name).
 fn user_fn_ident(name: &str, ctx: &Ctx) -> String {
     let base = rust_ident(name);
-    if runtime_fn_names().contains(&base) && !ctx.native_fns.contains(name) {
+    // The user's `main` is emitted as `main__user`; the real `fn main` is a
+    // generated wrapper that gives it a large stack (see `MAIN_WRAPPER`).
+    if base == "main" && !ctx.native_fns.contains(name) {
+        "main__user".to_string()
+    } else if runtime_fn_names().contains(&base) && !ctx.native_fns.contains(name) {
         format!("{base}__user")
     } else {
         base
@@ -1934,9 +1938,37 @@ pub fn transpile(program: &[Stmt]) -> String {
     };
 
     let dispatch = format!("{}\n{}", emit_operator_dispatch(&ctx), emit_method_dispatch(&ctx));
-    format!("{header}\n{natives_use}\n{dispatch}\n{body}\n")
+    let has_main = program
+        .iter()
+        .any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native));
+    let wrapper = if has_main { MAIN_WRAPPER } else { "" };
+    format!("{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
 }
 
+
+/// The generated entry point. Deeply recursive programs overflow the 8 MB
+/// default main-thread stack at roughly 10k frames, so the user's `main`
+/// (emitted as `main__user`) runs on a thread with a 1 GiB stack (reserved
+/// lazily, so it costs nothing until used). A panic there is re-raised as
+/// the usual exit code 101; wasm has no threads and calls it directly, as
+/// does the fallback if the thread cannot be created.
+const MAIN_WRAPPER: &str = r##"
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    match std::thread::Builder::new().stack_size(1 << 30).spawn(main__user) {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                std::process::exit(101);
+            }
+        }
+        Err(_) => main__user(),
+    }
+}
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    main__user();
+}
+"##;
 
 /// A method call whose receiver's struct type isn't known statically: routed
 /// through the generated `__ox_call_method`, which looks the struct up by its
