@@ -49,3 +49,39 @@ fn main() {
     assert!(ok, "{err}");
     assert_eq!(out.trim(), "99");
 }
+
+fn rejects(name: &str, src: &str, needle: &str) {
+    let (ok, msg) = check_src(name, src);
+    assert!(!ok, "{name} should be rejected");
+    assert!(msg.contains(needle), "{name}: expected `{needle}` in `{msg}`");
+}
+
+#[test]
+fn reading_an_undeclared_field_is_a_compile_error() {
+    rejects(
+        "rd_field",
+        "struct P { a: Int }\nfn main() { let p = P(a: 1)\n print(p.b) }",
+        "has no field `b`",
+    );
+    // declared fields, tuple positions and untyped values still pass
+    let (ok, msg) = check_src(
+        "rd_field_ok",
+        "struct P { a: Int }\nfn f(q) { return q.zzz }\nfn main() { let p = P(a: 1)\n let t = (1, 2)\n print(p.a + t.0) }",
+    );
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn looping_over_or_indexing_a_scalar_is_a_compile_error() {
+    rejects("for_int", "fn main() { for i in 5 { print(i) } }", "cannot loop over a Int");
+    rejects("idx_int", "fn main() { let x = 3\n print(x[0]) }", "cannot index into a Int");
+    rejects("fld_int", "fn main() { let x = 5\n x.foo = 3 }", "of `x`: it's a Int");
+    rejects("fld_rd_int", "fn main() { let x = 5\n print(x.foo) }", "cannot read field");
+}
+
+#[test]
+fn builtins_reject_a_scalar_where_a_collection_or_string_is_needed() {
+    rejects("len_int", "fn main() { print(len(5)) }", "`len` expects");
+    rejects("upper_list", "fn main() { print(upper([1])) }", "`upper` expects a String");
+    rejects("push_int", "fn main() { let n = 1\n print(push(n, 2)) }", "`push` expects a List");
+}
