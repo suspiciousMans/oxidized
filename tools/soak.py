@@ -5,7 +5,7 @@ panic. Mutants the compiler rejects cleanly are fine and ignored.
 
     cargo build --release && python3 tools/soak.py [seconds] [seed] [extra-corpus-dir ...]
 """
-import glob, os, random, re, subprocess, sys, tempfile, time
+import difflib, glob, os, random, re, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "release", "oxidized")
@@ -18,7 +18,7 @@ TOKENS = ["..", "(1, 2)", "int", "str", "None", "0", "1", "+", "-", "*", "/", "=
 def pieces(src):
     return re.findall(r"\w+|\s+|.", src, re.S)
 
-def mutate(rng, src):
+def mutate(rng, src):  # returns the mutant
     parts = pieces(src)
     for _ in range(rng.randint(1, 2)):
         i = rng.randrange(len(parts))
@@ -41,9 +41,12 @@ def main():
     work = tempfile.mkdtemp(prefix="ox_soak_")
     ox, rs, meta = (os.path.join(work, n) for n in ("m.ox", "m.rs", "m.rmeta"))
     found, tried, accepted = {}, 0, 0
+    bases = {}
     deadline = time.time() + SECONDS
     while time.time() < deadline:
-        src = mutate(rng, rng.choice(corpus))
+        base = rng.choice(corpus)
+        src = mutate(rng, base)
+        bases[src] = base
         open(ox, "w").write(src)
         tried += 1
         r = subprocess.run([BIN, "build", ox, "-o", rs], capture_output=True, text=True, timeout=30)
@@ -62,7 +65,8 @@ def main():
     print(f"seed {SEED}: tried {tried}, compiler accepted {accepted}, distinct problems {len(found)}")
     for key, src in found.items():
         print("==", key)
-        print(src[:800])
+        diff = [l for l in difflib.unified_diff(bases[src].splitlines(), src.splitlines(), "original", "mutant", n=0, lineterm="")]
+        print("\n".join(diff[:12]))
     sys.exit(1 if found else 0)
 
 main()

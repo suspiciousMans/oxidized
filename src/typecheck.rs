@@ -1407,6 +1407,16 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             {
                 push_diag(errors, span, format!("`None` can't be used with the arithmetic operator `{}`", op.symbol()));
             }
+            // A Bool is never a number; a String only supports `+`.
+            if matches!(op, Add | Sub | Mul | Div | Mod) {
+                for operand in [lhs.as_ref(), rhs.as_ref()] {
+                    let cat = scope.category_of(operand);
+                    let bad = cat == Ty::Bool || (cat == Ty::Str && !matches!(op, Add));
+                    if bad {
+                        push_diag(errors, span, format!("a {cat:?} can't be used with the arithmetic operator `{}`", op.symbol()));
+                    }
+                }
+            }
             if matches!(op, Add | Sub | Mul | Div | Mod)
                 && (matches!(lhs.as_ref(), Expr::Tuple(_) | Expr::List(_)) || matches!(rhs.as_ref(), Expr::Tuple(_) | Expr::List(_)))
             {

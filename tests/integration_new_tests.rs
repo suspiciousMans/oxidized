@@ -2534,3 +2534,17 @@ fn calling_a_missing_method_on_a_runtime_struct_panics_clearly() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("struct `B` has no method `hi`"));
 }
+
+#[test]
+fn bool_and_string_operands_are_rejected_in_arithmetic() {
+    for src in [
+        "fn f(x: Float) -> Float { return x * !x }\nfn main() { print(f(1.0)) }",
+        "fn main() { print(1 + true) }",
+        "fn main() { print(\"a\" * 2) }",
+        "fn main() { print(5 - \"b\") }",
+    ] {
+        let err = pipeline::compile(src).expect_err(src);
+        assert!(format!("{err:?}").contains("arithmetic operator"), "{src}: {err:?}");
+    }
+    assert!(pipeline::compile("fn main() { print(\"a\" + \"b\") }").is_ok());
+}
