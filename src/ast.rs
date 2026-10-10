@@ -316,6 +316,10 @@ impl UnOp {
 pub struct StructDef {
     pub name: String,
     pub type_params: Vec<String>,
+    /// `(type parameter, trait)` pairs from `struct W<T: Shape> { ... }`; a
+    /// construction must pass a struct implementing every bound trait for a
+    /// field typed `T`.
+    pub bounds: Vec<(String, String)>,
     pub fields: Vec<(String, Option<TypeAnn>)>,
 }
 

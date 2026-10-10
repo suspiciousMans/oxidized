@@ -2756,8 +2756,8 @@ fn trait_bounds_are_enforced_at_calls_and_in_bodies() {
         ("fn f<T: Nope>(x: T) { print(1) }\nfn main() { print(\"ok\") }", "undefined trait `Nope`"),
         ("fn g<U: Named>(x: U) -> String { return x.name() }\nfn f<T: Shape>(x: T) -> String { return g(x) }\nfn main() { print(\"ok\") }", "not `Named`"),
         ("fn f<T: Shape>(x: T) -> Float { let x = Tri(b: 1.0)\n return x.b }\nfn main() { print(\"ok\") }", ""),
-        ("struct W<T: Shape> { v: T }\nfn main() { print(\"ok\") }", "trait bounds"),
-        ("impl Sq { fn m<T: Shape>(self, x: T) -> Float { return 1.0 } }\nfn main() { print(\"ok\") }", "only free functions"),
+        ("struct W<T: Shape> { v: T }\nfn main() { print(\"ok\") }", ""),
+        ("impl Sq { fn m<T: Shape>(self, x: T) -> Float { return 1.0 } }\nfn main() { print(\"ok\") }", ""),
         // An argument of unknown type is not rejected at the call.
         ("fn f<T: Shape>(x: T) -> Float { return x.area() }\nfn g(y) { return f(y) }\nfn main() { print(g(Sq(s: 2.0))) }", ""),
     ];

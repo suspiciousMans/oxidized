@@ -159,3 +159,93 @@ fn main() { print(g::show(g::mk(9))) }
 "#;
     assert_eq!(run_files(&[("lib.ox", GREET_LIB), ("main.ox", main)], "a_libbound"), "pt9");
 }
+
+// ---------------------------------------------------------------------------
+// (b) trait bounds on struct type parameters and on methods' own type parameters
+// ---------------------------------------------------------------------------
+
+const SHAPES: &str = r#"
+trait Shape { fn area(self) -> Float }
+struct Sq { s: Float }
+struct Tri { b: Float }
+impl Shape for Sq { fn area(self) -> Float { return self.s * self.s } }
+"#;
+
+#[test]
+fn b_bounded_struct_accepts_an_implementor_and_runs() {
+    let src = format!("{SHAPES}
+struct Wrapper<T: Shape> {{ v: T, tag: String }}
+fn main() {{
+    let w = Wrapper(v: Sq(s: 3.0), tag: \"a\")
+    print(w.tag)
+    print(w.v.area())
+}}
+");
+    assert_eq!(run_src(&src, "b_struct_ok"), "a\n9.0");
+}
+
+#[test]
+fn b_bounded_struct_rejects_a_non_implementor() {
+    let src = format!("{SHAPES}
+struct Wrapper<T: Shape> {{ v: T }}
+fn main() {{ let w = Wrapper(v: Tri(b: 1.0))\n print(\"x\") }}
+");
+    let e = src_err(&src);
+    assert!(e.contains("Wrapper") && e.contains("doesn't implement trait `Shape`"), "{e}");
+}
+
+#[test]
+fn b_bounded_struct_rejects_a_primitive() {
+    let src = format!("{SHAPES}
+struct Wrapper<T: Shape> {{ v: T }}
+fn main() {{ let w = Wrapper(v: 3)\n print(\"x\") }}
+");
+    let e = src_err(&src);
+    assert!(e.contains("can't implement a trait"), "{e}");
+}
+
+#[test]
+fn b_bounded_struct_with_undefined_trait_is_an_error() {
+    let e = src_err("struct W<T: Nope> { v: T }\nfn main() { print(1) }");
+    assert!(e.contains("undefined trait `Nope`"), "{e}");
+}
+
+#[test]
+fn b_bounded_method_type_parameter_is_enforced() {
+    let ok = format!("{SHAPES}
+struct Acc {{ total: Float }}
+impl Acc {{
+    fn add<T: Shape>(self, x: T) -> Float {{ return self.total + x.area() }}
+}}
+fn main() {{ let a = Acc(total: 1.0)\n print(a.add(Sq(s: 2.0))) }}
+");
+    assert_eq!(run_src(&ok, "b_method_ok"), "5.0");
+    let bad = format!("{SHAPES}
+struct Acc {{ total: Float }}
+impl Acc {{
+    fn add<T: Shape>(self, x: T) -> Float {{ return self.total + x.area() }}
+}}
+fn main() {{ let a = Acc(total: 1.0)\n print(a.add(Tri(b: 2.0))) }}
+");
+    let e = src_err(&bad);
+    assert!(e.contains("doesn't implement trait `Shape`") && e.contains("add"), "{e}");
+}
+
+#[test]
+fn b_bounded_method_body_only_sees_the_bound_methods() {
+    let bad = format!("{SHAPES}
+struct Acc {{ total: Float }}
+impl Acc {{
+    fn add<T: Shape>(self, x: T) -> Float {{ return x.nope() }}
+}}
+fn main() {{ print(1) }}
+");
+    let e = src_err(&bad);
+    assert!(e.contains("none of them declares a method `nope`"), "{e}");
+}
+
+#[test]
+fn b_method_bound_on_undefined_trait_is_an_error() {
+    let e = src_err("struct A { n: Int }\nimpl A { fn m<T: Nope>(self, x: T) -> Int { return 1 } }\nfn main() { print(1) }");
+    assert!(e.contains("undefined trait `Nope`"), "{e}");
+}

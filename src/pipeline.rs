@@ -347,6 +347,9 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
         StmtKind::Break | StmtKind::Continue => {}
         StmtKind::StructDef(sd) => {
             qualify_name(&mut sd.name, alias, names);
+            for (_, trait_name) in &mut sd.bounds {
+                qualify_name(trait_name, alias, names);
+            }
             for (_, ty) in &mut sd.fields {
                 if let Some(t) = ty {
                     qualify_type_ann(t, alias, names);

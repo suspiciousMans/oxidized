@@ -596,14 +596,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected struct name after `struct`, found {:?}{}", other, self.loc_at(err_idx))),
         };
-        let err_idx = self.pos;
         let (type_params, bounds) = self.parse_optional_type_params()?;
-        if !bounds.is_empty() {
-            return Err(format!(
-                "a struct's type parameters can't have trait bounds (`{}: {}` on `{name}`) — bound the functions that use the struct instead{}",
-                bounds[0].0, bounds[0].1, self.loc_at(err_idx)
-            ));
-        }
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         if self.peek() != Some(&Token::RBrace) {
@@ -632,7 +625,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::StructDef(crate::ast::StructDef { name, type_params, fields }))
+        Ok(StmtKind::StructDef(crate::ast::StructDef { name, type_params, bounds, fields }))
     }
 
     fn parse_enum_def(&mut self) -> Result<StmtKind, String> {
