@@ -305,8 +305,11 @@ These require architectural decisions and system-level thinking. Safer after Pha
     element, an unannotated parameter) goes through a generated
     `__ox_call_method` that dispatches on the value's struct name — which is
     what lets a function take "any Shape" without trait-object syntax.
-  - **No trait bounds on generics** — out of scope; generics stay the
-    existing lenient consistency check.
+  - **Trait bounds on generic functions** — `fn f<T: A + B>(x: T)`
+    (`FunctionDef::bounds`). Call sites must pass a struct implementing the
+    traits; bodies may call only the bound traits' methods on a `T` value.
+    Free functions only; dispatch stays runtime. Generics otherwise keep the
+    lenient consistency check.
   - **Default implementations** — a trait method with a body
     (`FunctionDef::is_default`) is copied by `traits::expand_defaults` into
     every `impl Trait for S` that doesn't define it, before the checker runs,
@@ -433,7 +436,7 @@ Each Opus item is independent; pick based on what matters most (recursive struct
   indirection, `__add__`-style arithmetic operator methods dispatched
   on the left operand (comparisons: `__eq__`/`__lt__`, runtime-dispatched), and literal-argument-only const folding that falls
   back to runtime on any failure.
-- Still open (deliberately out of scope): trait bounds on generics, and const folding through
+- Still open (deliberately out of scope): bounds on struct or method type parameters, and const folding through
   non-literal-but-known values.
 
 ---

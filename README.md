@@ -603,7 +603,25 @@ define the method with a matching argument count; a struct that doesn't have it
 panics clearly when the call runs. A method that *changes* its receiver can only
 be called through a variable in that case (so there is somewhere to write the
 change back), and values are passed by value, so `fn bump(c) { c.tick() }`
-changes only its own copy. There are no trait bounds on generics. See [`examples/traits.ox`](examples/traits.ox).
+changes only its own copy. See [`examples/traits.ox`](examples/traits.ox).
+
+#### Trait bounds
+
+A generic function can require its type parameter to implement traits:
+
+```
+fn describe<T: Shape>(s: T) -> String { return s.name() + ": " + str(s.area()) }
+fn report<T: Shape + Scalable>(s: T) -> Float { return s.scale(2.0) }
+```
+
+A call must pass, in a `T` position, a struct that implements every bound trait
+— a struct that doesn't, or an `Int`/`String`/`List`, is a compile error (a value
+of unknown type isn't checked, as elsewhere). Inside the body, a method called
+on a `T`-typed parameter must be declared by one of its bound traits, with that
+many arguments, and passing it to another bounded function requires that
+function's bounds to be among its own. Dispatch is unchanged: still resolved at
+runtime on the value's struct. Bounds go on free functions only; a struct's type
+parameters and a method's can't carry them.
 
 ### Recursive structs
 
@@ -1000,7 +1018,7 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
-- Traits have no bounds on generics. Arithmetic operator overloading covers `+ - * /` and unary `-`
+- Trait bounds apply to free functions only (not structs or methods). Arithmetic operator overloading covers `+ - * /` and unary `-`
   (dispatched on the left operand); comparisons overload through `__eq__` and `__lt__` only.
 - A tuple's size is checked at compile time against a literal or an
   annotation, but a tuple returned from a call is only checked when it is

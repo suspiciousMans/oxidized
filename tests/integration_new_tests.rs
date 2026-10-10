@@ -2738,3 +2738,46 @@ fn int_and_float_order_by_value() {
     let got = run_bin(&rustc(&rs));
     assert_eq!(got, "false\ntrue\ntrue\ntrue");
 }
+
+#[test]
+fn trait_bounds_are_enforced_at_calls_and_in_bodies() {
+    let prelude = "trait Shape { fn area(self) -> Float }\ntrait Named { fn name(self) -> String }\n\
+                   struct Sq { s: Float }\nstruct Tri { b: Float }\n\
+                   impl Shape for Sq { fn area(self) -> Float { return self.s * self.s } }\n\
+                   impl Named for Tri { fn name(self) -> String { return \"tri\" } }\n";
+    let cases = [
+        // (program tail, expected error fragment — or "" for success)
+        ("fn f<T: Shape>(x: T) -> Float { return x.area() }\nfn main() { print(f(Tri(b: 1.0))) }", "doesn't implement trait `Shape`"),
+        ("fn f<T: Shape>(x: T) -> Float { return x.area() }\nfn main() { print(f(3)) }", "can't implement a trait"),
+        ("fn f<T: Shape>(x: T) -> Float { return x.area() }\nfn main() { print(f(Sq(s: 2.0))) }", ""),
+        ("fn f<T: Shape>(x: T) -> String { return x.name() }\nfn main() { print(f(Sq(s: 2.0))) }", "none of them declares a method `name`"),
+        ("fn f<T: Shape + Named>(x: T) -> String { return x.name() }\nfn main() { print(\"ok\") }", ""),
+        ("fn f<T: Shape>(x: T) -> Float { return x.area(1) }\nfn main() { print(\"ok\") }", "trait declares 0"),
+        ("fn f<T: Nope>(x: T) { print(1) }\nfn main() { print(\"ok\") }", "undefined trait `Nope`"),
+        ("fn g<U: Named>(x: U) -> String { return x.name() }\nfn f<T: Shape>(x: T) -> String { return g(x) }\nfn main() { print(\"ok\") }", "not `Named`"),
+        ("fn f<T: Shape>(x: T) -> Float { let x = Tri(b: 1.0)\n return x.b }\nfn main() { print(\"ok\") }", ""),
+        ("struct W<T: Shape> { v: T }\nfn main() { print(\"ok\") }", "trait bounds"),
+        ("impl Sq { fn m<T: Shape>(self, x: T) -> Float { return 1.0 } }\nfn main() { print(\"ok\") }", "only free functions"),
+        // An argument of unknown type is not rejected at the call.
+        ("fn f<T: Shape>(x: T) -> Float { return x.area() }\nfn g(y) { return f(y) }\nfn main() { print(g(Sq(s: 2.0))) }", ""),
+    ];
+    for (tail, want) in cases {
+        let result = pipeline::check_only(&format!("{prelude}{tail}"));
+        if want.is_empty() {
+            assert!(result.is_ok(), "{tail}\nunexpected error: {result:?}");
+        } else {
+            let err = result.expect_err(tail);
+            assert!(err.contains(want), "{tail}\nerror was: {err}");
+        }
+    }
+}
+
+#[test]
+fn generic_function_calls_methods_on_a_type_parameter_value() {
+    // `x: T` is not a struct named `T`: the method is found at runtime.
+    let src = "trait Shape { fn area(self) -> Float }\nstruct Sq { s: Float }\n\
+               impl Shape for Sq { fn area(self) -> Float { return self.s * self.s } }\n\
+               fn f<T>(x: T) { return x.area() }\nfn main() { print(f(Sq(s: 3.0))) }";
+    let rs = run_oxidized(src, "generic_method_call.ox");
+    assert_eq!(run_bin(&rustc(&rs)), "9.0");
+}

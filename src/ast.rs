@@ -331,6 +331,11 @@ pub struct StructDef {
 pub struct FunctionDef {
     pub name: String,
     pub type_params: Vec<String>,
+    /// `(type parameter, trait)` pairs from `fn f<T: Shape + Named>(...)`: a
+    /// call must pass a value of a struct implementing every bound trait, and
+    /// inside the body a method call on a `T`-typed parameter must be one the
+    /// bound traits declare. Empty for an unbounded function.
+    pub bounds: Vec<(String, String)>,
     pub params: Vec<(String, Option<TypeAnn>)>,
     pub return_type: Option<TypeAnn>,
     pub body: Vec<Stmt>,

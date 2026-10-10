@@ -120,7 +120,11 @@ struct Scope {
     /// both become `"DynamicValue"` there) since the raw annotation text
     /// is exactly what's needed to tell two `T`-typed params apart from an
     /// incidental pair of same-struct-typed ones.
-    generic_funcs: HashMap<String, (Vec<String>, Vec<Option<String>>)>,
+    generic_funcs: HashMap<String, GenericFn>,
+    /// variable name -> the traits its type parameter is bounded by, for the
+    /// parameters of the function being checked (`fn f<T: Shape>(x: T)`). A
+    /// nested scope that doesn't copy it simply checks less.
+    type_bounds: HashMap<String, Vec<String>>,
     /// struct name -> (its type params, each field's name and raw declared
     /// type name or `None`) — mirrors `generic_funcs`, only entries for a
     /// struct whose `type_params` isn't empty.
@@ -170,6 +174,7 @@ impl Scope {
             ret_category: Ty::Unknown,
             enums,
             generic_funcs: HashMap::new(),
+            type_bounds: HashMap::new(),
             generic_structs: HashMap::new(),
             traits: HashMap::new(),
             trait_impls: HashMap::new(),
@@ -649,16 +654,21 @@ fn raw_type_name(ty: &Option<TypeAnn>) -> Option<String> {
     ty.as_ref().map(|t| t.base_name().to_string())
 }
 
+/// A generic function as the call-site checks see it: its type parameters,
+/// each parameter's raw declared type name, and its `(type parameter, trait)`
+/// bounds.
+type GenericFn = (Vec<String>, Vec<Option<String>>, Vec<(String, String)>);
+
 fn register_generic_funcs(
     stmts: &[Stmt],
-    generic_funcs: &mut HashMap<String, (Vec<String>, Vec<Option<String>>)>,
+    generic_funcs: &mut HashMap<String, GenericFn>,
 ) {
     for stmt in stmts {
         if let StmtKind::Fn(fd) = &stmt.kind {
             if !fd.type_params.is_empty() {
                 let param_types: Vec<Option<String>> =
                     fd.params.iter().map(|(_, ty)| raw_type_name(ty)).collect();
-                generic_funcs.insert(fd.name.clone(), (fd.type_params.clone(), param_types));
+                generic_funcs.insert(fd.name.clone(), (fd.type_params.clone(), param_types, fd.bounds.clone()));
             }
         }
     }
@@ -679,6 +689,86 @@ fn register_generic_structs(
                 generic_structs.insert(sd.name.clone(), (sd.type_params.clone(), fields));
             }
         }
+    }
+}
+
+/// A call to a generic function with `T: Trait` bounds: each argument in a
+/// position typed `T` must be a value of a struct implementing every bound
+/// trait. An argument of unknown type is skipped, as everywhere in this
+/// checker; a primitive or list can never implement a trait.
+fn check_bounds(
+    fn_name: &str,
+    raw_param_types: &[Option<String>],
+    bounds: &[(String, String)],
+    args: &[&Expr],
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    for ((declared, arg), _) in raw_param_types.iter().zip(args).zip(0..) {
+        let Some(declared) = declared else { continue };
+        for (_, trait_name) in bounds.iter().filter(|(tp, _)| tp == declared) {
+            let what = format!("`{declared}: {trait_name}` in call to `{fn_name}`");
+            if let Some(struct_name) = struct_type_of(arg, scope) {
+                let implements = scope.trait_impls.get(&struct_name).is_some_and(|t| t.contains(trait_name));
+                if !implements {
+                    push_diag(errors, span, format!(
+                        "{what}: struct `{struct_name}` doesn't implement trait `{trait_name}` — \
+                         add `impl {trait_name} for {struct_name} {{ ... }}`"
+                    ));
+                }
+            } else if let Expr::Ident(var) = arg
+                && let Some(held) = scope.type_bounds.get(var)
+            {
+                if !held.contains(trait_name) {
+                    push_diag(errors, span, format!(
+                        "{what}: `{var}` is only known to implement {}, not `{trait_name}` — \
+                         add `{trait_name}` to its bounds",
+                        held.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            } else {
+                let cat = scope.category_of(arg);
+                if matches!(cat, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List) {
+                    push_diag(errors, span, format!(
+                        "{what}: a {cat:?} can't implement a trait — only structs do"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// `x.method(args)` where `x`'s type is a type parameter bounded by `traits`:
+/// the method has to be one of those traits' (and take the declared number of
+/// arguments), since nothing else is known to exist on every possible `T`.
+fn check_bounded_method_call(
+    var: &str,
+    traits: &[String],
+    method: &str,
+    arg_count: usize,
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    let declared = traits
+        .iter()
+        .filter_map(|t| scope.traits.get(t))
+        .flat_map(|sigs| sigs.iter())
+        .find(|(name, ..)| name == method);
+    match declared {
+        Some((_, params, _)) => {
+            let want = params.len().saturating_sub(1);
+            if want != arg_count {
+                push_diag(errors, span, format!(
+                    "call to `{var}.{method}` has {arg_count} argument(s), but the trait declares {want}"
+                ));
+            }
+        }
+        None => push_diag(errors, span, format!(
+            "`{var}` is only known to implement {}, and none of them declares a method `{method}`",
+            traits.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -938,6 +1028,8 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Let { name, ty, value } => {
             check_binding_name(name, "a variable name", errors, span);
             check_expr(value, scope, errors, span);
+            // A new binding is no longer the bounded type parameter's value.
+            scope.type_bounds.remove(name);
             if is_unit_call(value, scope) {
                 push_diag(errors, span, format!("`{name}` can't hold the result of `print`/`assert`: it produces no value"));
             }
@@ -1042,6 +1134,13 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if let Some(t) = &fd.return_type {
                 check_type_ann(t, &fd.type_params, &format!("the return type of `{}`", fd.name), scope, errors, span);
             }
+            for (tp, tr) in &fd.bounds {
+                if !scope.traits.contains_key(tr) {
+                    push_diag(errors, span, format!(
+                        "`{tp}: {tr}` in `{}` names an undefined trait `{tr}`", fd.name
+                    ));
+                }
+            }
             let mut inner = Scope::new();
             inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
             inner.funcs = scope.funcs.clone();
@@ -1067,6 +1166,15 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
                 if let Some(t) = pty {
                     inner.track_named_type(pname, t);
+                    let traits: Vec<String> = fd
+                        .bounds
+                        .iter()
+                        .filter(|(tp, _)| tp == t.base_name())
+                        .map(|(_, tr)| tr.clone())
+                        .collect();
+                    if !traits.is_empty() {
+                        inner.type_bounds.insert(pname.clone(), traits);
+                    }
                 }
             }
             check_duplicate_defs(&fd.body, errors);
@@ -1172,6 +1280,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             in_block_scope(scope, |scope| {
                 scope.vars.insert(var.clone(), None);
                 scope.inferred.remove(var);
+                scope.type_bounds.remove(var);
                 scope.loop_depth += 1;
                 check_stmts(body, scope, errors);
                 scope.loop_depth -= 1;
@@ -1246,6 +1355,12 @@ fn check_impl_methods(
             ));
         }
         check_operator_method_arity(struct_name, fd, errors, span);
+        if let Some((tp, tr)) = fd.bounds.first() {
+            push_diag(errors, span, format!(
+                "method `{struct_name}.{}` has a trait bound (`{tp}: {tr}`), which only free functions support",
+                fd.name
+            ));
+        }
         for (pname, pty) in &fd.params {
             if let Some(t) = pty {
                 check_type_ann(t, &fd.type_params, &format!("parameter `{pname}` of `{struct_name}.{}`", fd.name), scope, errors, span);
@@ -1749,7 +1864,8 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             errors,
                             span,
                         ) {
-                            if let Some((type_params, raw_param_types)) = scope.generic_funcs.get(name) {
+                            if let Some((type_params, raw_param_types, bounds)) = scope.generic_funcs.get(name) {
+                                check_bounds(name, raw_param_types, bounds, &args.iter().collect::<Vec<_>>(), scope, errors, span);
                                 let positions: Vec<(Option<String>, &Expr)> = raw_param_types
                                     .iter()
                                     .cloned()
@@ -1864,6 +1980,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 // valid as long as some struct defines the method with a
                 // matching argument count.
                 None => {
+                    if let Expr::Ident(var) = receiver.as_ref()
+                        && let Some(traits) = scope.type_bounds.get(var)
+                    {
+                        check_bounded_method_call(var, traits, method, args.len(), scope, errors, span);
+                    }
                     let candidates: Vec<(&String, usize)> = scope
                         .methods
                         .iter()

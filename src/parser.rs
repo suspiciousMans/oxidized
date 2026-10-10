@@ -357,7 +357,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected function name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
         };
-        let type_params = self.parse_optional_type_params()?;
+        let (type_params, bounds) = self.parse_optional_type_params()?;
         self.expect(Token::LParen)?;
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
@@ -377,7 +377,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_block()?
         };
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native, is_const: false, is_default: false }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body, is_native, is_const: false, is_default: false }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a
@@ -385,18 +385,35 @@ impl<'a> Parser<'a> {
     /// are otherwise only ever binary comparison operators, and never
     /// appear directly after a just-declared name in that grammar position,
     /// so this one token of lookahead is unambiguous.
-    fn parse_optional_type_params(&mut self) -> Result<Vec<String>, String> {
+    fn parse_optional_type_params(&mut self) -> Result<(Vec<String>, Vec<(String, String)>), String> {
         if self.peek() != Some(&Token::Lt) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         self.bump();
         let mut params = Vec::new();
+        let mut bounds = Vec::new();
         loop {
             let err_idx = self.pos.saturating_sub(1);
             let name = match self.bump() {
                 Token::Ident(n) => n.clone(),
                 other => return Err(format!("expected type parameter name, found {:?}{}", other, self.loc_at(err_idx))),
             };
+            // `T: Trait` or `T: Trait + Other` — the trait(s) a type argument must implement.
+            if self.peek() == Some(&Token::Colon) {
+                self.bump();
+                loop {
+                    let err_idx = self.pos.saturating_sub(1);
+                    match self.bump() {
+                        Token::Ident(t) => bounds.push((name.clone(), t.clone())),
+                        other => return Err(format!("expected a trait name after `{name}:`, found {:?}{}", other, self.loc_at(err_idx))),
+                    }
+                    if self.peek() == Some(&Token::Plus) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
             params.push(name);
             if self.peek() == Some(&Token::Comma) {
                 self.bump();
@@ -409,7 +426,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::Gt)?;
-        Ok(params)
+        Ok((params, bounds))
     }
 
     fn parse_fn_params(&mut self) -> Result<Vec<(String, Option<TypeAnn>)>, String> {
@@ -563,7 +580,14 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected struct name after `struct`, found {:?}{}", other, self.loc_at(err_idx))),
         };
-        let type_params = self.parse_optional_type_params()?;
+        let err_idx = self.pos;
+        let (type_params, bounds) = self.parse_optional_type_params()?;
+        if !bounds.is_empty() {
+            return Err(format!(
+                "a struct's type parameters can't have trait bounds (`{}: {}` on `{name}`) — bound the functions that use the struct instead{}",
+                bounds[0].0, bounds[0].1, self.loc_at(err_idx)
+            ));
+        }
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         if self.peek() != Some(&Token::RBrace) {
@@ -747,7 +771,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected method name after `fn`, found {:?}{}", other, self.loc_at(err_idx))),
         };
-        let type_params = self.parse_optional_type_params()?;
+        let (type_params, bounds) = self.parse_optional_type_params()?;
         self.expect(Token::LParen)?;
         let params = self.parse_fn_params()?;
         let return_type = if self.peek() == Some(&Token::RArrow) {
@@ -756,7 +780,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new(), is_native: false, is_const: false, is_default: false })
+        Ok(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body: Vec::new(), is_native: false, is_const: false, is_default: false })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {

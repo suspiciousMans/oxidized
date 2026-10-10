@@ -1238,6 +1238,7 @@ impl Ctx {
         &mut self,
         name: &str,
         params: &[(String, Option<TypeAnn>)],
+        type_params: &[String],
         ret_ty: String,
     ) {
         let param_tys: Vec<String> = params
@@ -1259,8 +1260,10 @@ impl Ctx {
             // structs, so this is the only place that name survives.
             // `Box<Node>` tracks as `Node` — the indirection isn't part of
             // the struct identity a method call resolves against.
+            // A type parameter (`x: T`) names no struct: its methods are found
+            // at runtime, like those of an unannotated parameter.
             if let Some(t) = ty {
-                if rust_type_for(t) == "DynamicValue" {
+                if rust_type_for(t) == "DynamicValue" && !type_params.iter().any(|p| p == t.base_name()) {
                     self.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
@@ -2945,7 +2948,7 @@ fn emit_fn(
     out.push_str(&format!("{indent}    __ox_stack_check();\n"));
 
     let mut inner_ctx = Ctx::new();
-    inner_ctx.enter_fn(&fd.name, &fd.params, return_type.clone());
+    inner_ctx.enter_fn(&fd.name, &fd.params, &fd.type_params, return_type.clone());
     if let Some(struct_name) = self_struct {
         inner_ctx.var_struct_types.insert("self_val".to_string(), struct_name.to_string());
     }
