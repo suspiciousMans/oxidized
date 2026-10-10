@@ -4,5 +4,6 @@ pub mod consteval;
 pub mod lexer;
 pub mod parser;
 pub mod pipeline;
+pub mod traits;
 pub mod transpiler;
 pub mod typecheck;

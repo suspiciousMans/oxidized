@@ -377,7 +377,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_block()?
         };
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native, is_const: false }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, params, return_type, body, is_native, is_const: false, is_default: false }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a
@@ -707,7 +707,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::LBrace)?;
         let mut methods = Vec::new();
         while self.peek() == Some(&Token::Fn) {
-            methods.push(self.parse_trait_method_sig(&name)?);
+            methods.push(self.parse_trait_method()?);
             // An optional `;` after a signature — same leniency as
             // `parse_stmt`'s statement separators.
             while self.peek() == Some(&Token::Semicolon) {
@@ -718,11 +718,29 @@ impl<'a> Parser<'a> {
         Ok(StmtKind::TraitDef { name, methods })
     }
 
-    /// One bodyless `fn name(params) -> Ret` inside a `trait` block. The
-    /// resulting `FunctionDef` has an empty `body`, which is what marks it
-    /// as a signature; a `{` here is a default implementation, which this
-    /// language deliberately doesn't support (see `StmtKind::TraitDef`).
-    fn parse_trait_method_sig(&mut self, trait_name: &str) -> Result<crate::ast::FunctionDef, String> {
+    /// One method inside a `trait` block: a bodyless `fn name(params) -> Ret`
+    /// signature, or — when a `{` follows the signature — a default
+    /// implementation, parsed like any other function and flagged
+    /// `is_default` (see `StmtKind::TraitDef`).
+    fn parse_trait_method(&mut self) -> Result<crate::ast::FunctionDef, String> {
+        let start = self.pos;
+        let sig = self.parse_trait_method_sig()?;
+        if self.peek() != Some(&Token::LBrace) {
+            return Ok(sig);
+        }
+        self.pos = start;
+        match self.parse_fn()? {
+            StmtKind::Fn(mut fd) => {
+                fd.is_default = true;
+                Ok(fd)
+            }
+            _ => unreachable!("parse_fn always returns StmtKind::Fn"),
+        }
+    }
+
+    /// The signature half of a trait method: `fn name(params) -> Ret`,
+    /// leaving the cursor on whatever follows (a `{` means a default body).
+    fn parse_trait_method_sig(&mut self) -> Result<crate::ast::FunctionDef, String> {
         self.bump(); // consume `fn`
         let err_idx = self.pos.saturating_sub(1);
         let name = match self.bump() {
@@ -738,14 +756,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if self.peek() == Some(&Token::LBrace) {
-            return Err(format!(
-                "trait method `{trait_name}.{name}` has a default implementation, which isn't supported — \
-                 declare the signature only and implement it in each `impl {trait_name} for ...` block{}",
-                self.loc()
-            ));
-        }
-        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new(), is_native: false, is_const: false })
+        Ok(crate::ast::FunctionDef { name, type_params, params, return_type, body: Vec::new(), is_native: false, is_const: false, is_default: false })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {
@@ -2352,10 +2363,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_trait_method_body_is_rejected() {
-        let src = "trait Shape {\n    fn area(self) -> Float { return 0.0 }\n}";
-        let err = parse(src).unwrap_err();
-        assert!(err.contains("default implementation"), "error was: {err}");
+    fn parse_trait_method_body_is_a_default_implementation() {
+        let src = "trait Shape {\n    fn area(self) -> Float\n    fn name(self) -> String { return \"shape\" }\n    fn hook(self) {}\n}";
+        match &parse(src).unwrap()[0].kind {
+            StmtKind::TraitDef { methods, .. } => {
+                assert_eq!(methods.len(), 3);
+                assert!(!methods[0].is_default && methods[0].body.is_empty());
+                assert!(methods[1].is_default && methods[1].body.len() == 1);
+                // An empty body is still a default (a no-op hook), not a signature.
+                assert!(methods[2].is_default && methods[2].body.is_empty());
+            }
+            other => panic!("expected TraitDef, got {:?}", other),
+        }
     }
 
     #[test]

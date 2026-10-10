@@ -307,8 +307,11 @@ These require architectural decisions and system-level thinking. Safer after Pha
     what lets a function take "any Shape" without trait-object syntax.
   - **No trait bounds on generics** — out of scope; generics stay the
     existing lenient consistency check.
-  - **No default implementations** — a trait method is a bodyless
-    signature; a `{` after one is a parse error.
+  - **Default implementations** — a trait method with a body
+    (`FunctionDef::is_default`) is copied by `traits::expand_defaults` into
+    every `impl Trait for S` that doesn't define it, before the checker runs,
+    so the checker and transpiler only ever see ordinary methods. Checked per
+    struct (an unused default is unchecked).
   - **Multiple traits per struct: yes**, and they can coexist with an
     inherent `impl Struct` block. Two definitions of the same method name
     for one struct (in any combination of blocks) are rejected, since both
@@ -430,7 +433,7 @@ Each Opus item is independent; pick based on what matters most (recursive struct
   indirection, `__add__`-style arithmetic-only operator methods dispatched
   on the left operand, and literal-argument-only const folding that falls
   back to runtime on any failure.
-- Still open (deliberately out of scope): trait bounds on generics, default trait method implementations,
+- Still open (deliberately out of scope): trait bounds on generics,
   overloadable comparison operators, and const folding through
   non-literal-but-known values.
 

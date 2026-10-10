@@ -22,10 +22,10 @@ fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
         .map_err(|e| format!("parse error: {e}"))
 }
 
-fn check_program(program: &[Stmt]) -> Result<(), String> {
+fn check_program(program: &mut [Stmt]) -> Result<(), String> {
     // Only declarations can live at the top level of a program; anything
     // else would otherwise surface as a `rustc` "expected item" error.
-    for stmt in program {
+    for stmt in program.iter() {
         if !matches!(
             stmt.kind,
             StmtKind::Fn(_)
@@ -43,6 +43,10 @@ fn check_program(program: &[Stmt]) -> Result<(), String> {
             ));
         }
     }
+    // Trait default methods are copied into the impls that inherit them
+    // here — after imports are spliced in, so a trait and its impls may live
+    // in different files — and before the checker or transpiler see them.
+    crate::traits::expand_defaults(program);
     let errors = typecheck::check(program);
     if !errors.is_empty() {
         return Err(errors
@@ -62,8 +66,8 @@ fn check_program(program: &[Stmt]) -> Result<(), String> {
 /// `typecheck::check_stmt`'s `StmtKind::Import` arm). Use `compile_file` /
 /// `check_file` for source that uses `import`.
 fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
-    let program = parse_source(source)?;
-    check_program(&program)?;
+    let mut program = parse_source(source)?;
+    check_program(&mut program)?;
     Ok(program)
 }
 
@@ -393,7 +397,7 @@ fn compile_file_impl(path: &Path, need_main: bool) -> Result<String, String> {
         visited.insert(canonical);
     }
     let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
-    check_program(&program)?;
+    check_program(&mut program)?;
     if need_main {
         require_main(&program)?;
     }
@@ -407,8 +411,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
     if let Ok(canonical) = path.canonicalize() {
         visited.insert(canonical);
     }
-    let program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
-    check_program(&program)
+    let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    check_program(&mut program)
 }
 
 /// Compiles `rs_path` with `rustc`, writing the binary to `bin_path`.

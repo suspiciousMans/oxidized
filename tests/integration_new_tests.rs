@@ -1112,34 +1112,46 @@ fn main() {
 }
 
 #[test]
-fn trait_method_with_default_body_is_rejected() {
+fn default_trait_method_calling_an_unknown_method_is_an_error_in_the_inheriting_impl() {
     let src = r#"
-trait Shape {
-    fn area(self) -> Float {
-        return 0.0
-    }
+trait T {
+    fn a(self) -> Int
+    fn b(self) -> Int { return self.nope() }
 }
-
-struct Sq {
-    s: Float
-}
-
-impl Shape for Sq {
-    fn area(self) -> Float {
-        return self.s * self.s
-    }
-}
-
-fn main() {
-    let q = Sq(s: 2.0)
-    print(q.area())
-}
+struct S { x: Int }
+impl T for S { fn a(self) -> Int { return 1 } }
+fn main() { print(S(x: 1).b()) }
 "#;
     let err = pipeline::compile(src).unwrap_err();
-    assert!(
-        err.contains("default implementation") || err.contains("parse error"),
-        "error was: {err}"
-    );
+    assert!(err.contains("nope"), "error was: {err}");
+}
+
+#[test]
+fn default_trait_method_may_be_overridden_but_not_with_another_signature() {
+    let src = r#"
+trait T {
+    fn a(self) -> Int { return 1 }
+}
+struct S { x: Int }
+impl T for S { fn a(self) -> String { return "no" } }
+fn main() { print(S(x: 1).a()) }
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("signature"), "error was: {err}");
+}
+
+#[test]
+fn default_trait_method_clashing_with_an_inherent_method_is_rejected() {
+    let src = r#"
+trait T {
+    fn a(self) -> Int { return 1 }
+}
+struct S { x: Int }
+impl T for S { }
+impl S { fn a(self) -> Int { return 2 } }
+fn main() { print(S(x: 1).a()) }
+"#;
+    assert!(pipeline::compile(src).is_err());
 }
 
 #[test]

@@ -561,8 +561,8 @@ checks its size when it runs. A tuple prints as `(1, a)`.
 
 ### Traits
 
-A `trait` declares bodyless method signatures; each `impl Trait for Struct`
-block must define every one with a matching signature:
+A `trait` declares method signatures; each `impl Trait for Struct` block must
+define every bodyless one with a matching signature:
 
 ```
 trait Shape {
@@ -576,6 +576,23 @@ impl Shape for Rect {
 }
 ```
 
+A trait method written **with a body** is a *default*: an impl inherits it unless
+it defines the method itself (with the same signature). A default may call the
+trait's other methods through `self`:
+
+```
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String { return "shape" }
+    fn describe(self) -> String { return self.name() + ": " + str(self.area()) }
+}
+```
+
+Each inheriting impl gets its own copy of the default, checked against that
+struct (so a default is only checked once some impl inherits it, and an error in
+it is reported there). A struct that also has a plain method of a default's name
+is rejected as a duplicate definition.
+
 A struct can implement several traits and also have a plain `impl` block.
 Where the receiver's struct is known (a `let` of a construction, an annotated
 parameter) the call is resolved at compile time. Where it isn't — an element of
@@ -586,8 +603,7 @@ define the method with a matching argument count; a struct that doesn't have it
 panics clearly when the call runs. A method that *changes* its receiver can only
 be called through a variable in that case (so there is somewhere to write the
 change back), and values are passed by value, so `fn bump(c) { c.tick() }`
-changes only its own copy. There are no trait bounds on generics and no default
-method bodies. See [`examples/traits.ox`](examples/traits.ox).
+changes only its own copy. There are no trait bounds on generics. See [`examples/traits.ox`](examples/traits.ox).
 
 ### Recursive structs
 
@@ -966,7 +982,7 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
-- Traits have no bounds on generics and no default method bodies, and operator overloading covers `+ - * /` and unary `-`
+- Traits have no bounds on generics, and operator overloading covers `+ - * /` and unary `-`
   only, dispatched on the left operand.
 - A tuple's size is checked at compile time against a literal or an
   annotation, but a tuple returned from a call is only checked when it is

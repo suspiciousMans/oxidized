@@ -343,6 +343,12 @@ pub struct FunctionDef {
     /// that outruns the evaluator's budget) is simply left to run at
     /// runtime.
     pub is_const: bool,
+    /// A trait method written with a body: the *default implementation* an
+    /// `impl Trait for Struct` block inherits when it doesn't define the
+    /// method itself. Only ever true on `TraitDef` methods; `traits::expand_defaults`
+    /// copies the body into each such impl (with this flag cleared) before
+    /// the checker runs, so everything downstream sees ordinary methods.
+    pub is_default: bool,
 }
 
 /// A statement paired with the source location it starts at — see `Span`.
@@ -415,11 +421,11 @@ pub enum StmtKind {
         methods: Vec<FunctionDef>,
     },
     /// `trait TraitName { fn method(self, ...) -> RetTy ... }` — a contract
-    /// a struct can implement. Every method is a bodyless *signature*: its
-    /// `FunctionDef::body` is always empty (the parser rejects a `{` there),
-    /// since there are no default implementations in v1. Purely a
-    /// checker-level declaration — it emits no code (see
-    /// `transpiler::emit_stmt`).
+    /// a struct can implement. A method is either a bodyless *signature*
+    /// (every impl must define it) or, when `FunctionDef::is_default` is set,
+    /// a default implementation that impls inherit unless they override it
+    /// (see `traits::expand_defaults`). Purely a checker-level declaration —
+    /// it emits no code (see `transpiler::emit_stmt`).
     TraitDef {
         name: String,
         methods: Vec<FunctionDef>,
