@@ -81,16 +81,17 @@ fn user_fn_ident(name: &str, ctx: &Ctx) -> String {
 pub fn runtime_header() -> String {
     r##"
 // Mutable access to one element / field, for `xs[i] = v` and `o.p.x = v`.
-pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValue {
+pub fn __ox_vec_index_mut(items: &mut Vec<DynamicValue>, i: DynamicValue) -> &mut DynamicValue {
     let i = i.as_i64();
+    let len = items.len();
+    if i < 0 || i as usize >= len {
+        panic!("index {} out of bounds (len {})", i, len);
+    }
+    &mut items[i as usize]
+}
+pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValue {
     match v {
-        DynamicValue::List(items) => {
-            let len = items.len();
-            if i < 0 || i as usize >= len {
-                panic!("index {} out of bounds (len {})", i, len);
-            }
-            &mut items[i as usize]
-        }
+        DynamicValue::List(items) => __ox_vec_index_mut(items, i),
         DynamicValue::Str(_) => panic!("type error: a String can't be assigned into by index"),
         DynamicValue::Tuple(_) => panic!("type error: a tuple can't be assigned into by index"),
         other => panic!("type error: cannot index into {:?}", other),
@@ -2425,7 +2426,8 @@ fn emit_stmt(
             for p in &pre {
                 out.push_str(&format!("{indent}    {p}\n"));
             }
-            out.push_str(&format!("{indent}    *__ox_index_mut({place}, __ox_ix{n}) = __ox_tmp;\n{indent}}}\n"));
+            let accessor = if is_vec_var(target, ctx) { "__ox_vec_index_mut" } else { "__ox_index_mut" };
+            out.push_str(&format!("{indent}    *{accessor}({place}, __ox_ix{n}) = __ox_tmp;\n{indent}}}\n"));
         }
         StmtKind::FieldAssign { target, field, value } if !matches!(target.as_ref(), Expr::Ident(_)) => {
             // A nested place (`o.p.x = v`, `xs[i].f = v`): same staging as above.
@@ -2458,6 +2460,12 @@ fn emit_stmt(
     }
 }
 
+/// Whether `expr` is a variable annotated `List` — a bare `Vec<DynamicValue>`
+/// in the generated Rust rather than a `DynamicValue::List`.
+fn is_vec_var(expr: &Expr, ctx: &Ctx) -> bool {
+    matches!(expr, Expr::Ident(v) if matches!(ctx.vars.get(v), Some(Some(t)) if t == "Vec<DynamicValue>"))
+}
+
 /// A Rust `&mut DynamicValue` expression for the place `expr` (see
 /// `place_root`). Index expressions are evaluated once into `pre` (as
 /// `let __ox_ixN = ...;`, left to right) and referenced by name, so they can
@@ -2475,7 +2483,13 @@ fn emit_place(expr: &Expr, ctx: &Ctx, pre: &mut Vec<String>) -> String {
             let n = pre.len();
             let idx = strip_outer_parens(emit_expr_typed(index, ctx, Some("DynamicValue".into())));
             pre.push(format!("let __ox_ix{n} = {idx};"));
-            format!("__ox_index_mut({inner}, __ox_ix{n})")
+            // A variable annotated `List` is a plain `Vec<DynamicValue>`, not a
+            // `DynamicValue::List`, so its elements are reached directly.
+            if is_vec_var(target, ctx) {
+                format!("__ox_vec_index_mut({inner}, __ox_ix{n})")
+            } else {
+                format!("__ox_index_mut({inner}, __ox_ix{n})")
+            }
         }
         _ => unreachable!("typecheck only allows assignment to places"),
     }

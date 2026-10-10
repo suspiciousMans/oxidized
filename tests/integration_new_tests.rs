@@ -329,9 +329,25 @@ fn main() {
     let err = pipeline::compile(src).unwrap_err();
     assert!(err.contains("type mismatch"), "error was: {err}");
 
+    // An untyped variable holding a literal is inferred, so this is caught at compile time too.
     let src = r#"
 fn main() {
     let s = "not_a_number"
+    let n: Int = s
+    print(n)
+}
+"#;
+    let err = pipeline::compile(src).unwrap_err();
+    assert!(err.contains("type mismatch"), "error was: {err}");
+
+    // A value the checker can't see through (a call result) is only caught at runtime.
+    let src = r#"
+fn same(x) {
+    return x
+}
+
+fn main() {
+    let s = same("not_a_number")
     let n: Int = s
     print(n)
 }

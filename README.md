@@ -93,6 +93,12 @@ Re-`let`-ing an existing name reassigns it rather than shadowing — a repeated
 `let x = ...` in the same function is how loops mutate their counters (see
 `while` below), since there's no separate mutable-binding syntax.
 
+An unannotated variable still gets checked when its type is evident: after
+`let x = -2.5`, `x % 2` is a compile error (Float vs Int). The checker tracks
+a variable's type only while every value assigned to it has the same known
+type — reassigning it from a call, a different type, or a loop variable turns
+the checking off for that name, so dynamic code is never rejected for it.
+
 Recognized type names: `i32`, `i64`, `f32`, `f64`, `bool`, `String`/`string`,
 `Int` (alias for `i64`), `Float` (alias for `f64`), `List`. Any other name
 (e.g. a struct type) is treated as dynamic.
@@ -183,9 +189,9 @@ variable: `xs[i] = v`, `grid[r][c] = v`, `o.p.x = v`, `cells[i].marked = true`,
 and each index are evaluated first, so `xs[0] = xs[1]` and
 `xs[xs[0]] = 1` behave as written. Values are copied on assignment, so
 `let b = a` then `b[0] = 1` leaves `a` alone. Out-of-range indexes (including
-negative ones) panic; strings and tuples can't be assigned into; and the root
-variable must not carry a type annotation (`let xs: List = ...` rejects
-`xs[0] = 1` — drop the annotation).
+negative ones) panic, and strings and tuples can't be assigned into. A
+variable annotated `List` works too (`let xs: List = ...; xs[0] = 1`); one
+annotated with a scalar type (`Int`, `String`, ...) has nothing to assign into.
 
 Trailing commas are allowed in every comma-separated list: call arguments,
 parameters, list and tuple literals, struct fields and constructions, enum

@@ -69,6 +69,12 @@ struct Scope {
     /// name -> Rust type string (as `rust_type_for` would emit it), or
     /// `None` when the variable's type isn't statically known.
     vars: HashMap<String, Option<String>>,
+    /// name -> category inferred for an *unannotated* variable, when every
+    /// value it has been given so far had that same known category (any
+    /// disagreement, or an unknown value, makes it `Unknown`). Only the flow
+    /// scope maintains it; nested function / lambda / match-arm scopes start
+    /// empty, which just means fewer checks there.
+    inferred: HashMap<String, Ty>,
     /// name -> struct name, for a variable statically known to hold a
     /// particular struct's value — separate from `vars` because every
     /// struct value is dynamically typed at the `vars`/`rust_type_for`
@@ -152,6 +158,7 @@ impl Scope {
         );
         Scope {
             vars: HashMap::new(),
+            inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
             var_enum_types: HashMap::new(),
             funcs: HashMap::new(),
@@ -202,12 +209,11 @@ impl Scope {
     fn category_of(&self, expr: &Expr) -> Ty {
         match expr {
             Expr::Literal(lit) => literal_category(lit),
-            Expr::Ident(name) => self
-                .vars
-                .get(name)
-                .and_then(|t| t.as_deref())
-                .map(category_from_type_name)
-                .unwrap_or(Ty::Unknown),
+            Expr::Ident(name) => match self.vars.get(name) {
+                Some(Some(t)) => category_from_type_name(t),
+                Some(None) => self.inferred.get(name).copied().unwrap_or(Ty::Unknown),
+                None => Ty::Unknown,
+            },
             Expr::List(_) => Ty::List,
             Expr::Cast { ty, .. } => ann_category(ty),
             // `a..b` desugars to `range(a, b)`, which is always a list.
@@ -886,6 +892,7 @@ fn in_block_scope(scope: &mut Scope, f: impl FnOnce(&mut Scope)) {
     let enums: HashSet<String> = scope.var_enum_types.keys().cloned().collect();
     f(scope);
     scope.vars.retain(|k, _| vars.contains(k));
+    scope.inferred.retain(|k, _| vars.contains(k));
     scope.var_struct_types.retain(|k, _| structs.contains(k));
     scope.var_enum_types.retain(|k, _| enums.contains(k));
 }
@@ -952,11 +959,27 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             } else if let Some(t) = ty {
                 scope.track_named_type(name, t);
             }
+            if ann_ty.is_none() {
+                // Re-`let`ting a bound name reassigns it, so merge with what it held.
+                let cat = scope.category_of(value);
+                let prior = scope
+                    .vars
+                    .contains_key(name)
+                    .then(|| scope.inferred.get(name).copied().unwrap_or(Ty::Unknown));
+                scope.inferred.insert(name.clone(), prior.map_or(cat, |p| if p == cat { cat } else { Ty::Unknown }));
+            } else {
+                scope.inferred.remove(name);
+            }
             scope.vars.insert(name.clone(), ann_ty);
         }
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
+            if matches!(scope.vars.get(name), Some(None)) {
+                let cat = scope.category_of(value);
+                let prior = scope.inferred.get(name).copied().unwrap_or(Ty::Unknown);
+                scope.inferred.insert(name.clone(), if prior == cat { cat } else { Ty::Unknown });
+            }
             if !scope.vars.contains_key(name) {
                 push_diag(errors, span, format!("cannot assign to undeclared variable `{name}` — declare it first with `let {name} = ...`"));
             }
@@ -1117,6 +1140,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
                 scope.vars.insert(var.clone(), None);
+                scope.inferred.remove(var);
                 scope.loop_depth += 1;
                 check_stmts(body, scope, errors);
                 scope.loop_depth -= 1;
@@ -1404,14 +1428,31 @@ fn check_place(target: &Expr, what: &str, scope: &Scope, errors: &mut Vec<Diagno
     check_expr(target, scope, errors, span);
     match scope.vars.get(root) {
         None => push_diag(errors, span, format!("assignment into undeclared variable `{root}`")),
+        // A `List`-annotated variable is fine as long as the path indexes it
+        // first (`xs[i]...`), since a list has no fields.
+        Some(Some(t)) if t == "Vec<DynamicValue>" => {
+            if root_step_is_field(target) {
+                push_diag(errors, span, format!("cannot assign to {what}: `{root}` is a List, which has no fields"));
+            }
+        }
         Some(Some(t)) if t != "DynamicValue" => {
-            let t = if t == "Vec<DynamicValue>" { "List" } else { t.as_str() };
+            let t = t.as_str();
             push_diag(errors, span, format!(
                 "cannot assign to {what} of `{root}`: it's annotated `{t}` — drop the annotation to \
                  assign into its elements or fields"
             ));
         }
         _ => {}
+    }
+}
+
+/// Whether the first step taken from the root variable of a place is a
+/// field access (`x.f...`) rather than an index (`x[i]...`).
+fn root_step_is_field(expr: &Expr) -> bool {
+    match expr {
+        Expr::FieldAccess { target, .. } => matches!(target.as_ref(), Expr::Ident(_)) || root_step_is_field(target),
+        Expr::Index { target, .. } => root_step_is_field(target),
+        _ => false,
     }
 }
 
@@ -2254,6 +2295,30 @@ mod tests {
     }
 
     #[test]
+    fn unannotated_variables_get_an_inferred_category() {
+        for src in [
+            "fn main() { let x = -2.5\n print(x % 2) }",
+            "fn main() { let a = 1\n let b = 2.0\n print(a + b) }",
+            "fn main() { let s = \"x\"\n print(s + 1) }",
+            "fn main() { let a = 1\n a = a + 1\n print(a + 0.5) }",
+        ] {
+            let errors = check_source(src);
+            assert!(errors.iter().any(|e| e.contains("type mismatch in arithmetic")), "`{src}` got {errors:?}");
+        }
+        // A variable that changes type anywhere stays dynamic.
+        for src in [
+            "fn main() { let x = 1\n x = \"a\"\n print(x + \"b\") }",
+            "fn f() { return \"z\" } fn main() { let x = 1\n x = f()\n print(x + \"b\") }",
+            "fn main() { let x = 1\n let x = \"a\"\n print(x + \"b\") }",
+            "fn main() { let x = 1\n for x in [1.5] { print(x + 0.5) } }",
+            "fn g(x) { return x + 0.5 } fn main() { let x = 1\n print(g(2.5)) }",
+        ] {
+            let errors = check_source(src);
+            assert!(errors.is_empty(), "`{src}` should be accepted, got {errors:?}");
+        }
+    }
+
+    #[test]
     fn non_integer_indexes_are_rejected_on_reads_too() {
         for src in [
             "fn main() { let xs = [1, 2]\n print(xs[1 && 2]) }",
@@ -2272,12 +2337,14 @@ mod tests {
         let ok = check_source(
             "struct P { x: Int } struct O { p: P, v: List } \
              fn main() { let g = [[0]]\n g[0][0] = 1\n g[0][0] += 2\n \
+             let t: List = [[0]]\n t[0][0] = 1\n t[0] = [2]\n \
              let o = O(p: P(x: 1), v: [1])\n o.p.x = 2\n o.v[0] = 3 }",
         );
         assert!(ok.is_empty(), "unexpected errors: {ok:?}");
         for (src, want) in [
             ("fn main() { zs[0] = 1 }", "undeclared variable `zs`"),
-            ("fn main() { let xs: List = [1]\n xs[0] = 2 }", "annotated `List`"),
+            ("fn main() { let n: Int = 1\n n[0] = 2 }", "annotated `i64`"),
+            ("fn main() { let xs: List = [1]\n xs.f[0] = 2 }", "which has no fields"),
             ("fn main() { let xs = [1]\n xs[\"a\"] = 2 }", "index must be an Int"),
             ("fn g() { return [1] } fn main() { g()[0] = 1 }", "cannot assign to an element here"),
             ("fn p() { print(1) } fn main() { let xs = [1]\n xs[0] = p() }", "no value"),
