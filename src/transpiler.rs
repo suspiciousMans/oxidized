@@ -80,6 +80,32 @@ fn user_fn_ident(name: &str, ctx: &Ctx) -> String {
 
 pub fn runtime_header() -> String {
     r##"
+// Mutable access to one element / field, for `xs[i] = v` and `o.p.x = v`.
+pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValue {
+    let i = i.as_i64();
+    match v {
+        DynamicValue::List(items) => {
+            let len = items.len();
+            if i < 0 || i as usize >= len {
+                panic!("index {} out of bounds (len {})", i, len);
+            }
+            &mut items[i as usize]
+        }
+        DynamicValue::Str(_) => panic!("type error: a String can't be assigned into by index"),
+        DynamicValue::Tuple(_) => panic!("type error: a tuple can't be assigned into by index"),
+        other => panic!("type error: cannot index into {:?}", other),
+    }
+}
+pub fn __ox_field_mut<'a>(v: &'a mut DynamicValue, name: &str) -> &'a mut DynamicValue {
+    match v {
+        DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
+            Some(entry) => &mut entry.1,
+            None => panic!("no field `{}` on struct `{}`", name, struct_name),
+        },
+        other => panic!("type error: cannot access field `{}` on {:?}", name, other),
+    }
+}
+
 // Stack guard: the generated `main` runs the program on a big-stack thread and
 // records where that stack starts; every user function entry calls
 // `__ox_stack_check`, so unbounded recursion becomes a readable panic (exit
@@ -974,6 +1000,11 @@ fn nested_blocks(stmt: &Stmt) -> Vec<&[Stmt]> {
             blocks_in_expr(target, &mut out);
             blocks_in_expr(value, &mut out);
         }
+        StmtKind::IndexAssign { target, index, value } => {
+            blocks_in_expr(target, &mut out);
+            blocks_in_expr(index, &mut out);
+            blocks_in_expr(value, &mut out);
+        }
         StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => blocks_in_expr(cond, &mut out),
         StmtKind::For { iterable, .. } => blocks_in_expr(iterable, &mut out),
         _ => {}
@@ -1028,11 +1059,11 @@ fn collect_assigned(stmts: &[Stmt], seen: &mut HashSet<String>, assigned: &mut V
             StmtKind::For { body, .. } => {
                 collect_assigned(body, seen, assigned);
             }
-            StmtKind::FieldAssign { target, .. } => {
-                if let Expr::Ident(name) = target.as_ref()
-                    && !assigned.contains(name)
+            StmtKind::FieldAssign { target, .. } | StmtKind::IndexAssign { target, .. } => {
+                if let Some(name) = place_root(target)
+                    && !assigned.iter().any(|a| a == name)
                 {
-                    assigned.push(name.clone());
+                    assigned.push(name.to_string());
                 }
             }
             _ => {}
@@ -1158,6 +1189,11 @@ fn count_uses_weighted(stmts: &[Stmt], counts: &mut HashMap<String, usize>, w: u
             | StmtKind::TraitDef { .. } => {}
             StmtKind::FieldAssign { target, value, .. } => {
                 count_in_expr(target, counts, w);
+                count_in_expr(value, counts, w);
+            }
+            StmtKind::IndexAssign { target, index, value } => {
+                count_in_expr(target, counts, w);
+                count_in_expr(index, counts, w);
                 count_in_expr(value, counts, w);
             }
             // Resolved (spliced away) before transpile ever runs — see
@@ -1420,6 +1456,11 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                 walk_expr(target, out);
                 walk_expr(value, out);
             }
+            StmtKind::IndexAssign { target, index, value } => {
+                walk_expr(target, out);
+                walk_expr(index, out);
+                walk_expr(value, out);
+            }
             StmtKind::Fn(_)
             | StmtKind::StructDef(_)
             | StmtKind::EnumDef { .. }
@@ -1642,6 +1683,11 @@ fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                 walk(target, f);
                 walk(value, f);
             }
+            StmtKind::IndexAssign { target, index, value } => {
+                walk(target, f);
+                walk(index, f);
+                walk(value, f);
+            }
             StmtKind::If { cond, then_block, else_block } => {
                 walk(cond, f);
                 visit_exprs(then_block, f);
@@ -1662,10 +1708,20 @@ fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// Whether `stmts` assign to a field of variable `name` (`name.f = ...`).
+/// The variable a place expression (`x`, `x.f`, `x[i]`, `x.f[i].g`, ...) is
+/// rooted at; `None` for anything that isn't a place (a call result, say).
+pub(crate) fn place_root(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(name) => Some(name),
+        Expr::FieldAccess { target, .. } | Expr::Index { target, .. } => place_root(target),
+        _ => None,
+    }
+}
+
+/// Whether `stmts` assign into variable `name` (`name.f = ...`, `name[i] = ...`).
 fn assigns_field_of(stmts: &[Stmt], name: &str) -> bool {
     stmts.iter().any(|s| match &s.kind {
-        StmtKind::FieldAssign { target, .. } => matches!(target.as_ref(), Expr::Ident(n) if n == name),
+        StmtKind::FieldAssign { target, .. } | StmtKind::IndexAssign { target, .. } => place_root(target) == Some(name),
         StmtKind::If { then_block, else_block, .. } => {
             assigns_field_of(then_block, name) || else_block.as_ref().is_some_and(|eb| assigns_field_of(eb, name))
         }
@@ -1869,6 +1925,11 @@ fn rename_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
             StmtKind::ExprStmt(e) => rename_ident_in_expr(e, from, to),
             StmtKind::FieldAssign { target, value, .. } => {
                 rename_ident_in_expr(target, from, to);
+                rename_ident_in_expr(value, from, to);
+            }
+            StmtKind::IndexAssign { target, index, value } => {
+                rename_ident_in_expr(target, from, to);
+                rename_ident_in_expr(index, from, to);
                 rename_ident_in_expr(value, from, to);
             }
             // A method can't itself contain a nested fn/struct/enum/impl/
@@ -2350,12 +2411,39 @@ fn emit_stmt(
                 val = emit_expr(e, ctx)
             ));
         }
+        StmtKind::IndexAssign { target, index, value } => {
+            // The value and every index are evaluated into temporaries first,
+            // so none of them can read the variable while it is mutably
+            // borrowed (`xs[0] = xs[1]`, `g[g[0]][1] = 3`).
+            let val = strip_outer_parens(emit_expr_typed(value, ctx, Some("DynamicValue".into())));
+            let mut pre = Vec::new();
+            let place = emit_place(target, ctx, &mut pre);
+            let n = pre.len();
+            let idx = strip_outer_parens(emit_expr_typed(index, ctx, Some("DynamicValue".into())));
+            pre.push(format!("let __ox_ix{n} = {idx};"));
+            out.push_str(&format!("{indent}{{\n{indent}    let __ox_tmp = {val};\n"));
+            for p in &pre {
+                out.push_str(&format!("{indent}    {p}\n"));
+            }
+            out.push_str(&format!("{indent}    *__ox_index_mut({place}, __ox_ix{n}) = __ox_tmp;\n{indent}}}\n"));
+        }
+        StmtKind::FieldAssign { target, field, value } if !matches!(target.as_ref(), Expr::Ident(_)) => {
+            // A nested place (`o.p.x = v`, `xs[i].f = v`): same staging as above.
+            let val = strip_outer_parens(emit_expr_typed(value, ctx, Some("DynamicValue".into())));
+            let mut pre = Vec::new();
+            let place = emit_place(target, ctx, &mut pre);
+            out.push_str(&format!("{indent}{{\n{indent}    let __ox_tmp = {val};\n"));
+            for p in &pre {
+                out.push_str(&format!("{indent}    {p}\n"));
+            }
+            out.push_str(&format!("{indent}    ({place}).set_field(\"{field}\", __ox_tmp);\n{indent}}}\n"));
+        }
         StmtKind::FieldAssign { target, field, value } => {
-            // typecheck guarantees the target is a plain variable. The value
+            // The value
             // is staged through a temporary so it can read the variable
             // itself (`p.x = p.x + 1`) before the mutable borrow starts.
             let Expr::Ident(name) = target.as_ref() else {
-                unreachable!("typecheck only allows `variable.field = ...`")
+                unreachable!("guarded by the arm above")
             };
             let val = strip_outer_parens(emit_expr_typed(value, ctx, Some("DynamicValue".into())));
             let recv = if ctx.mutable_captures.contains(name) {
@@ -2367,6 +2455,29 @@ fn emit_stmt(
                 "{indent}let __ox_tmp = {val};\n{indent}{recv}.set_field(\"{field}\", __ox_tmp);\n"
             ));
         }
+    }
+}
+
+/// A Rust `&mut DynamicValue` expression for the place `expr` (see
+/// `place_root`). Index expressions are evaluated once into `pre` (as
+/// `let __ox_ixN = ...;`, left to right) and referenced by name, so they can
+/// read the variable being assigned before the mutable borrow starts.
+fn emit_place(expr: &Expr, ctx: &Ctx, pre: &mut Vec<String>) -> String {
+    match expr {
+        Expr::Ident(name) if ctx.mutable_captures.contains(name) => format!("&mut *{name}.borrow_mut()"),
+        Expr::Ident(name) if name == "self_val" && ctx.self_is_ref => "&mut *self_val".to_string(),
+        Expr::Ident(name) => format!("&mut {name}"),
+        Expr::FieldAccess { target, field } => {
+            format!("__ox_field_mut({}, \"{field}\")", emit_place(target, ctx, pre))
+        }
+        Expr::Index { target, index } => {
+            let inner = emit_place(target, ctx, pre);
+            let n = pre.len();
+            let idx = strip_outer_parens(emit_expr_typed(index, ctx, Some("DynamicValue".into())));
+            pre.push(format!("let __ox_ix{n} = {idx};"));
+            format!("__ox_index_mut({inner}, __ox_ix{n})")
+        }
+        _ => unreachable!("typecheck only allows assignment to places"),
     }
 }
 

@@ -121,6 +121,7 @@ fn describe_stmt(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::For { .. } => "a `for` loop (there are no const-evaluable collections to iterate)",
         StmtKind::FieldAssign { .. } => "a field assignment (structs aren't const-evaluable)",
+        StmtKind::IndexAssign { .. } => "an index assignment (lists aren't const-evaluable)",
         StmtKind::Fn(_) => "a nested function declaration",
         StmtKind::StructDef(_) => "a nested struct declaration",
         StmtKind::EnumDef { .. } => "a nested enum declaration",
@@ -263,7 +264,15 @@ fn fold_stmts(stmts: &mut [Stmt], ev: &Evaluator) {
                 fold_expr(iterable, ev);
                 fold_stmts(body, ev);
             }
-            StmtKind::FieldAssign { value, .. } => fold_expr(value, ev),
+            StmtKind::FieldAssign { target, value, .. } => {
+                fold_expr(target, ev);
+                fold_expr(value, ev);
+            }
+            StmtKind::IndexAssign { target, index, value } => {
+                fold_expr(target, ev);
+                fold_expr(index, ev);
+                fold_expr(value, ev);
+            }
             StmtKind::Fn(fd) => fold_stmts(&mut fd.body, ev),
             StmtKind::ImplBlock { methods, .. } | StmtKind::ImplTraitFor { methods, .. } => {
                 for fd in methods {

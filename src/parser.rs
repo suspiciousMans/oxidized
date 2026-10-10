@@ -735,41 +735,45 @@ impl<'a> Parser<'a> {
         if let Some(op) = self.peek().and_then(compound_op) {
             let err_idx = self.pos;
             // The target is read once to build the sum and once to store, so it
-            // must be a plain chain of fields on a variable (no calls or indexing).
-            return match expr {
-                Expr::FieldAccess { target, field } if is_plain_place(&target) => {
-                    self.bump();
-                    let rhs = self.parse_expr()?;
-                    let value = Expr::Binary {
-                        lhs: Box::new(Expr::FieldAccess { target: target.clone(), field: field.clone() }),
-                        op,
-                        rhs: Box::new(rhs),
-                    };
-                    Ok(StmtKind::FieldAssign { target, field, value })
-                }
-                _ => Err(format!(
-                    "compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) works on a variable or a \
-                     plain struct field (`x.field += ...`){}",
+            // must not contain a call (which would run twice).
+            if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. }) || !is_pure(&expr) {
+                return Err(format!(
+                    "compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) works on a variable, a \
+                     struct field or a list element whose path has no calls (`x.f += ...`, \
+                     `xs[i] += ...`){}",
                     self.loc_at(err_idx)
-                )),
-            };
+                ));
+            }
+            self.bump();
+            let rhs = self.parse_expr()?;
+            let value = Expr::Binary { lhs: Box::new(expr.clone()), op, rhs: Box::new(rhs) };
+            return Ok(Self::place_assign(expr, value));
         }
         if self.peek() == Some(&Token::Assign) {
             let err_idx = self.pos;
             return match expr {
-                Expr::FieldAccess { target, field } => {
+                Expr::FieldAccess { .. } | Expr::Index { .. } => {
                     self.bump();
                     let value = self.parse_expr()?;
-                    Ok(StmtKind::FieldAssign { target, field, value })
+                    Ok(Self::place_assign(expr, value))
                 }
                 _ => Err(format!(
-                    "cannot assign to this expression — only a variable (`x = ...`) or a struct \
-                     field (`x.field = ...`) can be assigned to{}",
+                    "cannot assign to this expression — only a variable (`x = ...`), a struct \
+                     field (`x.field = ...`) or a list element (`xs[i] = ...`) can be assigned to{}",
                     self.loc_at(err_idx)
                 )),
             };
         }
         Ok(StmtKind::ExprStmt(expr))
+    }
+
+    /// `place = value` for a field or element place.
+    fn place_assign(place: Expr, value: Expr) -> StmtKind {
+        match place {
+            Expr::FieldAccess { target, field } => StmtKind::FieldAssign { target, field, value },
+            Expr::Index { target, index } => StmtKind::IndexAssign { target, index: *index, value },
+            _ => unreachable!("callers only pass field or index places"),
+        }
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -2350,11 +2354,15 @@ fn compound_op(tok: &Token) -> Option<crate::ast::BinOp> {
     }
 }
 
-/// A variable, or a chain of field accesses on one (`a`, `a.b`, `a.b.c`).
-fn is_plain_place(expr: &Expr) -> bool {
+/// Whether evaluating `expr` twice is harmless: variables, literals, field
+/// accesses, indexing and arithmetic over those — no calls, lambdas or blocks.
+fn is_pure(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) => true,
-        Expr::FieldAccess { target, .. } => is_plain_place(target),
+        Expr::Ident(_) | Expr::Literal(_) => true,
+        Expr::FieldAccess { target, .. } => is_pure(target),
+        Expr::Index { target, index } => is_pure(target) && is_pure(index),
+        Expr::Binary { lhs, rhs, .. } => is_pure(lhs) && is_pure(rhs),
+        Expr::Unary { expr, .. } => is_pure(expr),
         _ => false,
     }
 }

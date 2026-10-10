@@ -171,10 +171,21 @@ with real short-circuit evaluation. Unary: `-x`, `!x`.
 
 Compound assignment: `x += 1`, `-=`, `*=`, `/=`, `%=`. It is sugar for
 `x = x + (1)` — the right side is evaluated first as a whole, so
-`x *= 3 + 4` is `x = x * (3 + 4)` — and works on a variable or a struct field
-(`self.balance -= fee`), including operator-overloaded structs and strings
-(`s += "!"`). Index and call targets (`xs[0] += 1`, `f().x += 1`) are
-rejected with a clear error.
+`x *= 3 + 4` is `x = x * (3 + 4)` — and works on a variable, a struct field
+(`self.balance -= fee`) or a list element (`xs[i] += 1`), including
+operator-overloaded structs and strings (`s += "!"`). The target is read and
+written, so for fields and elements its path may not contain a call
+(`xs[f()] += 1` is rejected; `xs[i + 1] += 1` is fine).
+
+Assignment reaches into lists and structs through any path rooted at a
+variable: `xs[i] = v`, `grid[r][c] = v`, `o.p.x = v`, `cells[i].marked = true`,
+`self.items[i] = v` (which makes the method mutate its receiver). The value
+and each index are evaluated first, so `xs[0] = xs[1]` and
+`xs[xs[0]] = 1` behave as written. Values are copied on assignment, so
+`let b = a` then `b[0] = 1` leaves `a` alone. Out-of-range indexes (including
+negative ones) panic; strings and tuples can't be assigned into; and the root
+variable must not carry a type annotation (`let xs: List = ...` rejects
+`xs[0] = 1` — drop the annotation).
 
 Trailing commas are allowed in every comma-separated list: call arguments,
 parameters, list and tuple literals, struct fields and constructions, enum

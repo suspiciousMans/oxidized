@@ -1023,13 +1023,24 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             check_stmts(&fd.body, &mut inner, errors);
         }
         StmtKind::EnumDef { .. } => {}
+        StmtKind::IndexAssign { target, index, value } => {
+            check_expr(value, scope, errors, span);
+            forbid_unit_value(value, scope, errors, span);
+            check_expr(index, scope, errors, span);
+            if matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List) {
+                push_diag(errors, span, "a list index must be an Int".to_string());
+            }
+            check_place(target, "an element", scope, errors, span);
+        }
+        StmtKind::FieldAssign { target, field, value } if !matches!(target.as_ref(), Expr::Ident(_)) => {
+            check_expr(value, scope, errors, span);
+            forbid_unit_value(value, scope, errors, span);
+            check_place(target, &format!("field `{field}`"), scope, errors, span);
+        }
         StmtKind::FieldAssign { target, field, value } => {
             check_expr(value, scope, errors, span);
             let Expr::Ident(name) = target.as_ref() else {
-                push_diag(errors, span, format!(
-                    "cannot assign to field `{field}` here — only a variable's own field can be assigned (`x.{field} = ...`)"
-                ));
-                return;
+                unreachable!("guarded by the arm above")
             };
             match scope.vars.get(name) {
                 None => push_diag(errors, span, format!("assignment to a field of undeclared variable `{name}`")),
@@ -1378,6 +1389,32 @@ fn check_trait_impl(
 
 /// `span` is the enclosing statement's span — checks stay statement-granular
 /// (see `check_stmt`) rather than tracking a span per-expression.
+/// Validates the container of an assignment into a nested place
+/// (`g[i][j] = v`, `o.p.x = v`): it must be rooted at a declared, untyped (or
+/// `List`-free dynamic) variable — not a call result — since the generated
+/// code takes a mutable reference down the path from that variable.
+fn check_place(target: &Expr, what: &str, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    let Some(root) = crate::transpiler::place_root(target) else {
+        push_diag(errors, span, format!(
+            "cannot assign to {what} here — only a variable, or a field/element reached from a \
+             variable, can be assigned into (not a call result or other expression)"
+        ));
+        return;
+    };
+    check_expr(target, scope, errors, span);
+    match scope.vars.get(root) {
+        None => push_diag(errors, span, format!("assignment into undeclared variable `{root}`")),
+        Some(Some(t)) if t != "DynamicValue" => {
+            let t = if t == "Vec<DynamicValue>" { "List" } else { t.as_str() };
+            push_diag(errors, span, format!(
+                "cannot assign to {what} of `{root}`: it's annotated `{t}` — drop the annotation to \
+                 assign into its elements or fields"
+            ));
+        }
+        _ => {}
+    }
+}
+
 fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
     forbid_unit_operands(expr, scope, errors, span);
     match expr {
@@ -1506,6 +1543,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         Expr::Index { target, index } => {
             check_expr(target, scope, errors, span);
             check_expr(index, scope, errors, span);
+            if matches!(scope.category_of(index), Ty::Str | Ty::Bool | Ty::Float | Ty::List) {
+                push_diag(errors, span, "a list index must be an Int".to_string());
+            }
         }
         Expr::Cast { value, ty } => {
             check_expr(value, scope, errors, span);
@@ -2214,8 +2254,42 @@ mod tests {
     }
 
     #[test]
+    fn non_integer_indexes_are_rejected_on_reads_too() {
+        for src in [
+            "fn main() { let xs = [1, 2]\n print(xs[1 && 2]) }",
+            "fn main() { let xs = [1, 2]\n print(xs[len(xs) || 2]) }",
+            "fn main() { let xs = [1, 2]\n print(xs[\"a\"]) }",
+            "fn main() { let xs = [1, 2]\n print(xs[1.5]) }",
+        ] {
+            let errors = check_source(src);
+            assert!(errors.iter().any(|e| e.contains("index must be an Int")), "`{src}` got {errors:?}");
+        }
+        assert!(check_source("fn main() { let xs = [1, 2]\n print(xs[len(xs) - 1]) }").is_empty());
+    }
+
+    #[test]
+    fn index_and_nested_assignment_are_checked() {
+        let ok = check_source(
+            "struct P { x: Int } struct O { p: P, v: List } \
+             fn main() { let g = [[0]]\n g[0][0] = 1\n g[0][0] += 2\n \
+             let o = O(p: P(x: 1), v: [1])\n o.p.x = 2\n o.v[0] = 3 }",
+        );
+        assert!(ok.is_empty(), "unexpected errors: {ok:?}");
+        for (src, want) in [
+            ("fn main() { zs[0] = 1 }", "undeclared variable `zs`"),
+            ("fn main() { let xs: List = [1]\n xs[0] = 2 }", "annotated `List`"),
+            ("fn main() { let xs = [1]\n xs[\"a\"] = 2 }", "index must be an Int"),
+            ("fn g() { return [1] } fn main() { g()[0] = 1 }", "cannot assign to an element here"),
+            ("fn p() { print(1) } fn main() { let xs = [1]\n xs[0] = p() }", "no value"),
+        ] {
+            let errors = check_source(src);
+            assert!(errors.iter().any(|e| e.contains(want)), "`{src}`: wanted `{want}`, got {errors:?}");
+        }
+    }
+
+    #[test]
     fn compound_assignment_rejects_index_and_call_targets() {
-        for src in ["fn main() { let xs = [1]\n xs[0] += 1 }", "fn f() { return 1 } fn main() { f().x += 1 }"] {
+        for src in ["fn f() { return 0 } fn main() { let xs = [1]\n xs[f()] += 1 }", "fn f() { return 1 } fn main() { f().x += 1 }"] {
             let tokens = tokenize(src).expect("lex");
             let err = Parser::new(&tokens).parse_program().expect_err(src);
             assert!(err.contains("compound assignment"), "got {err}");

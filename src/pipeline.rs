@@ -367,7 +367,13 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
                 qualify_fn(fd, alias, names);
             }
         }
-        StmtKind::FieldAssign { value, .. } => {
+        StmtKind::FieldAssign { target, value, .. } => {
+            qualify_expr(target, alias, names);
+            qualify_expr(value, alias, names);
+        }
+        StmtKind::IndexAssign { target, index, value } => {
+            qualify_expr(target, alias, names);
+            qualify_expr(index, alias, names);
             qualify_expr(value, alias, names);
         }
         StmtKind::Import { .. } => {}

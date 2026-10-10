@@ -1410,7 +1410,7 @@ fn e2e_field_assignment_errors() {
         ("fn main() {\n let x: i32 = 1\n x.f = 2\n}", "it's typed `i32`, not a struct"),
         ("struct P { x: Int }\nfn main() {\n let p = P(x: 1)\n p.y = 2\n}", "struct `P` has no field `y`"),
         ("fn main() {\n q.y = 2\n}", "undeclared variable `q`"),
-        ("fn main() {\n let l = [1]\n l[0] = 2\n}", "cannot assign to this expression"),
+        ("fn main() {\n 1 + 2 = 3\n}", "cannot assign to this expression"),
     ] {
         let err = pipeline::compile(src).unwrap_err();
         assert!(err.contains(want), "for {src:?}, error was: {err}");

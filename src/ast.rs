@@ -363,13 +363,22 @@ pub enum StmtKind {
         name: String,
         value: Expr,
     },
-    /// `variable.field = value` — updates one field of the struct held in a
+    /// `place.field = value` — updates one field of the struct held in a
     /// variable (including `self` inside a method, which makes that method
-    /// update its caller's receiver). The checker only accepts a plain
-    /// variable as `target`.
+    /// update its caller's receiver) or reached from one through further
+    /// fields and indexes (`o.p.x = v`). The checker requires `target` to be
+    /// a place expression.
     FieldAssign {
         target: Box<Expr>,
         field: String,
+        value: Expr,
+    },
+    /// `place[index] = value` — updates one element of the list held in a
+    /// variable, or reached from one through fields and further indexes
+    /// (`g[i][j] = v`, `self.items[i] = v`). `target` is a place expression.
+    IndexAssign {
+        target: Box<Expr>,
+        index: Expr,
         value: Expr,
     },
     Fn(FunctionDef),
