@@ -1464,6 +1464,18 @@ pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
     }
 }
 
+/// `unwrap_err(r)`: the payload of an `Err`; panics on an `Ok` (mirror of `unwrap`).
+pub fn unwrap_err(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "unwrap_err");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Err" => payload.remove(0),
+        DynamicValue::Enum(_, _, payload) => {
+            panic!("called unwrap_err() on an Ok: {}", payload[0].to_string())
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// `map_err(r, f)`: an `Err(e)` becomes `Err(f(e))`; an `Ok` is unchanged.
 pub fn map_err(r: DynamicValue, f: DynamicValue) -> DynamicValue {
     __ox_expect_result(&r, "map_err");

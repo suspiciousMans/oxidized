@@ -1640,6 +1640,23 @@ impl<'a> Parser<'a> {
                         Ok(Expr::StructInit { name: name.clone(), fields })
                     } else {
                         let args = self.parse_call_args()?;
+                        // `Ok(x)` / `Err(e)` are shorthand for `Result::Ok(x)` / `Result::Err(e)`.
+                        // Both names are reserved, so a program can never define its own.
+                        if name == "Ok" || name == "Err" {
+                            if args.len() != 1 {
+                                return Err(format!(
+                                    "`{}` takes exactly one value, got {}{}",
+                                    name,
+                                    args.len(),
+                                    self.loc_at(err_idx)
+                                ));
+                            }
+                            return Ok(Expr::EnumInit {
+                                enum_name: "Result".into(),
+                                variant: name.clone(),
+                                args,
+                            });
+                        }
                         Ok(Expr::Call {
                             callee: Box::new(Expr::Ident(name.clone())),
                             args,

@@ -1130,7 +1130,11 @@ the enclosing function immediately returns `Result::Err(e)`. It is sugar for
   When an `Err` escapes `main`, the program prints `error: <message>` to
   stderr and exits with status 1; an `Ok`/falling off the end exits 0.
   `main` still can't return any other value.
-- The `Err` payload is always a String.
+- `Ok(x)` and `Err(e)` are shorthand for `Result::Ok(x)` / `Result::Err(e)`, in expressions and in
+  `match` patterns (`Ok(v) => ..., Err(e) => ...`). They take exactly one value, and both names
+  stay reserved. `unwrap_err(r)` returns an `Err`'s payload (and panics on an `Ok`).
+- The `Err` payload of a *builtin* is always a String; your own `Err(..)` may carry any value
+  (a Map such as `Err({"code": 404})` works, and `?` propagates it unchanged).
 
 Fallible counterparts of panicking functions (all return a `Result`):
 `try_index(xs, i)` (List/Tuple/String; negative or past the end is `Err`),
