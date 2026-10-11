@@ -1712,7 +1712,7 @@ mod __ox_sqlite {
 }
 
 fn __ox_db_params(v: &DynamicValue, who: &str) -> Result<Vec<__ox_sqlite::Val>, String> {
-    use __ox_sqlite::Val;
+    use self::__ox_sqlite::Val;
     let items = match v {
         DynamicValue::List(items) => items,
         other => return Err(format!("{}: the parameters must be a List, got {:?}", who, other)),
@@ -1770,7 +1770,7 @@ pub fn __ox_db_exec(db: DynamicValue, sql: DynamicValue, params: DynamicValue) -
 
 // db_query(db, sql, params) -> Ok(List of Maps column -> value).
 pub fn __ox_db_query(db: DynamicValue, sql: DynamicValue, params: DynamicValue) -> DynamicValue {
-    use __ox_sqlite::Val;
+    use self::__ox_sqlite::Val;
     let r = (|| {
         let h = __ox_db_handle(&db, "db_query")?;
         let s = __ox_str_arg(&sql, "db_query");
