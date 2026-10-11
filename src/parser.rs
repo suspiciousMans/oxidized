@@ -1693,6 +1693,35 @@ impl<'a> Parser<'a> {
                 self.expect(Token::RBracket)?;
                 Ok(Expr::List(items))
             }
+            Token::LBrace => {
+                // Map literal `{k: v, ...}`: desugared to nested
+                // `map_set(map_set(map_new(), k, v), ...)` so the checker,
+                // transpiler and runtime need no new node. `{}` is an empty map.
+                let call = |name: &str, args: Vec<Expr>| Expr::Call {
+                    callee: Box::new(Expr::Ident(name.to_string())),
+                    args,
+                };
+                let mut acc = call("map_new", Vec::new());
+                if self.peek() != Some(&Token::RBrace) {
+                    loop {
+                        let key = self.parse_expr()?;
+                        self.expect(Token::Colon)?;
+                        let val = self.parse_expr()?;
+                        acc = call("map_set", vec![acc, key, val]);
+                        if self.peek() == Some(&Token::Comma) {
+                            self.bump();
+                            // A trailing comma before the closer is allowed.
+                            if self.peek() == Some(&Token::RBrace) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Token::RBrace)?;
+                Ok(acc)
+            }
             other => Err(format!("unexpected token {:?} in expression{}", other, self.loc_at(err_idx))),
         }
     }
