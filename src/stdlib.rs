@@ -1351,6 +1351,8 @@ pub fn __ox_with_lock(name: DynamicValue, f: DynamicValue) -> DynamicValue {
     };
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     func.call(Vec::new())
+}
+
 // assert_eq(a, b) / assert_ne(a, b): panic with both values when the check fails.
 pub fn __ox_assert_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     if a != b {
@@ -1368,6 +1370,8 @@ pub fn __ox_assert_ne(a: DynamicValue, b: DynamicValue) -> DynamicValue {
         panic!("assert_ne failed: both sides are {}", a.to_string());
     }
     DynamicValue::None
+}
+
 // ------------------------------------------------------------------ SQLite
 // Databases through the system SQLite library, loaded at RUNTIME with
 // LoadLibraryA/GetProcAddress (hand-declared, no crates, nothing to link), so a
