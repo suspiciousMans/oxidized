@@ -5,6 +5,7 @@ pub mod lexer;
 pub mod parser;
 pub mod patterns;
 pub mod pipeline;
+pub mod stdlib;
 pub mod traits;
 pub mod transpiler;
 pub mod typecheck;
