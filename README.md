@@ -1246,7 +1246,7 @@ fn main() {
 | `sha256(s)` | 64-char lowercase hex SHA-256 of the UTF-8 bytes |
 | `hmac_sha256(key, msg)` | hex HMAC-SHA256 (RFC 2104/4231). Use it to sign cookies and tokens |
 | `const_time_eq(a, b)` | `Bool`; compares without stopping at the first difference, for MACs and tokens |
-| `random_hex(n)` | `2n` hex chars (n in 0..=4096) from OS-seeded randomness hashed with SHA-256, a clock and a counter. Good for session ids and CSRF tokens; not a vetted CSPRNG for key material |
+| `random_hex(n)` | `2n` hex chars (n in 0..=4096) from the operating system CSPRNG (`BCryptGenRandom`) on Windows; if that is unavailable it falls back to OS-seeded randomness hashed with SHA-256, a clock and a counter (fine for session ids, weaker for key material) |
 
 Deliberate limits:
 

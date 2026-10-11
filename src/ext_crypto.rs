@@ -66,7 +66,7 @@ mod __ox_bcrypt {
 
         // Function names as byte literals
         let open_bytes = b"BCryptOpenAlgorithmProvider\0";
-        let close_bytes = b"BCryptCloseAlgorithmHandle\0";
+        let close_bytes = b"BCryptCloseAlgorithmProvider\0";
         let derive_bytes = b"BCryptDeriveKeyPBKDF2\0";
         let gen_random_bytes = b"BCryptGenRandom\0";
 
@@ -75,16 +75,14 @@ mod __ox_bcrypt {
         let derive_ptr = GetProcAddress(lib, derive_bytes.as_ptr() as *const c_char);
         let gen_random_ptr = GetProcAddress(lib, gen_random_bytes.as_ptr() as *const c_char);
 
-        if open_ptr.is_null() || derive_ptr.is_null() || gen_random_ptr.is_null() {
+        if open_ptr.is_null() || close_ptr.is_null() || derive_ptr.is_null() || gen_random_ptr.is_null() {
             return Err("failed to load bcrypt functions".to_string());
         }
-
-        // close_ptr may be null on some Windows versions; store it anyway and check before calling
 
         Ok(BcryptApi {
             lib,
             open: std::mem::transmute(open_ptr),
-            close: std::mem::transmute(close_ptr as usize as *mut c_void),  // May be null; we don't call it
+            close: std::mem::transmute(close_ptr),
             derive: std::mem::transmute(derive_ptr),
             gen_random: std::mem::transmute(gen_random_ptr),
         })
@@ -226,7 +224,7 @@ pub fn __ox_pbkdf2_sha256(
                 0,
             );
 
-            // let _ = (api.close)(alg_handle, 0);  // Skip close for now due to missing function
+            let _ = (api.close)(alg_handle, 0);
 
             if status != 0 {
                 return __ox_result_err("pbkdf2_sha256: BCryptDeriveKeyPBKDF2 failed".to_string());
@@ -287,7 +285,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
     {
         let api = match __ox_bcrypt::get() {
             Ok(api) => api,
-            Err(_) => return DynamicValue::Str("pbkdf2-sha256$0$error$error".to_string()),
+            Err(e) => panic!("password_hash: bcrypt unavailable ({}); refusing to return a fake hash", e),
         };
 
         let mut salt_bytes = vec![0u8; 16];
@@ -300,7 +298,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
             );
 
             if status != 0 {
-                return DynamicValue::Str("pbkdf2-sha256$0$error$error".to_string());
+                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
             }
         }
 
@@ -320,7 +318,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
             );
 
             if status != 0 {
-                return DynamicValue::Str("pbkdf2-sha256$0$error$error".to_string());
+                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
             }
 
             let mut derived_key = vec![0u8; bytes as usize];
@@ -338,10 +336,10 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
                 0,
             );
 
-            // let _ = (api.close)(alg_handle, 0);  // Skip close for now due to missing function
+            let _ = (api.close)(alg_handle, 0);
 
             if status != 0 {
-                return DynamicValue::Str("pbkdf2-sha256$0$error$error".to_string());
+                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
             }
 
             let hash_hex = __ox_bcrypt::hex_encode(&derived_key);
@@ -354,7 +352,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
 
     #[cfg(not(windows))]
     {
-        DynamicValue::Str("pbkdf2-sha256$0$error$error".to_string())
+        panic!("password_hash: not supported on this platform")
     }
 }
 
@@ -428,7 +426,7 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
                 0,
             );
 
-            // let _ = (api.close)(alg_handle, 0);  // Skip close for now due to missing function
+            let _ = (api.close)(alg_handle, 0);
 
             if status != 0 {
                 return DynamicValue::Bool(false);
@@ -443,4 +441,23 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
         DynamicValue::Bool(false)
     }
 }
+// OS random bytes for random_hex(); None when unavailable so the caller can fall back.
+pub fn __ox_os_random(n: usize) -> Option<Vec<u8>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        let api = __ox_bcrypt::get().ok()?;
+        let mut buf = vec![0u8; n];
+        let status = unsafe { (api.gen_random)(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) };
+        if status == 0 { Some(buf) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 "##;
+

@@ -314,3 +314,45 @@ fn random_hex_still_works() {
 }"#);
     assert_eq!(out, "false");
 }
+
+// ---- missing / broken bcrypt.dll (OXIDIZED_BCRYPT_DLL is exclusive when set) ----
+
+fn run_with_dll(src: &str, dll: &str) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox(src))
+        .env("OXIDIZED_BCRYPT_DLL", dll)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn missing_library_gives_err_false_and_working_random_hex() {
+    let src = "fn main() {\n    print(is_err(pbkdf2_sha256(\"p\", \"s\", 1, 32)))\n    print(is_err(random_bytes_hex(8)))\n    print(password_verify(\"p\", \"pbkdf2-sha256$1000$aabb$ccdd\"))\n    print(len(random_hex(16)))\n}\n";
+    let (ok, stdout, stderr) = run_with_dll(src, "C:/definitely/not/here/bcrypt.dll");
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout, "true\ntrue\nfalse\n32");
+}
+
+#[test]
+fn password_hash_without_the_library_fails_loudly_never_returns_a_fake_hash() {
+    let (ok, stdout, stderr) = run_with_dll(
+        "fn main() {\n    print(password_hash(\"hunter2hunter2\"))\n}\n",
+        "C:/definitely/not/here/bcrypt.dll",
+    );
+    assert!(!ok, "must fail, but printed: {stdout}");
+    assert!(!stdout.contains("pbkdf2-sha256$"), "a bogus hash was returned: {stdout}");
+    assert!(stderr.contains("password_hash"), "the error should name password_hash: {stderr}");
+}
+
+#[test]
+fn many_hashes_in_one_process_do_not_exhaust_handles() {
+    // Each call opens a BCrypt algorithm handle; they must be closed again.
+    let src = "fn main() {\n    let i = 0\n    while i < 3000 {\n        let r = pbkdf2_sha256(\"p\", \"s\", 1, 16)\n        let h = random_bytes_hex(8)\n        i = i + 1\n    }\n    print(\"done\")\n}\n";
+    assert_eq!(ok(src), "done");
+}
