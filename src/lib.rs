@@ -2,6 +2,7 @@
 pub mod ast;
 pub mod consteval;
 pub mod fmt;
+pub mod jobobject;
 pub mod lexer;
 pub mod parser;
 pub mod patterns;

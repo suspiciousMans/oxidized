@@ -1,0 +1,35 @@
+# Caddy reverse proxy configuration for oxidized backend
+# This is a template — replace `app.example.com` with your actual domain.
+#
+# Start with: caddy run
+
+app.example.com {
+    # Reverse proxy to the oxidized backend running on localhost:8888
+    reverse_proxy 127.0.0.1:8888 {
+        # Optional: keep-alive to the backend
+        # header_up Connection ""
+    }
+    
+    # Automatically enable gzip for text-like responses
+    encode gzip
+    
+    # Security headers
+    header {
+        # Prevent clickjacking
+        X-Frame-Options "DENY"
+        # Enable MIME-type sniffing protection
+        X-Content-Type-Options "nosniff"
+        # Enable XSS protection in older browsers
+        X-XSS-Protection "1; mode=block"
+        # Require HTTPS on future visits (30 days)
+        Strict-Transport-Security "max-age=2592000; includeSubDomains"
+    }
+    
+    # Optional: log all requests (requires /var/log/caddy to be writable)
+    # log {
+    #     output file /var/log/caddy/app.log
+    # }
+}
+
+# HTTPS is automatic — Caddy fetches a certificate from Let's Encrypt.
+# The first time you run this, it may take a few seconds.
