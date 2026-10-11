@@ -1515,7 +1515,7 @@ pub fn unwrap_or_else(r: DynamicValue, f: DynamicValue) -> DynamicValue {
         (_, other) => panic!("type error: unwrap_or_else() expects a function, got {:?}", other),
     }
 }
-"##.to_string() + crate::stdlib::STDLIB_RUNTIME
+"##.to_string() + crate::stdlib::STDLIB_RUNTIME + &crate::stdlib_ext::runtime()
 }
 
 #[derive(Clone)]
