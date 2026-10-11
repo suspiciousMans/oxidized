@@ -18,6 +18,7 @@ fn main() {
         "run" => cmd_run(&args[2..]),
         "check" => cmd_check(&args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
+        "test" => cmd_test(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
     }
@@ -30,6 +31,7 @@ fn print_usage() {
     eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
     eprintln!("  oxidized check <file.ox>                    typecheck only");
     eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
+    eprintln!("  oxidized test <file.ox|dir>... [--filter s] [--nocapture]  run every `fn test_*()`");
     eprintln!();
     eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
     eprintln!("             instead of Rust source; with `run`: compile to WASM and");
@@ -241,6 +243,103 @@ fn cmd_fmt(args: &[String]) {
         }
     }
     if unformatted {
+        process::exit(1);
+    }
+}
+
+/// Collects `test_*.ox` / `*_test.ox` files under `dir`, recursively.
+fn collect_test_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_test_files(&p, out);
+        } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".ox") && (name.starts_with("test_") || name.ends_with("_test.ox")) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// `oxidized test <file.ox|dir>... [--filter substr] [--nocapture]`
+fn cmd_test(args: &[String]) {
+    let mut filter: Option<String> = None;
+    let mut nocapture = false;
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" => {
+                i += 1;
+                match args.get(i) {
+                    Some(f) => filter = Some(f.clone()),
+                    None => {
+                        eprintln!(" oxidized: --filter needs a value");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--nocapture" => nocapture = true,
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for p in &paths {
+        let path = std::path::Path::new(p);
+        if path.is_dir() {
+            collect_test_files(path, &mut files);
+        } else {
+            files.push(path.to_path_buf());
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        eprintln!(" oxidized: no test files found (looked for test_*.ox and *_test.ox)");
+        process::exit(1);
+    }
+    let multi = files.len() > 1;
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for f in &files {
+        match pipeline::run_tests_file(f, filter.as_deref()) {
+            Err(e) => {
+                report_error(&e, &f.display().to_string(), None);
+                failed += 1;
+            }
+            Ok(outcomes) if outcomes.is_empty() => {
+                if !multi {
+                    eprintln!(" oxidized: no tests ran in {} (looking for `fn test_*()` with no parameters)", f.display());
+                }
+            }
+            Ok(outcomes) => {
+                if multi {
+                    println!("{}", f.display());
+                }
+                for o in &outcomes {
+                    if o.passed {
+                        passed += 1;
+                        println!("  PASS {}", o.name);
+                    } else {
+                        failed += 1;
+                        println!("  FAIL {}", o.name);
+                        println!("       {}", o.message);
+                    }
+                    if (nocapture || !o.passed) && !o.output.trim().is_empty() {
+                        for line in o.output.trim_end().lines() {
+                            println!("       | {line}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("\n{passed} passed, {failed} failed");
+    if failed > 0 {
         process::exit(1);
     }
 }

@@ -1195,4 +1195,22 @@ pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
     out.truncate(want);
     DynamicValue::Str(__ox_hex(&out))
 }
+// assert_eq(a, b) / assert_ne(a, b): panic with both values when the check fails.
+pub fn __ox_assert_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    if a != b {
+        let (l, r) = (a.to_string(), b.to_string());
+        if l == r {
+            panic!("assert_eq failed: left={} ({:?}), right={} ({:?})", l, a, r, b);
+        }
+        panic!("assert_eq failed: left={}, right={}", l, r);
+    }
+    DynamicValue::None
+}
+
+pub fn __ox_assert_ne(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    if a == b {
+        panic!("assert_ne failed: both sides are {}", a.to_string());
+    }
+    DynamicValue::None
+}
 "##;

@@ -27,6 +27,7 @@ oxidized <file.ox> [-o <output.rs>]        # implicit `build`
 oxidized build <file.ox> [-o <output.rs>]  # transpile to Rust, write a .rs file
 oxidized run <file.ox> [args...]           # compile and execute, streaming output (args reach `args()`)
 oxidized check <file.ox>                   # typecheck only — no .rs file, no rustc
+oxidized test <file.ox|dir>... [--filter s] [--nocapture]  # run every `fn test_*()`
 ```
 
 `run` and `check` resolve `import` statements relative to the given file.
@@ -52,6 +53,40 @@ Everything after the file on `oxidized run` is passed to the program: inside
 it, `args()` is a `List` whose first element is the program's own path
 (`args()[1]` is the first argument you gave). Under `--wasm` the same arguments
 reach the module through WASI.
+
+### Testing
+
+`oxidized test <file.ox|dir>...` runs every top-level `fn test_*()` that takes no
+parameters. A directory is searched recursively for `test_*.ox` and `*_test.ox`.
+
+```
+fn add(a, b) { return a + b }
+fn test_add() { assert_eq(add(2, 3), 5) }
+fn test_add_negative() { assert_eq(add(-1, 1), 0) }
+```
+
+```
+  PASS test_add
+  FAIL test_add_negative
+       assert_eq failed: left=0, right=1
+2 passed, 1 failed
+```
+
+- The file is compiled once. Its own `fn main` is **not** run (`oxidized run` is
+  unaffected: test functions are ordinary functions there). `import` works as usual,
+  so a test file can `import "../src/app.ox"` and test the real code.
+- Each test runs in isolation under a panic guard on a big stack: a failing,
+  panicking or `Err`-returning test is reported and the rest still run. A test
+  that returns `Err(e)` fails with `e`; returning `Ok(..)` or nothing passes.
+- What a test prints is captured and shown (indented, after `|`) only for failing
+  tests, or for all tests with `--nocapture`. `--filter s` runs tests whose name
+  contains `s`.
+- A test that calls `exit()` fails, and the tests after it are reported as not run
+  (the process is gone). The command exits `1` if any test failed or any file
+  failed to compile, `0` otherwise.
+- `assert(cond[, msg])` as usual; `assert_eq(a, b)` and `assert_ne(a, b)` panic with
+  both values (and their types when the printed forms match, e.g. `1` vs `"1"`).
+- `{` in a string literal starts interpolation: write `{{` and `}}` for literal braces.
 
 ### WebAssembly
 
