@@ -9,7 +9,8 @@
 pub fn runtime() -> String {
     let mut s = String::new();
     // One line per extension, e.g.:
-    // s.push_str(crate::ext_sort::RUNTIME);
+    s.push_str(crate::ext_sort::RUNTIME);
+    s.push_str(crate::ext_time::RUNTIME);
     s.push('\n');
     s
 }
