@@ -313,7 +313,10 @@ fn fold_expr(expr: &mut Expr, ev: &Evaluator) {
         Expr::Lambda { body, .. } | Expr::Block(body) => fold_stmts(body, ev),
         Expr::Match { scrutinee, arms } => {
             fold_expr(scrutinee, ev);
-            for (_, body) in arms {
+            for (pat, body) in arms {
+                if let crate::ast::Pattern::Guarded(_, g) = pat {
+                    fold_expr(g, ev);
+                }
                 fold_expr(body, ev);
             }
         }

@@ -3,6 +3,7 @@ pub mod ast;
 pub mod consteval;
 pub mod lexer;
 pub mod parser;
+pub mod patterns;
 pub mod pipeline;
 pub mod traits;
 pub mod transpiler;

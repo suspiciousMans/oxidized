@@ -638,7 +638,7 @@ fn register_struct_defs(stmts: &[Stmt], structs: &mut HashMap<String, Vec<String
 
 fn register_enum_defs(stmts: &[Stmt], enums: &mut HashMap<String, Vec<(String, Vec<TypeAnn>)>>) {
     for stmt in stmts {
-        if let StmtKind::EnumDef { name, variants } = &stmt.kind {
+        if let StmtKind::EnumDef { name, variants, .. } = &stmt.kind {
             enums.insert(name.clone(), variants.clone());
         }
     }
@@ -2123,12 +2123,19 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             let mut has_catch_all = false;
             let mut tuple_arity_seen: Option<usize> = None;
 
+            let catch_all_before_arms = has_catch_all;
             for (pattern, body) in arms {
+                let (pattern, guard) = match pattern {
+                    Pattern::Guarded(inner, g) => (inner.as_ref(), Some(g.as_ref())),
+                    p => (p, None),
+                };
                 let mut pattern_names = Vec::new();
                 collect_pattern_names(pattern, &mut pattern_names);
                 for n in &pattern_names {
                     check_binding_name(n, "a pattern binding", errors, span);
                 }
+                check_duplicate_bindings(&pattern_names, errors, span);
+                let catch_all_so_far = has_catch_all;
                 let mut arm_scope = Scope::new();
                 arm_scope.vars = scope.vars.clone();
                 arm_scope.var_struct_types = scope.var_struct_types.clone();
@@ -2170,15 +2177,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                                 ));
                             }
                         }
-                        let mut names = Vec::new();
-                        collect_pattern_names(pattern, &mut names);
-                        let mut seen = std::collections::HashSet::new();
-                        for n in &names {
-                            if !seen.insert(n.clone()) {
-                                push_diag(errors, span, format!("`{n}` is bound more than once in one pattern"));
-                            }
-                            arm_scope.vars.insert(n.clone(), None);
-                        }
+                        bind_pattern(pattern, None, &mut arm_scope, errors, span);
                         if pattern_is_irrefutable(pattern) {
                             has_catch_all = true;
                         }
@@ -2219,6 +2218,21 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             }
                         }
                     }
+                    Pattern::Variant { .. } | Pattern::Struct { .. } => {
+                        bind_pattern(pattern, enum_name.as_ref().map(|n| TypeAnn::Name(n.clone())).as_ref(), &mut arm_scope, errors, span);
+                    }
+                    // Resolved away by `patterns::resolve`; only reachable
+                    // after it already reported an error.
+                    Pattern::Fields { .. } | Pattern::Guarded(..) => {}
+                }
+
+                if let Some(g) = guard {
+                    check_expr(g, &arm_scope, errors, span);
+                    if matches!(arm_scope.category_of(g), Ty::Int | Ty::Float | Ty::Str | Ty::List) {
+                        push_diag(errors, span, "a `match` guard (`pattern if cond => ...`) must be a Bool".to_string());
+                    }
+                    // A guard can fail, so this arm covers nothing for sure.
+                    has_catch_all = catch_all_so_far;
                 }
 
                 match body {
@@ -2226,25 +2240,36 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     _ => check_expr(body, &arm_scope, errors, span),
                 }
             }
+            let _ = catch_all_before_arms;
+
+            let arm_pats: Vec<&Pattern> = arms.iter().map(|(p, _)| p).collect();
+            for (i, why) in crate::patterns::unreachable_arms(&arm_pats) {
+                push_diag(errors, span, format!("match arm {} is unreachable: it {why}", i + 1));
+            }
 
             // Skip exhaustiveness entirely when the scrutinee's enum type
             // isn't statically known — consistent with every other checker
             // in this module never flagging an `Unknown`-typed value.
             if let (Some(name), Some(variants)) = (&enum_name, declared_variants) {
-                if !has_catch_all {
-                    let missing: Vec<&str> = variants
-                        .iter()
-                        .map(|(v, _)| v.as_str())
-                        .filter(|v| !covered.contains(v))
-                        .collect();
-                    if !missing.is_empty() {
-                        let suggestions: Vec<String> = missing.iter()
-                            .map(|v| format!("  {name}::{v}(...) => ..."))
+                let top_level_only = arms.iter().all(|(p, _)| matches!(p, Pattern::EnumVariant { .. } | Pattern::Wildcard | Pattern::Binding(_)));
+                let missing_cases = crate::patterns::uncovered_cases(&scope.enums, name, &arm_pats);
+                if !missing_cases.is_empty() {
+                    if top_level_only {
+                        let covered: std::collections::HashSet<&str> = arms
+                            .iter()
+                            .filter_map(|(p, _)| if let Pattern::EnumVariant { variant, .. } = p { Some(variant.as_str()) } else { None })
                             .collect();
+                        let missing: Vec<&str> = variants.iter().map(|(v, _)| v.as_str()).filter(|v| !covered.contains(v)).collect();
+                        let suggestions: Vec<String> = missing.iter().map(|v| format!("  {name}::{v}(...) => ...")).collect();
                         push_diag(errors, span, format!(
                             "match on `{name}` is not exhaustive — missing variant(s): {}\nhelp: add arms for: {}",
                             missing.join(", "),
                             suggestions.join("\n")
+                        ));
+                    } else {
+                        push_diag(errors, span, format!(
+                            "match on `{name}` is not exhaustive — not covered: {}\nhelp: add arms for these cases, or a `_ => ...` arm",
+                            missing_cases.join(", ")
                         ));
                     }
                 }
@@ -3250,12 +3275,122 @@ fn oxidized_type_name(rust_ty: &str) -> &str {
     }
 }
 
+/// Reports a name bound twice in one pattern (`_` may repeat).
+fn check_duplicate_bindings(names: &[String], errors: &mut Vec<Diagnostic>, span: Span) {
+    let mut seen = std::collections::HashSet::new();
+    for n in names {
+        if n != "_" && !seen.insert(n.clone()) {
+            push_diag(errors, span, format!("`{n}` is bound more than once in one pattern"));
+        }
+    }
+}
+
+/// Whether a literal pattern can possibly match a value of the declared type.
+fn literal_fits(lit: &Literal, ty: &TypeAnn) -> bool {
+    let TypeAnn::Name(n) = ty else { return true };
+    match n.as_str() {
+        "Int" | "i32" | "i64" => matches!(lit, Literal::Int(_)),
+        "Float" | "f32" | "f64" => matches!(lit, Literal::Float(_) | Literal::Int(_)),
+        "String" | "string" => matches!(lit, Literal::Str(_)),
+        "bool" => matches!(lit, Literal::Bool(_)),
+        _ => true,
+    }
+}
+
+/// Declares a (possibly nested) pattern's bindings in `arm_scope`, typing
+/// each from the payload type it sits under when that's known, and checks
+/// variant names, payload arity and literal types along the way. `None`
+/// type = unknown: nothing is flagged, bindings stay dynamic.
+fn bind_pattern(pattern: &Pattern, ty: Option<&TypeAnn>, arm_scope: &mut Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    match pattern {
+        Pattern::Wildcard | Pattern::Fields { .. } => {}
+        Pattern::Guarded(inner, _) => bind_pattern(inner, ty, arm_scope, errors, span),
+        Pattern::Binding(n) => {
+            arm_scope.vars.insert(n.clone(), ty.map(rust_type_for));
+            if let Some(t) = ty {
+                arm_scope.track_named_type(n, t);
+            }
+        }
+        Pattern::Literal(l) => {
+            if let Some(t) = ty {
+                if !literal_fits(l, t) {
+                    push_diag(errors, span, format!("pattern {l:?} can never match a value of type `{t}`"));
+                }
+            }
+        }
+        Pattern::Tuple(items) => {
+            let tys: Option<&Vec<TypeAnn>> = match ty {
+                Some(TypeAnn::Tuple(ts)) => Some(ts),
+                _ => None,
+            };
+            if let Some(ts) = tys {
+                if ts.len() != items.len() {
+                    push_diag(errors, span, format!("tuple pattern has {} element(s) but the value has {}", items.len(), ts.len()));
+                }
+            }
+            for (i, it) in items.iter().enumerate() {
+                bind_pattern(it, tys.and_then(|ts| ts.get(i)), arm_scope, errors, span);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                bind_pattern(p, None, arm_scope, errors, span);
+            }
+        }
+        Pattern::EnumVariant { variant, .. } | Pattern::Variant { variant, .. } => {
+            let subs: Vec<Pattern> = match pattern {
+                Pattern::EnumVariant { bindings, .. } => {
+                    bindings.iter().map(|b| if b == "_" { Pattern::Wildcard } else { Pattern::Binding(b.clone()) }).collect()
+                }
+                Pattern::Variant { subs, .. } => subs.clone(),
+                _ => unreachable!(),
+            };
+            let by_type = ty.and_then(|t| arm_scope.enums.get(t.base_name()).map(|vs| (t.base_name().to_string(), vs.clone())));
+            let found = by_type.or_else(|| {
+                let mut hits = arm_scope.enums.iter().filter(|(_, vs)| vs.iter().any(|(v, _)| v == variant));
+                let first = hits.next()?;
+                if hits.next().is_some() { None } else { Some((first.0.clone(), first.1.clone())) }
+            });
+            match found {
+                Some((en, vs)) => match vs.iter().find(|(v, _)| v == variant) {
+                    Some((_, payload)) => {
+                        if payload.len() != subs.len() {
+                            push_diag(errors, span, format!(
+                                "pattern `{variant}` has {} sub-pattern(s), but the variant has {} payload value(s)",
+                                subs.len(),
+                                payload.len()
+                            ));
+                        }
+                        for (i, sp) in subs.iter().enumerate() {
+                            bind_pattern(sp, payload.get(i), arm_scope, errors, span);
+                        }
+                    }
+                    None => {
+                        push_diag(errors, span, format!("enum `{en}` has no variant `{variant}`"));
+                        for sp in &subs {
+                            bind_pattern(sp, None, arm_scope, errors, span);
+                        }
+                    }
+                },
+                None => {
+                    for sp in &subs {
+                        bind_pattern(sp, None, arm_scope, errors, span);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Every name a pattern binds, in order.
 fn collect_pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
     match pattern {
         Pattern::Binding(n) => out.push(n.clone()),
         Pattern::EnumVariant { bindings, .. } => out.extend(bindings.iter().cloned()),
         Pattern::Tuple(items) => items.iter().for_each(|p| collect_pattern_names(p, out)),
+        Pattern::Variant { subs, .. } => subs.iter().for_each(|p| collect_pattern_names(p, out)),
+        Pattern::Fields { fields, .. } | Pattern::Struct { fields, .. } => fields.iter().for_each(|(_, p)| collect_pattern_names(p, out)),
+        Pattern::Guarded(inner, _) => collect_pattern_names(inner, out),
         Pattern::Literal(_) | Pattern::Wildcard => {}
     }
 }
@@ -3266,7 +3401,8 @@ fn pattern_is_irrefutable(pattern: &Pattern) -> bool {
     match pattern {
         Pattern::Binding(_) | Pattern::Wildcard => true,
         Pattern::Tuple(items) => items.iter().all(pattern_is_irrefutable),
-        Pattern::Literal(_) | Pattern::EnumVariant { .. } => false,
+        Pattern::Struct { fields, .. } => fields.iter().all(|(_, p)| pattern_is_irrefutable(p)),
+        Pattern::Literal(_) | Pattern::EnumVariant { .. } | Pattern::Variant { .. } | Pattern::Fields { .. } | Pattern::Guarded(..) => false,
     }
 }
 

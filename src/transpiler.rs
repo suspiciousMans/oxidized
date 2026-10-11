@@ -790,6 +790,14 @@ impl DynamicValue {
         }
     }
 
+    pub fn is_struct_named(&self, name: &str) -> bool {
+        matches!(self, DynamicValue::Struct(n, _) if n == name)
+    }
+
+    pub fn has_payload_len(&self, n: usize) -> bool {
+        matches!(self, DynamicValue::Enum(_, _, payload) if payload.len() == n)
+    }
+
     pub fn is_tuple_of(&self, n: usize) -> bool {
         matches!(self, DynamicValue::Tuple(items) if items.len() == n)
     }
@@ -1579,7 +1587,7 @@ fn expr_children(expr: &Expr) -> Vec<&Expr> {
         Expr::StructInit { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
         Expr::MethodCall { receiver, args, .. } => std::iter::once(receiver.as_ref()).chain(args.iter()).collect(),
         Expr::EnumInit { args, .. } => args.iter().collect(),
-        Expr::Match { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().map(|(_, b)| b)).collect(),
+        Expr::Match { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().flat_map(|(p, b)| pattern_guard(p).into_iter().chain(std::iter::once(b)))).collect(),
     }
 }
 
@@ -1749,7 +1757,10 @@ fn count_uses_weighted(stmts: &[Stmt], counts: &mut HashMap<String, usize>, w: u
             // this counts map drives.
             Expr::Match { scrutinee, arms } => {
                 count_in_expr(scrutinee, counts, w);
-                for (_, body) in arms {
+                for (pat, body) in arms {
+                    if let Some(g) = pattern_guard(pat) {
+                        count_in_expr(g, counts, w);
+                    }
                     count_in_expr(body, counts, w);
                 }
             }
@@ -2047,6 +2058,9 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                 for (pattern, body) in arms {
                     let bound = pattern_bound_names(pattern);
                     let mut arm_out = HashSet::new();
+                    if let Some(g) = pattern_guard(pattern) {
+                        walk_expr(g, &mut arm_out);
+                    }
                     walk_expr(body, &mut arm_out);
                     for name in arm_out {
                         if !bound.contains(&name) {
@@ -2104,6 +2118,14 @@ fn collect_referenced_names(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
+/// The guard expression of a `pat if cond` arm, if any.
+fn pattern_guard(pattern: &Pattern) -> Option<&Expr> {
+    match pattern {
+        Pattern::Guarded(_, g) => Some(g),
+        _ => None,
+    }
+}
+
 /// The names a pattern itself binds — see `Pattern`. Used to keep a match
 /// arm's own bindings out of the free-variable set an enclosing lambda
 /// would otherwise think it needs to capture (mirrors how a nested
@@ -2119,6 +2141,11 @@ fn pattern_bound_names(pattern: &Pattern) -> HashSet<String> {
         }
         Pattern::Literal(_) | Pattern::Wildcard => HashSet::new(),
         Pattern::Tuple(items) => items.iter().flat_map(pattern_bound_names).collect(),
+        Pattern::Variant { subs, .. } => subs.iter().flat_map(pattern_bound_names).collect(),
+        Pattern::Fields { fields, .. } | Pattern::Struct { fields, .. } => {
+            fields.iter().flat_map(|(_, p)| pattern_bound_names(p)).collect()
+        }
+        Pattern::Guarded(inner, _) => pattern_bound_names(inner),
     }
 }
 
@@ -2305,7 +2332,12 @@ fn visit_exprs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
             Expr::EnumInit { args, .. } => args.iter().for_each(|a| walk(a, f)),
             Expr::Match { scrutinee, arms } => {
                 walk(scrutinee, f);
-                arms.iter().for_each(|(_, b)| walk(b, f));
+                arms.iter().for_each(|(p, b)| {
+                    if let Some(g) = pattern_guard(p) {
+                        walk(g, f);
+                    }
+                    walk(b, f);
+                });
             }
         }
     }
@@ -2523,6 +2555,9 @@ fn rename_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
                 // A pattern binding of the same name shadows `from` inside
                 // its own arm — same reasoning as a lambda param above.
                 if !pattern_bound_names(pattern).contains(from) {
+                    if let Pattern::Guarded(_, g) = pattern {
+                        rename_ident_in_expr(g, from, to);
+                    }
                     rename_ident_in_expr(arm_body, from, to);
                 }
             }
@@ -3979,6 +4014,41 @@ fn pattern_code(pattern: &Pattern, subject: &str, ctx: &Ctx) -> (String, String,
             }
             (test, prelude, bindings.clone())
         }
+        Pattern::Variant { variant, subs } => {
+            let mut tests = vec![
+                format!("{subject}.enum_variant_name() == \"{variant}\""),
+                format!("{subject}.has_payload_len({})", subs.len()),
+            ];
+            let mut prelude = String::new();
+            let mut bound = Vec::new();
+            for (i, sub) in subs.iter().enumerate() {
+                let (t, p, b) = pattern_code(sub, &format!("{subject}.enum_payload()[{i}]"), ctx);
+                if t != "true" {
+                    tests.push(t);
+                }
+                prelude.push_str(&p);
+                bound.extend(b);
+            }
+            (tests.join(" && "), prelude, bound)
+        }
+        Pattern::Struct { name, fields } => {
+            let mut tests = vec![format!("{subject}.is_struct_named(\"{name}\")")];
+            let mut prelude = String::new();
+            let mut bound = Vec::new();
+            for (fname, sub) in fields {
+                let (t, p, b) = pattern_code(sub, &format!("{subject}.field(\"{fname}\")"), ctx);
+                if t != "true" {
+                    tests.push(t);
+                }
+                prelude.push_str(&p);
+                bound.extend(b);
+            }
+            (tests.join(" && "), prelude, bound)
+        }
+        // `patterns::resolve` removes these before code generation; a
+        // guard is split off by `emit_match`.
+        Pattern::Fields { .. } => ("false".to_string(), String::new(), Vec::new()),
+        Pattern::Guarded(inner, _) => pattern_code(inner, subject, ctx),
         Pattern::Tuple(items) => {
             let mut tests = vec![format!("{subject}.is_tuple_of({})", items.len())];
             let mut prelude = String::new();
@@ -4016,10 +4086,15 @@ fn emit_block_arm(stmts: &[Stmt], ctx: &mut Ctx, expected: Option<&str>) -> Stri
 
 fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: Option<&str>) -> String {
     let scrutinee_code = strip_outer_parens(emit_expr_typed(scrutinee, ctx, Some("DynamicValue".into())));
+    let has_guard = arms.iter().any(|(p, _)| matches!(p, Pattern::Guarded(..)));
 
     let mut chain = String::new();
     for (pattern, body) in arms {
-        let (test, prelude, bound) = pattern_code(pattern, "__match_scrutinee", ctx);
+        let (inner, guard) = match pattern {
+            Pattern::Guarded(inner, g) => (inner.as_ref(), Some(g.as_ref())),
+            p => (p, None),
+        };
+        let (test, prelude, bound) = pattern_code(inner, "__match_scrutinee", ctx);
 
         // Everything the enclosing scope knows (including the return type, so a
         // `return` inside a block arm converts its value correctly).
@@ -4038,7 +4113,25 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
             _ => strip_outer_parens(emit_expr_typed(body, &arm_ctx, expected.map(|s| s.to_string()))),
         };
 
-        chain.push_str(&format!("if {test} {{\n{prelude}{body_code}\n}} else "));
+        if has_guard {
+            // A failed guard must fall through to the next arm, which an
+            // if/else chain can't express: use a labeled block and `break`
+            // out of it with the arm's value.
+            let guard_code = guard.map(|g| strip_outer_parens(emit_bool_expr(g, &arm_ctx)));
+            let take = format!("break '__ox_match ({{\n{body_code}\n}});");
+            let inner_code = match guard_code {
+                Some(g) => format!("if {g} {{\n{take}\n}}"),
+                None => take,
+            };
+            chain.push_str(&format!("if {test} {{\n{prelude}{inner_code}\n}}\n"));
+        } else {
+            chain.push_str(&format!("if {test} {{\n{prelude}{body_code}\n}} else "));
+        }
+    }
+    if has_guard {
+        return format!(
+            "{{\nlet __match_scrutinee = {scrutinee_code};\n'__ox_match: {{\n{chain}panic!(\"no match arm matched the scrutinee\")\n}}\n}}"
+        );
     }
     chain.push_str("{ panic!(\"no match arm matched the scrutinee\") }");
 

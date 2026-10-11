@@ -484,8 +484,9 @@ fn main() {
 ```
 
 An `enum` declares a fixed set of variants, each with an optional
-tuple-style payload (`Circle(Int)`) or none (`Point`) — there's no
-struct-style `Variant { field: Type }` payload. A variant is constructed as
+tuple-style payload (`Circle(Int)`) or none (`Point`) — or a struct-style
+payload (`Click { x: Int, y: Int }`, see "Nested patterns, struct-style
+variants and guards" below). A variant is constructed as
 `EnumName::Variant(args)`, always with parentheses even for a
 no-payload variant (`Shape::Point()`), for the same reason struct
 construction always uses `()`: keeping construction syntax uniform and
@@ -513,6 +514,118 @@ covered, unless some arm uses `_` or a bare-name catch-all. A match on a
 scrutinee whose type isn't statically known skips this check entirely,
 consistent with every other check in this language never flagging a value
 of unknown type.
+
+#### Nested patterns, struct-style variants and guards
+
+Patterns nest to any depth. Inside a variant's payload (or a tuple pattern)
+you may use another variant pattern, a struct pattern, a tuple pattern, a
+literal (including negative numbers), `_`, or a name:
+
+```
+struct Point { x: Int, y: Int }
+enum Shape { Circle(Int), Rect(Point, Int), Empty }
+enum Pair { One(Int), Two(Int, Int) }
+enum Opt { Some(Pair), Nothing }
+
+fn area(s: Shape) {
+    return match s {
+        Shape::Rect(Point(x, y), 0) => x + y,        # struct pattern, literal
+        Shape::Rect(Point { x, .. }, w) => x * w,     # by field name; `..` skips the rest
+        Shape::Circle(r) => 3 * r * r,
+        Shape::Empty() => 0
+    }
+}
+
+fn total(o: Opt) {
+    return match o {
+        Opt::Some(Pair::Two(a, b)) => a + b,          # variant inside a variant
+        Opt::Some(Pair::One(a)) => a,
+        Opt::Nothing() => 0
+    }
+}
+
+fn main() {
+    print(area(Shape::Rect(Point(x: 2, y: 3), 0)))   # 5
+    print(area(Shape::Rect(Point(x: 2, y: 3), 4)))   # 8
+    print(total(Opt::Some(Pair::Two(4, 2))))          # 6
+}
+```
+
+`Name(p, q)` is a struct pattern when `Name` is a struct and no enum declares
+a variant called `Name` (qualify as `Enum::Variant(...)` to force the variant
+reading); the sub-patterns follow the struct's field declaration order.
+`Name { field, other: pattern, .. }` names fields instead: a bare `field` is
+shorthand for `field: field`, and every field must be listed unless the
+pattern ends in `..`. The same name may not be bound twice in one pattern
+(`Pair::Two(a, a)` is an error); `_` may repeat freely.
+
+**Struct-style variants.** A variant may declare named fields. It is
+*constructed* with named arguments in parentheses — the same
+`name: value` form struct construction uses, written `Enum::Variant(...)` —
+and *matched* with braces:
+
+```
+enum Ev {
+    Click { x: Int, y: Int },
+    Key { code: Int, shift: Bool },
+    Quit
+}
+
+fn describe(e: Ev) {
+    return match e {
+        Ev::Click { x, y: 0 } => "click on the axis at {x}",
+        Ev::Click { x, y } => "click {x},{y}",
+        Ev::Key { code, shift: true } => "SHIFT {code}",
+        Ev::Key { code, .. } => "key {code}",
+        Ev::Quit() => "quit"
+    }
+}
+
+fn main() {
+    print(describe(Ev::Click(y: 0, x: 5)))      # fields in any order
+    print(describe(Ev::Key(code: 66, shift: false)))
+    print(Ev::Click(x: 1, y: 2))                 # Click(1, 2)
+}
+```
+
+Named construction must give every field exactly once; positional
+`Ev::Click(1, 2)` is an error for a struct-style variant, and
+`Ev::Quit(v: 1)` is an error for a tuple-style one. At runtime a struct-style
+variant is stored positionally (declaration order), so it prints like a
+tuple-style one (`Click(1, 2)`), and `Ev::Click { x, y }` and
+`Ev::Click(x, y)` are equivalent patterns.
+
+**Guards.** An arm may carry `if condition` after its pattern; it only
+matches when the condition is true (bindings from the pattern are in scope in
+the guard), otherwise matching continues with the next arm:
+
+```
+fn classify(n: Int) {
+    return match n {
+        0 => "zero",
+        x if x < 0 => "negative",
+        x if x % 2 == 0 => "even",
+        _ => "odd"
+    }
+}
+fn main() {
+    print(classify(-3))   # negative
+    print(classify(8))    # even
+    print(classify(7))    # odd
+}
+```
+
+**Exhaustiveness.** For a scrutinee whose enum type is statically known, a
+match must provably cover every case, looking through nested patterns:
+`Opt::Some(Pair::One(a))` and `Opt::Nothing()` alone are rejected with
+`not covered: Opt::Some(Pair::Two(_, _))`. A literal sub-pattern covers only
+itself (except `true`/`false`, which together cover a `Bool`), so literals
+need a catch-all or a name arm; a *guarded* arm covers nothing, since its
+guard can fail. An arm that repeats an earlier unguarded arm's shape, or that
+follows an unguarded catch-all, is reported as unreachable (a compile error).
+This is a conservative syntactic check: it does not reason about, say, two
+guards that together happen to cover every integer, and it never flags a
+match whose scrutinee type is unknown.
 
 ### String interpolation
 
@@ -1077,9 +1190,11 @@ a failed run left stale generated files behind.
   no immediately-invoked lambda syntax (`(fn(x) {...})(5)`) either.
 - Struct methods use static dispatch only, and only work when the
   receiver's struct type is statically known (see "Methods" above).
-- Enums (see "Enums and pattern matching" above) support only tuple-style
-  payloads, no struct-style `Variant { field: Type }` payload; a pattern's
-  bindings are always plain names, no nested/sub-patterns.
+- Pattern matching (see "Nested patterns, struct-style variants and guards"):
+  coverage is checked only when the scrutinee's enum type is statically
+  known, a struct-style variant is stored positionally (so it prints like a
+  tuple-style one), and there are no or-patterns (`A | B`), range patterns,
+  or `x @ pattern` bindings.
 - Imports are flat text-inclusion by default, with per-file namespacing
   available opt-in via `import ... as alias` (see "Modules" above) — an
   unaliased import still just detects a colliding name rather than

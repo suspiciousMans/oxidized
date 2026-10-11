@@ -47,6 +47,11 @@ fn check_program(program: &mut [Stmt]) -> Result<(), String> {
     // here — after imports are spliced in, so a trait and its impls may live
     // in different files — and before the checker or transpiler see them.
     crate::traits::expand_defaults(program);
+    // Field-named enum variants and struct patterns become positional.
+    let pattern_errors = crate::patterns::resolve(program);
+    if !pattern_errors.is_empty() {
+        return Err(pattern_errors.iter().map(|e| format!("type error: {e}")).collect::<Vec<_>>().join("\n"));
+    }
     let errors = typecheck::check(program);
     if !errors.is_empty() {
         return Err(errors
@@ -301,7 +306,10 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
         Expr::Block(stmts) => qualify_stmts(stmts, alias, names),
         Expr::Match { scrutinee, arms } => {
             qualify_expr(scrutinee, alias, names);
-            for (_, body) in arms {
+            for (pat, body) in arms {
+                if let crate::ast::Pattern::Guarded(_, g) = pat {
+                    qualify_expr(g, alias, names);
+                }
                 qualify_expr(body, alias, names);
             }
         }
@@ -344,7 +352,7 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
                 }
             }
         }
-        StmtKind::EnumDef { name, variants } => {
+        StmtKind::EnumDef { name, variants, .. } => {
             qualify_name(name, alias, names);
             for (_, payload) in variants {
                 for t in payload {
