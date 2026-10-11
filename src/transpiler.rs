@@ -3488,6 +3488,7 @@ pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
     ("route_match", 2), ("query_parse", 1),
     ("cookie_parse", 1), ("sort_by_key", 2), ("time_parts", 1), ("time_format", 2), ("time_parse_iso", 1), ("sha256", 1), ("hmac_sha256", 2), ("const_time_eq", 2), ("random_hex", 1),
+    ("pbkdf2_sha256", 4), ("random_bytes_hex", 1), ("password_hash", 1), ("password_verify", 2),
     ("http_serve_pool", 3), ("with_lock", 2),
     ("assert_eq", 2), ("assert_ne", 2),
     ("db_open", 1), ("db_close", 1), ("db_exec", 3), ("db_query", 3), ("db_last_insert_id", 1),

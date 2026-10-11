@@ -1223,6 +1223,9 @@ pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
         DynamicValue::Int(i) if (0..=4096).contains(&i) => i as usize,
         _ => panic!("random_hex() expects an Int in 0..=4096"),
     };
+    if let Some(bytes) = __ox_os_random(want) {
+        return DynamicValue::Str(__ox_hex(&bytes));
+    }
     let mut out: Vec<u8> = Vec::with_capacity(want + 32);
     while out.len() < want {
         let mut seed: Vec<u8> = Vec::new();

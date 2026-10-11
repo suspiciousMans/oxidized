@@ -8,9 +8,10 @@
 // after `stdlib::STDLIB_RUNTIME`, so extension code may call anything there.
 pub fn runtime() -> String {
     let mut s = String::new();
-    // One line per extension, e.g.:
+    // One line per extension:
     s.push_str(crate::ext_sort::RUNTIME);
     s.push_str(crate::ext_time::RUNTIME);
+    s.push_str(crate::ext_crypto::RUNTIME);
     s.push('\n');
     s
 }

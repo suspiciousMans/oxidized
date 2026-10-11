@@ -3,6 +3,7 @@ pub mod ast;
 pub mod consteval;
 pub mod ext_sort;
 pub mod ext_time;
+pub mod ext_crypto;
 pub mod fmt;
 pub mod lexer;
 pub mod parser;

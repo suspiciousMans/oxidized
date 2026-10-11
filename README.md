@@ -1251,6 +1251,7 @@ fn main() {
 | `time_parts(ms)` | UTC breakdown of milliseconds since the Unix epoch as a Map: `year month day hour minute second ms weekday` (0 = Sunday) `yearday` (1-based). Works before 1970. UTC only, no time zones |
 | `time_format(ms, fmt)` | Formats `ms` (UTC): `%Y %y %m %d %e %H %M %S %3f %j %a %A %b %B %%`; an unknown `%x` is left as-is |
 | `time_parse_iso(s)` | `Ok(ms)` for `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[.fff]Z` (fraction truncated to ms), `Err(message)` for anything malformed or out of range (month 13, Feb 30, hour 24 ...). Example: `time_format(unwrap(time_parse_iso("2000-02-29T12:00:00Z")), "%a %d %b %Y")` is `Tue 29 Feb 2000` |
+| `random_hex(n)` | `2n` hex chars (n in 0..=4096) from the operating system CSPRNG (`BCryptGenRandom`) on Windows; if that is unavailable it falls back to OS-seeded randomness hashed with SHA-256, a clock and a counter (fine for session ids, weaker for key material) |
 
 Deliberate limits:
 
