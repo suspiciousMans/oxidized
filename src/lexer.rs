@@ -63,6 +63,7 @@ pub enum Token {
     AmpAmp,    // &&
     PipePipe,  // ||
     Bang,      // !
+    Question,  // ?  (postfix error propagation)
     Dot,       // .
     DotDot,    // ..
     ColonColon, // ::
@@ -200,6 +201,7 @@ fn next_token(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         '[' => { *pos += 1; Ok(Token::LBracket) }
         ']' => { *pos += 1; Ok(Token::RBracket) }
         ';' => { *pos += 1; Ok(Token::Semicolon) }
+        '?' => { *pos += 1; Ok(Token::Question) }
         _ => Err(format!(
             "unexpected character '{}' at position {}",
             c,

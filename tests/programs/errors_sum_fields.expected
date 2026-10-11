@@ -1,0 +1,10 @@
+sum: ok 46
+bad: err cannot parse "two" as an Int
+avg: ok 35
+div0: err division by zero
+digit: ok 1
+range: err index 9 out of bounds (len 5)
+26
+mapped: err wrapped: cannot parse "q" as an Int
+opt: err nothing here
+giving up
