@@ -61,12 +61,7 @@ impl Drop for Server {
     }
 }
 
-fn start(src: &str) -> Server {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+fn start(src: &str, port: u16) -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_oxidized"))
         .arg("run")
         .arg(write_ox(src))
@@ -141,7 +136,7 @@ fn main() {{
         port = port
     );
 
-    let srv = start(&src);
+    let srv = start(&src, port);
     let r = raw(srv.port, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(r.contains("200 OK"), "got: {r}");
     assert!(r.contains("world"), "got: {r}");
@@ -173,7 +168,7 @@ fn main() {{
         port = port
     );
 
-    let srv = start(&src);
+    let srv = start(&src, port);
     let r = raw(srv.port, b"GET /test HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(r.contains("200 OK"), "got: {r}");
     assert!(r.contains("ok"), "got: {r}");
@@ -207,6 +202,7 @@ fn typed_request_field_access() {
     let src = format!(
         r#"
 fn handle(req: Request) -> Response {{
+    if req.path == "/quit" {{ exit(0) }}
     let reply = "m=" + req.method + ",p=" + req.path
     return Response(status: 200, body: reply, headers: {{}})
 }}
@@ -217,9 +213,40 @@ fn main() {{
         port = port
     );
 
-    let srv = start(&src);
+    let srv = start(&src, port);
     let r = raw(srv.port, b"POST /test HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
     assert!(r.contains("200 OK"), "got: {r}");
     assert!(r.contains("m=POST"), "got: {r}");
     assert!(r.contains("p=/test"), "got: {r}");
+}
+
+#[test]
+fn dot_access_on_a_plain_map_reads_the_key() {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox("fn main() {
+    let m = {\"a\": 1, \"b\": \"two\"}
+    print(m.a)
+    print(m.b)
+}
+"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("
+", "
+").trim_end(), "1
+two");
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox("fn main() {
+    let m = {\"a\": 1}
+    print(m.zzz)
+}
+"))
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no key `zzz` in map"));
 }

@@ -90,6 +90,10 @@ pub fn __ox_fld<'a>(v: &'a DynamicValue, name: &str) -> &'a DynamicValue {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
             .unwrap_or_else(|| panic!("no field `{}` on struct `{}`", name, struct_name)),
+        // `m.key` on a Map reads `m["key"]` (how http_serve delivers a `Request`).
+        DynamicValue::Map(m) => m
+            .get(&DynamicValue::Str(name.to_string()))
+            .unwrap_or_else(|| panic!("no key `{}` in map", name)),
         other => panic!("type error: cannot access field `{}` on {:?}", name, other),
     }
 }
@@ -848,6 +852,10 @@ impl DynamicValue {
                 .find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| panic!("no field `{}` on struct `{}`", name, struct_name)),
+            DynamicValue::Map(m) => m
+                .get(&DynamicValue::Str(name.to_string()))
+                .cloned()
+                .unwrap_or_else(|| panic!("no key `{}` in map", name)),
             other => panic!("type error: cannot access field `{}` on {:?}", name, other),
         }
     }

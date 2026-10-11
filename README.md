@@ -1216,6 +1216,7 @@ Deliberate limits:
   handler on the calling thread, one request at a time, because values are `Rc`-based. A handler
   panic becomes a 500 and the server keeps going. Localhost only, no TLS, no keep-alive; `exit(n)`
   in a handler stops the server. Unavailable under `--wasm`.
+- Typed handlers: `fn handle(req: Request) -> Response` is checked at `oxidized check` time (`req.metod` is a located error). `Request` is `{method, path, query, headers, body}` and `Response` is `Response(status: Int, body: String, headers: Map)`; both are built in, and a struct you declare with the same name wins. At runtime the request is still a Map, so `req.path` and `req["path"]` both work: `m.key` on any Map reads `m["key"]` (a missing key panics with `no key`). Untyped handlers that index the Map keep working unchanged.
 - `http_serve` answers `400` malformed, `408` stalled (10 s idle read, 15 s for headers, 60 s for a body), `413` body over 16 MiB, `431` headers over 64 KiB, `503` over 256 connections. A response header whose value is a List of Strings is sent once per element (`"Set-Cookie": ["a=1", "b=2"]`).
 - `write_file` is atomic: it writes a temp file beside the target, flushes it, then renames it over
   the target, so a crash leaves the old contents rather than a truncated file.
