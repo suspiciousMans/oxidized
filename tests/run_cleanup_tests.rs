@@ -1,216 +1,108 @@
-/// Tests for the run cleanup on Windows job objects.
-/// Tests that killing the wrapper also kills the child process.
+// oxidized/tests/run_cleanup_tests.rs — `oxidized run` must not leave the program it
+// started running when the wrapper is killed, and must keep forwarding exit codes,
+// arguments and output. Real binary, real sockets, real processes.
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-#[test]
-fn test_run_cleanup_wrapper_kill() {
-    use std::path::Path;
-    use std::process::Command;
-    use std::thread;
-    use std::time::{Duration, Instant};
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    // Create a temporary HTTP server program.
-    let scratch_dir = std::env::temp_dir().join("ox_run_cleanup_tests");
-    std::fs::create_dir_all(&scratch_dir).ok();
-    
-    let ox_file = scratch_dir.join("http_server.ox");
-    let rust_code = r#"
-fn main() {
-    let port = args()[1] as Int;
-    match http_serve(port, handle) {
-        Result::Ok(_) => {},
-        Result::Err(e) => {
-            print("Server failed: {e}");
-            exit(1);
-        }
-    }
+fn write_ox(src: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join("ox_run_cleanup_tests");
+    fs::create_dir_all(&d).unwrap();
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let p = d.join(format!("{}_{n}_prog.ox", std::process::id()));
+    fs::write(&p, src).unwrap();
+    p
 }
 
-fn handle(req) {
-    if req["path"] == "/quit" {
-        exit(0);
-    }
-    return {
-        "status": 200,
-        "body": "ok"
-    };
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
-"#;
-    std::fs::write(&ox_file, rust_code).expect("Failed to write test .ox file");
 
-    // Find a random port in the 53000-53999 range
-    let port = 53000 + (std::process::id() % 1000);
+fn accepts(port: u16) -> bool {
+    TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(300)).is_ok()
+}
 
-    // Spawn: `oxidized run http_server.ox <port>`
-    let oxidized_exe = Path::new("target/release/oxidized.exe");
-    if !oxidized_exe.exists() {
-        eprintln!("Skipping test: oxidized.exe not found at {:?}", oxidized_exe);
-        return;
-    }
-
-    let mut child_proc = Command::new(oxidized_exe)
-        .arg("run")
-        .arg(&ox_file)
-        .arg(port.to_string())
-        .spawn()
-        .expect("Failed to spawn oxidized run");
-
-    let wrapper_pid = child_proc.id();
-
-    // Wait briefly for the server to start
-    thread::sleep(Duration::from_millis(500));
-
-    // Check that the port is accepting connections
-    let port_active_before = is_port_open(port);
-    println!("Port {} active before kill: {}", port, port_active_before);
-
-    // Kill the wrapper process
-    Command::new("taskkill")
-        .arg("/F")
-        .arg("/PID")
-        .arg(wrapper_pid.to_string())
-        .output()
-        .expect("Failed to run taskkill");
-
-    // Wait for the process to die
-    let _ = child_proc.wait();
-
-    // Give the OS a moment to clean up
-    thread::sleep(Duration::from_millis(500));
-
-    // Now check: port should NOT be accepting within 10 seconds
-    let start = Instant::now();
-    let mut port_still_open = is_port_open(port);
-    while port_still_open && start.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(100));
-        port_still_open = is_port_open(port);
-    }
-
-    println!("Port {} still open after kill: {}", port, port_still_open);
-    assert!(!port_still_open, "Port should be closed after wrapper is killed");
-
-    // Also check that no leftover _ox_bin_* process exists for this program
-    let output = Command::new("tasklist")
-        .output()
-        .expect("Failed to run tasklist");
-    let tasklist = String::from_utf8_lossy(&output.stdout);
-    let has_leftover = tasklist.contains("_ox_bin_http_server");
-    println!("Leftover _ox_bin_* process: {}", has_leftover);
-    assert!(!has_leftover, "No leftover binary process should exist");
+fn http_get(port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _ = write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
 }
 
 #[test]
-fn test_run_exit_code_propagation() {
-    use std::path::Path;
-    use std::process::Command;
-
-    let scratch_dir = std::env::temp_dir().join("ox_run_cleanup_tests");
-    std::fs::create_dir_all(&scratch_dir).ok();
-
-    let ox_file = scratch_dir.join("exit_code.ox");
-    let rust_code = r#"
-fn main() {
-    exit(7)
-}
-"#;
-    std::fs::write(&ox_file, rust_code).expect("Failed to write test .ox file");
-
-    let oxidized_exe = Path::new("target/release/oxidized.exe");
-    if !oxidized_exe.exists() {
-        eprintln!("Skipping test: oxidized.exe not found at {:?}", oxidized_exe);
-        return;
-    }
-
-    let output = Command::new(oxidized_exe)
-        .arg("run")
-        .arg(&ox_file)
-        .output()
-        .expect("Failed to spawn oxidized run");
-
-    let exit_code = output.status.code().unwrap_or(-1);
-    println!("Exit code: {}", exit_code);
-    assert_eq!(exit_code, 7, "Child's exit code (7) should propagate");
-}
-
-#[test]
-fn test_run_program_arguments() {
-    use std::path::Path;
-    use std::process::Command;
-
-    let scratch_dir = std::env::temp_dir().join("ox_run_cleanup_tests");
-    std::fs::create_dir_all(&scratch_dir).ok();
-
-    let ox_file = scratch_dir.join("args.ox");
-    let rust_code = r#"
-fn main() {
-    let a = args()
-    print(len(a))
-}
-"#;
-    std::fs::write(&ox_file, rust_code).expect("Failed to write test .ox file");
-
-    let oxidized_exe = Path::new("target/release/oxidized.exe");
-    if !oxidized_exe.exists() {
-        eprintln!("Skipping test: oxidized.exe not found at {:?}", oxidized_exe);
-        return;
-    }
-
-    let output = Command::new(oxidized_exe)
-        .arg("run")
-        .arg(&ox_file)
-        .arg("arg1")
-        .arg("arg2")
-        .output()
-        .expect("Failed to spawn oxidized run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    println!("Stdout: {}", stdout);
-    // args() returns [program_name, "arg1", "arg2"], so length should be 3
-    assert!(
-        stdout.contains("3"),
-        "Program should receive arguments; expected args length 3"
+fn killing_the_wrapper_also_stops_the_server_it_started() {
+    let port = free_port();
+    let src = format!(
+        "fn handle(req) {{\n    if req[\"path\"] == \"/quit\" {{\n        exit(0)\n    }}\n    return \"alive\"\n}}\nfn main() {{\n    unwrap(http_serve({port}, handle))\n}}\n"
     );
+    let mut wrapper = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox(&src))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // The server must really be up first: this is what makes the test meaningful.
+    let started = Instant::now();
+    while !accepts(port) {
+        assert!(started.elapsed() < Duration::from_secs(120), "the server never started");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let reply = http_get(port, "/");
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.ends_with("alive"), "server not serving: {reply}");
+
+    // Hard-kill ONLY the wrapper (no /T: the child must die because of the Job Object, not the kill).
+    let out = Command::new("taskkill").args(["/F", "/PID", &wrapper.id().to_string()]).output().unwrap();
+    assert!(out.status.success(), "taskkill failed: {}", String::from_utf8_lossy(&out.stdout));
+    let _ = wrapper.wait();
+
+    let t = Instant::now();
+    while accepts(port) {
+        if t.elapsed() > Duration::from_secs(10) {
+            let _ = http_get(port, "/quit"); // do not leak the orphan out of the test
+            panic!("the server was still accepting connections 10 s after its wrapper was killed (orphaned)");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
-fn test_run_stdout_streaming() {
-    use std::path::Path;
-    use std::process::Command;
-
-    let scratch_dir = std::env::temp_dir().join("ox_run_cleanup_tests");
-    std::fs::create_dir_all(&scratch_dir).ok();
-
-    let ox_file = scratch_dir.join("streaming.ox");
-    let rust_code = r#"
-fn main() {
-    print("line1")
-    print("line2")
-    print("line3")
-}
-"#;
-    std::fs::write(&ox_file, rust_code).expect("Failed to write test .ox file");
-
-    let oxidized_exe = Path::new("target/release/oxidized.exe");
-    if !oxidized_exe.exists() {
-        eprintln!("Skipping test: oxidized.exe not found at {:?}", oxidized_exe);
-        return;
-    }
-
-    let output = Command::new(oxidized_exe)
+fn the_exit_code_of_the_program_is_the_exit_code_of_run() {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized"))
         .arg("run")
-        .arg(&ox_file)
+        .arg(write_ox("fn main() {\n    exit(7)\n}\n"))
         .output()
-        .expect("Failed to spawn oxidized run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    println!("Stdout:\n{}", stdout);
-    assert!(stdout.contains("line1"), "Should contain 'line1'");
-    assert!(stdout.contains("line2"), "Should contain 'line2'");
-    assert!(stdout.contains("line3"), "Should contain 'line3'");
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-fn is_port_open(port: u32) -> bool {
-    match std::net::TcpStream::connect(format!("127.0.0.1:{}", port)) {
-        Ok(_) => true,
-        Err(_) => false,
-    }
+#[test]
+fn program_arguments_still_reach_args() {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox("fn main() {\n    print(args()[1])\n    print(args()[2])\n    print(len(args()))\n}\n"))
+        .args(["hello", "world"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end(), "hello\nworld\n3");
+}
+
+#[test]
+fn output_is_still_streamed_and_a_failing_program_still_fails() {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized"))
+        .arg("run")
+        .arg(write_ox("fn main() {\n    print(\"line one\")\n    print(unwrap(parse_int(\"zz\")))\n}\n"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a panicking program must make `run` fail");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("line one"));
 }

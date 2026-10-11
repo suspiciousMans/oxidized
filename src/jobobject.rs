@@ -3,9 +3,10 @@
 
 #[cfg(windows)]
 pub mod imp {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use std::ptr;
-    use std::ffi::c_void;
 
     // Windows kernel32 FFI declarations (no external crates)
     #[link(name = "kernel32")]
@@ -19,6 +20,21 @@ pub mod imp {
         ) -> i32;
         pub fn AssignProcessToJobObject(hJob: *mut c_void, hProcess: *mut c_void) -> i32;
         pub fn CloseHandle(hObject: *mut c_void) -> i32;
+        pub fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    // Ctrl+C / Ctrl+Break go to the wrapper AND the child (same console). Without a handler the
+    // wrapper would die first and the job object would kill the child mid-shutdown. Returning 1
+    // (handled) keeps the wrapper alive until the child has exited; the child keeps default handling
+    // (a handler, unlike SetConsoleCtrlHandler(NULL, TRUE), is not inherited).
+    unsafe extern "system" fn ctrl_handler(_kind: u32) -> i32 {
+        1
+    }
+
+    pub fn install_ctrl_handler() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
     }
 
     // Constants
@@ -88,7 +104,7 @@ pub mod imp {
                     return None;
                 }
 
-                let child_handle = child.id() as *mut c_void;
+                let child_handle = child.as_raw_handle() as *mut c_void;
                 let ret = AssignProcessToJobObject(job_handle, child_handle);
 
                 if ret == 0 {
@@ -126,6 +142,8 @@ pub mod imp {
             Some(JobObject)
         }
     }
+
+    pub fn install_ctrl_handler() {}
 }
 
-pub use imp::JobObject;
+pub use imp::{install_ctrl_handler, JobObject};

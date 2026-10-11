@@ -491,6 +491,7 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
 /// wrapper process dies for any reason. If job creation fails, falls back
 /// silently to normal behavior.
 pub fn run_streaming(bin_path: &Path) -> io::Result<ExitStatus> {
+    crate::jobobject::install_ctrl_handler();
     let mut child = Command::new(bin_path).args(program_args()).spawn()?;
     
     // Attempt to place the child in a job object on Windows.
