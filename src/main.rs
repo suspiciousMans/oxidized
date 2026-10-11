@@ -17,6 +17,7 @@ fn main() {
         "build" => cmd_build(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "check" => cmd_check(&args[2..]),
+        "fmt" => cmd_fmt(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
     }
@@ -28,6 +29,7 @@ fn print_usage() {
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
     eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
     eprintln!("  oxidized check <file.ox>                    typecheck only");
+    eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
     eprintln!();
     eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
     eprintln!("             instead of Rust source; with `run`: compile to WASM and");
@@ -202,5 +204,43 @@ fn cmd_check(args: &[String]) {
             report_error(&e, input, stdin_source.as_deref());
             process::exit(1);
         }
+    }
+}
+
+/// `oxidized fmt`: prints formatted source (default), rewrites files (`--write`/`-w`),
+/// or exits 1 if any file is not already formatted (`--check`).
+fn cmd_fmt(args: &[String]) {
+    let check = args.iter().any(|a| a == "--check");
+    let write = args.iter().any(|a| a == "--write" || a == "-w");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--") && *a != "-w").collect();
+    if files.is_empty() || (check && write) {
+        print_usage();
+        process::exit(1);
+    }
+    let mut unformatted = false;
+    for input in files {
+        let source = read_source(input);
+        let formatted = oxidized::fmt::format_source(&source).unwrap_or_else(|e| {
+            report_error(&e, input, Some(&source));
+            process::exit(2);
+        });
+        if check {
+            if formatted != source {
+                eprintln!(" oxidized: {} is not formatted", input);
+                unformatted = true;
+            }
+        } else if write && input != "-" {
+            if formatted != source {
+                fs::write(input, &formatted).unwrap_or_else(|e| {
+                    eprintln!(" oxidized: cannot write '{}': {}", input, e);
+                    process::exit(1);
+                });
+            }
+        } else {
+            io::stdout().write_all(formatted.as_bytes()).expect("writing stdout");
+        }
+    }
+    if unformatted {
+        process::exit(1);
     }
 }
