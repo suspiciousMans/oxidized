@@ -13,19 +13,19 @@ mod __ox_bcrypt {
     }
 
     pub type NTSTATUS = i32;
-    pub type BCRYPT_ALG_HANDLE = *mut c_void;
+    pub type BcryptAlgHandle = *mut c_void;
 
     type BCryptOpenAlgorithmProviderFn = unsafe extern "system" fn(
-        *mut BCRYPT_ALG_HANDLE,
+        *mut BcryptAlgHandle,
         *const u16,
         *const u16,
         c_uint,
     ) -> NTSTATUS;
 
-    type BCryptCloseAlgorithmHandleFn = unsafe extern "system" fn(BCRYPT_ALG_HANDLE, c_uint) -> NTSTATUS;
+    type BCryptCloseAlgorithmHandleFn = unsafe extern "system" fn(BcryptAlgHandle, c_uint) -> NTSTATUS;
 
     type BCryptDeriveKeyPBKDF2Fn = unsafe extern "system" fn(
-        BCRYPT_ALG_HANDLE,
+        BcryptAlgHandle,
         *const u8,
         c_uint,
         *const u8,
@@ -37,7 +37,7 @@ mod __ox_bcrypt {
     ) -> NTSTATUS;
 
     type BCryptGenRandomFn = unsafe extern "system" fn(
-        BCRYPT_ALG_HANDLE,
+        BcryptAlgHandle,
         *mut u8,
         c_uint,
         c_uint,
@@ -194,7 +194,7 @@ pub fn __ox_pbkdf2_sha256(
         };
 
         unsafe {
-            let mut alg_handle: __ox_bcrypt::BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
             let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
             let status = (api.open)(
@@ -307,7 +307,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
         let bytes = 32u32;
 
         unsafe {
-            let mut alg_handle: __ox_bcrypt::BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
             let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
             let status = (api.open)(
@@ -397,7 +397,7 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
         };
 
         unsafe {
-            let mut alg_handle: __ox_bcrypt::BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
             let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
             let status = (api.open)(

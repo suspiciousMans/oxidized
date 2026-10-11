@@ -1063,10 +1063,9 @@ const BUILTIN_ARITY: &[(&str, usize)] = &[
     ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1),
     ("unwrap", 1), ("unwrap_or", 2), ("unwrap_err", 1), ("try_index", 2), ("try_slice", 3), ("try_ord", 1),
     ("try_chr", 1), ("checked_add", 2), ("checked_sub", 2), ("checked_mul", 2), ("map_err", 2),
-    ("ok_or", 2), ("unwrap_or_else", 2), ("sort", 1), ("sort_by", 2), ("sort_by_key", 2), ("reverse", 1), ("sum", 1),
+    ("ok_or", 2), ("unwrap_or_else", 2), ("sort", 1), ("sort_by", 2), ("reverse", 1), ("sum", 1),
     ("chars", 1), ("ord", 1), ("chr", 1), ("index_of", 2), ("bit_and", 2), ("bit_or", 2),
     ("bit_xor", 2), ("bit_not", 1), ("shl", 2), ("shr", 2),
-    ("time_parts", 1), ("time_format", 2), ("time_parse_iso", 1),
 ];
 
 /// The collection builtins that generalize to a user struct's own
