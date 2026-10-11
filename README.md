@@ -973,6 +973,10 @@ fn main() {
 }
 ```
 
+Maps can also be written as literals: `{"a": 1, "b": {"c": 2}}`, with `{}` for
+an empty map. Keys and values are ordinary expressions and a trailing comma is
+allowed. A literal is shorthand for the `map_new()`/`map_set` chain below.
+
 `map_new()` makes an empty map; `map_set(m, key, val)`, like `push`, is
 functional — it returns a *new* map rather than mutating `m` in place
 (`m = map_set(m, key, val)` to grow one in place, matching the
