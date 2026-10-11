@@ -955,6 +955,33 @@ Float literals can use scientific notation (`1e20`, `2.5e-3`, `1E+6`).
 Integer overflow and division by zero both panic rather than wrapping or
 returning a sentinel.
 
+## Formatter and editor support
+
+### `oxidized fmt`
+
+```
+oxidized fmt file.ox            # print formatted source to stdout
+oxidized fmt --write file.ox    # rewrite in place (-w)
+oxidized fmt --check file.ox    # exit 1 if not already formatted
+oxidized fmt -                  # read stdin, write stdout
+```
+
+The formatter is a token-stream layout normalizer, not an AST printer: the lexer
+discards comments, so printing from the AST would lose `#` / `//` comments. It keeps
+every token (strings and numbers byte for byte) and your line breaks, collapses blank-line
+runs to one, re-indents (4 spaces per open `{ ( [`), normalizes spacing, and ends the file
+with a single newline. Before returning, the output is re-lexed and must yield the
+identical token stream; otherwise formatting is refused. Programs that do not parse are
+reported (exit 2), never reformatted. It is idempotent, and tests
+(`tests/tooling_tests.rs`) check on every file in `examples/` and `tests/programs/` that
+`fmt(fmt(x)) == fmt(x)` and that the formatted program prints byte-identical output.
+Limit: it does not re-wrap long lines or move line breaks.
+
+### VS Code
+
+The extension (syntax highlighting, snippets, `Format Document` via `oxidized fmt -`;
+setting `oxidized.path`) lives in the separate `oxidized-vscode` package.
+
 ## Examples
 
 See [`examples/`](examples/): `fizzbuzz.ox`, `structs.ox`, `higher_order.ox`,
