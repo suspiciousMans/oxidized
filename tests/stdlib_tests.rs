@@ -447,6 +447,7 @@ fn builtin_arity_is_checked_for_every_new_builtin() {
         ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
         ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
         ("route_match", 2), ("query_parse", 1),
+        ("sort_by_key", 2), ("time_parts", 1), ("time_format", 2), ("time_parse_iso", 1),
         ("cookie_parse", 1), ("sha256", 1), ("hmac_sha256", 2), ("const_time_eq", 2), ("random_hex", 1),
         ("http_serve_pool", 3), ("with_lock", 2),
         ("assert_eq", 2), ("assert_ne", 2),
