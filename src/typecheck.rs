@@ -1039,6 +1039,7 @@ const BUILTIN_FNS: &[&str] = &[
     "cookie_parse", "sha256", "hmac_sha256", "const_time_eq", "random_hex",
     "http_serve_pool", "with_lock",
     "assert_eq", "assert_ne",
+    "db_open", "db_close", "db_exec", "db_query", "db_last_insert_id",
 ];
 
 /// Fixed argument counts of the runtime-library builtins (`print` and
