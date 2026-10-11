@@ -215,8 +215,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
+    /// An identifier optionally qualified by an import alias: `Name` or
+    /// `alias::Name`, returned joined as `"alias::Name"` (the form
+    /// `pipeline::qualify_stmts` gives the aliased file's own declarations).
+    fn parse_qualified_name(&mut self, what: &str) -> Result<String, String> {
         let err_idx = self.pos.saturating_sub(1);
+        let mut name = match self.bump() {
+            Token::Ident(name) => name.clone(),
+            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
+        };
+        if self.peek() == Some(&Token::ColonColon) {
+            self.bump();
+            let err_idx = self.pos.saturating_sub(1);
+            match self.bump() {
+                Token::Ident(member) => {
+                    name.push_str("::");
+                    name.push_str(member);
+                }
+                other => return Err(format!("expected a name after `{name}::`, found {:?}{}", other, self.loc_at(err_idx))),
+            }
+        }
+        Ok(name)
+    }
+
+    fn parse_type_ann(&mut self, what: &str) -> Result<TypeAnn, String> {
         if self.peek() == Some(&Token::LParen) {
             self.bump();
             let mut items = Vec::new();
@@ -234,10 +256,7 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             return Ok(TypeAnn::Tuple(items));
         }
-        let name = match self.bump() {
-            Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected {what}, found {:?}{}", other, self.loc_at(err_idx))),
-        };
+        let name = self.parse_qualified_name(what)?;
         // `Box` is only ever a type constructor, never a type of its own —
         // `<`/`>` can't start anything else in a type position, so one token
         // of lookahead is unambiguous here.
@@ -423,11 +442,8 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(&Token::Colon) {
                 self.bump();
                 loop {
-                    let err_idx = self.pos.saturating_sub(1);
-                    match self.bump() {
-                        Token::Ident(t) => bounds.push((name.clone(), t.clone())),
-                        other => return Err(format!("expected a trait name after `{name}:`, found {:?}{}", other, self.loc_at(err_idx))),
-                    }
+                    let trait_name = self.parse_qualified_name(&format!("a trait name after `{name}:`"))?;
+                    bounds.push((name.clone(), trait_name));
                     if self.peek() == Some(&Token::Plus) {
                         self.bump();
                     } else {
@@ -558,6 +574,9 @@ impl<'a> Parser<'a> {
     fn parse_if_expr(&mut self) -> Result<Expr, String> {
         let cond = self.parse_expr()?;
         let mut then_stmts = self.parse_block()?;
+        if then_stmts.is_empty() {
+            return Err(format!("an `if` used as a value needs a value in its `then` block, but it is empty{}", self.loc()));
+        }
         tail_if_to_value(&mut then_stmts);
         if self.peek() != Some(&Token::Else) {
             return Err(format!("an `if` used as a value needs an `else` branch{}", self.loc()));
@@ -568,6 +587,9 @@ impl<'a> Parser<'a> {
             self.parse_if_expr()?
         } else {
             let mut stmts = self.parse_block()?;
+            if stmts.is_empty() {
+                return Err(format!("an `if` used as a value needs a value in its `else` block, but it is empty{}", self.loc()));
+            }
             tail_if_to_value(&mut stmts);
             branch_body(stmts)
         };
@@ -601,14 +623,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected struct name after `struct`, found {:?}{}", other, self.loc_at(err_idx))),
         };
-        let err_idx = self.pos;
         let (type_params, bounds) = self.parse_optional_type_params()?;
-        if !bounds.is_empty() {
-            return Err(format!(
-                "a struct's type parameters can't have trait bounds (`{}: {}` on `{name}`) — bound the functions that use the struct instead{}",
-                bounds[0].0, bounds[0].1, self.loc_at(err_idx)
-            ));
-        }
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         if self.peek() != Some(&Token::RBrace) {
@@ -637,7 +652,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::StructDef(crate::ast::StructDef { name, type_params, fields }))
+        Ok(StmtKind::StructDef(crate::ast::StructDef { name, type_params, bounds, fields }))
     }
 
     fn parse_enum_def(&mut self) -> Result<StmtKind, String> {
@@ -699,25 +714,24 @@ impl<'a> Parser<'a> {
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
         self.bump(); // consume `impl`
-        let err_idx = self.pos.saturating_sub(1);
-        let first_name = match self.bump() {
-            Token::Ident(name) => name.clone(),
-            other => return Err(format!("expected struct or trait name after `impl`, found {:?}{}", other, self.loc_at(err_idx))),
-        };
+        let first_name = self.parse_qualified_name("struct or trait name after `impl`")?;
         // One token of lookahead separates `impl Trait for Struct { ... }`
         // from a plain inherent `impl Struct { ... }`; `for` can't start
         // anything else in this grammar position.
         if self.peek() == Some(&Token::For) {
             self.bump(); // consume `for`
-            let err_idx = self.pos.saturating_sub(1);
-            let struct_name = match self.bump() {
-                Token::Ident(name) => name.clone(),
-                other => return Err(format!("expected struct name after `for`, found {:?}{}", other, self.loc_at(err_idx))),
-            };
-            let methods = self.parse_method_block()?;
+            let struct_name = self.parse_qualified_name("struct name after `for`")?;
+            let generics = self.parse_optional_type_params()?;
+            let mut methods = self.parse_method_block()?;
+            merge_impl_generics(&mut methods, generics);
             Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
         } else {
-            let methods = self.parse_method_block()?;
+            // `impl Wrapper<T> { ... }`: the impl's type parameters are in
+            // scope in every method, so they are folded into each method's
+            // own `type_params`/`bounds` (no separate AST slot needed).
+            let generics = self.parse_optional_type_params()?;
+            let mut methods = self.parse_method_block()?;
+            merge_impl_generics(&mut methods, generics);
             Ok(StmtKind::ImplBlock { struct_name: first_name, methods })
         }
     }
@@ -1628,6 +1642,12 @@ impl<'a> Parser<'a> {
                 let first = self.parse_expr()?;
                 if self.peek() != Some(&Token::Comma) {
                     self.expect(Token::RParen)?;
+                    // `(fn(x) { ... })(5)` — an immediately-invoked lambda.
+                    if matches!(first, Expr::Lambda { .. }) && self.peek() == Some(&Token::LParen) {
+                        self.bump();
+                        let args = self.parse_call_args()?;
+                        return Ok(Expr::Call { callee: Box::new(first), args });
+                    }
                     return Ok(first);
                 }
                 // `(a, b, ...)` — a tuple. A trailing comma is allowed, and
@@ -1663,6 +1683,27 @@ impl<'a> Parser<'a> {
                 Ok(Expr::List(items))
             }
             other => Err(format!("unexpected token {:?} in expression{}", other, self.loc_at(err_idx))),
+        }
+    }
+}
+
+/// Adds an `impl Name<T: Bound, ...>` header's type parameters and bounds to
+/// each of its methods (skipping names a method already declares itself).
+fn merge_impl_generics(methods: &mut [crate::ast::FunctionDef], generics: (Vec<String>, Vec<(String, String)>)) {
+    let (type_params, bounds) = generics;
+    if type_params.is_empty() {
+        return;
+    }
+    for fd in methods {
+        for tp in &type_params {
+            if !fd.type_params.contains(tp) {
+                fd.type_params.push(tp.clone());
+            }
+        }
+        for b in &bounds {
+            if !fd.bounds.contains(b) {
+                fd.bounds.push(b.clone());
+            }
         }
     }
 }

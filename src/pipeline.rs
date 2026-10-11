@@ -247,6 +247,7 @@ fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
 
 fn qualify_fn(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
     qualify_name(&mut fd.name, alias, names);
+    qualify_bounds(fd, alias, names);
     for (_, ty) in &mut fd.params {
         if let Some(t) = ty {
             qualify_type_ann(t, alias, names);
@@ -256,6 +257,14 @@ fn qualify_fn(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
         qualify_type_ann(t, alias, names);
     }
     qualify_stmts(&mut fd.body, alias, names);
+}
+
+/// A bound's trait (`fn f<T: Shape>`) lives in the same namespace as the
+/// declarations, so it follows them into the alias.
+fn qualify_bounds(fd: &mut FunctionDef, alias: &str, names: &HashSet<String>) {
+    for (_, trait_name) in &mut fd.bounds {
+        qualify_name(trait_name, alias, names);
+    }
 }
 
 fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
@@ -346,6 +355,9 @@ fn qualify_stmt(stmt: &mut Stmt, alias: &str, names: &HashSet<String>) {
         StmtKind::Break | StmtKind::Continue => {}
         StmtKind::StructDef(sd) => {
             qualify_name(&mut sd.name, alias, names);
+            for (_, trait_name) in &mut sd.bounds {
+                qualify_name(trait_name, alias, names);
+            }
             for (_, ty) in &mut sd.fields {
                 if let Some(t) = ty {
                     qualify_type_ann(t, alias, names);

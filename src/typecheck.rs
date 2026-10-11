@@ -375,6 +375,11 @@ fn check_struct_types(stmts: &[Stmt], scope: &Scope, errors: &mut Vec<Diagnostic
         .collect();
 
     for (sd, span) in &defs {
+        for (tp, tr) in &sd.bounds {
+            if !scope.traits.contains_key(tr) {
+                push_diag(errors, *span, format!("`{tp}: {tr}` on struct `{}` names an undefined trait `{tr}`", sd.name));
+            }
+        }
         for (fname, fty) in &sd.fields {
             let Some(fty) = fty else { continue };
             // One of the struct's own type params is a legal field type —
@@ -669,6 +674,21 @@ fn register_generic_funcs(
                 let param_types: Vec<Option<String>> =
                     fd.params.iter().map(|(_, ty)| raw_type_name(ty)).collect();
                 generic_funcs.insert(fd.name.clone(), (fd.type_params.clone(), param_types, fd.bounds.clone()));
+            }
+        }
+        // A bounded struct's construction and a generic method's call are
+        // checked like a generic function call; they live in the same table
+        // under keys no identifier can spell (`struct Name`, `Struct.method`).
+        if let StmtKind::StructDef(sd) = &stmt.kind
+            && !sd.bounds.is_empty()
+        {
+            let field_types: Vec<Option<String>> = sd.fields.iter().map(|(_, ty)| raw_type_name(ty)).collect();
+            generic_funcs.insert(format!("struct {}", sd.name), (sd.type_params.clone(), field_types, sd.bounds.clone()));
+        }
+        if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
+            for fd in methods.iter().filter(|fd| !fd.type_params.is_empty()) {
+                let param_types: Vec<Option<String>> = fd.params.iter().map(|(_, ty)| raw_type_name(ty)).collect();
+                generic_funcs.insert(format!("{struct_name}.{}", fd.name), (fd.type_params.clone(), param_types, fd.bounds.clone()));
             }
         }
     }
@@ -1240,6 +1260,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::TraitDef { name, methods } => {
             check_trait_def(name, methods, scope, errors, span);
+            for fd in methods.iter().filter(|m| m.is_default) {
+                check_default_method(name, fd, scope, errors, span);
+            }
         }
         StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
             check_trait_impl(trait_name, struct_name, methods, scope, errors, span);
@@ -1361,6 +1384,10 @@ fn check_impl_methods(
     span: Span,
 ) {
     for fd in methods {
+        // An inherited trait default was checked once against the trait.
+        if fd.is_default {
+            continue;
+        }
         for (pname, _) in &fd.params {
             check_binding_name(pname, "a parameter name", errors, span);
         }
@@ -1371,11 +1398,12 @@ fn check_impl_methods(
             ));
         }
         check_operator_method_arity(struct_name, fd, errors, span);
-        if let Some((tp, tr)) = fd.bounds.first() {
-            push_diag(errors, span, format!(
-                "method `{struct_name}.{}` has a trait bound (`{tp}: {tr}`), which only free functions support",
-                fd.name
-            ));
+        for (tp, tr) in &fd.bounds {
+            if !scope.traits.contains_key(tr) {
+                push_diag(errors, span, format!(
+                    "`{tp}: {tr}` in `{struct_name}.{}` names an undefined trait `{tr}`", fd.name
+                ));
+            }
         }
         for (pname, pty) in &fd.params {
             if let Some(t) = pty {
@@ -1412,6 +1440,15 @@ fn check_impl_methods(
                 inner.var_struct_types.insert(pname.clone(), struct_name.to_string());
             } else if let Some(t) = pty {
                 inner.track_named_type(pname, t);
+                let traits: Vec<String> = fd
+                    .bounds
+                    .iter()
+                    .filter(|(tp, _)| tp == t.base_name())
+                    .map(|(_, tr)| tr.clone())
+                    .collect();
+                if !traits.is_empty() {
+                    inner.type_bounds.insert(pname.clone(), traits);
+                }
             }
         }
         check_duplicate_defs(&fd.body, errors);
@@ -1510,6 +1547,52 @@ fn check_trait_def(
             ));
         }
     }
+}
+
+/// A trait's default method body, checked once with a receiver that is only
+/// known to implement the trait itself (so `self.m()` must be a method the
+/// trait declares, exactly as for a `T: Trait` parameter). Impls that inherit
+/// the default carry a copy that `check_impl_methods` skips.
+fn check_default_method(
+    trait_name: &str,
+    fd: &crate::ast::FunctionDef,
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    let mut inner = Scope::new();
+    inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
+    inner.funcs = scope.funcs.clone();
+    inner.structs = scope.structs.clone();
+    inner.methods = scope.methods.clone();
+    inner.method_return_structs = scope.method_return_structs.clone();
+    inner.method_operand_types = scope.method_operand_types.clone();
+    inner.mutating_methods = scope.mutating_methods.clone();
+    inner.enums = scope.enums.clone();
+    inner.generic_funcs = scope.generic_funcs.clone();
+    inner.generic_structs = scope.generic_structs.clone();
+    inner.traits = scope.traits.clone();
+    inner.trait_impls = scope.trait_impls.clone();
+    register_fn_signatures(&fd.body, &mut inner.funcs);
+    register_struct_defs(&fd.body, &mut inner.structs);
+    register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
+    register_enum_defs(&fd.body, &mut inner.enums);
+    register_generic_funcs(&fd.body, &mut inner.generic_funcs);
+    register_generic_structs(&fd.body, &mut inner.generic_structs);
+    register_trait_defs(&fd.body, &mut inner.traits);
+    register_trait_impls(&fd.body, &mut inner.trait_impls);
+    for (pname, pty) in &fd.params {
+        inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
+        if pname == "self" {
+            inner.type_bounds.insert(pname.clone(), vec![trait_name.to_string()]);
+        } else if let Some(t) = pty {
+            inner.track_named_type(pname, t);
+        }
+    }
+    check_duplicate_defs(&fd.body, errors);
+    check_struct_types(&fd.body, &inner, errors);
+    check_return_paths(fd, errors, span);
+    check_stmts(&fd.body, &mut inner, errors);
 }
 
 /// The contract half of `impl Trait for Struct`: the trait and struct both
@@ -1936,6 +2019,17 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     push_diag(errors, span, format!("construction of undefined struct `{name}`"));
                 }
             }
+            if let Some((_, _, bounds)) = scope.generic_funcs.get(&format!("struct {name}"))
+                && let Some((_, declared_fields)) = scope.generic_structs.get(name)
+            {
+                let (raw_types, vals): (Vec<Option<String>>, Vec<&Expr>) = fields
+                    .iter()
+                    .filter_map(|(fname, fval)| {
+                        declared_fields.iter().find(|(d, _)| d == fname).map(|(_, raw)| (raw.clone(), fval))
+                    })
+                    .unzip();
+                check_bounds(name, &raw_types, bounds, &vals, scope, errors, span);
+            }
             if let Some((type_params, declared_fields)) = scope.generic_structs.get(name) {
                 let positions: Vec<(Option<String>, &Expr)> = fields
                     .iter()
@@ -1973,6 +2067,13 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                                 expected_args
                             ));
                         } else {
+                            if let Some((type_params, raw_param_types, bounds)) = scope.generic_funcs.get(&format!("{struct_name}.{method}")) {
+                                let raw = raw_param_types.get(1..).unwrap_or(&[]);
+                                let argv = args.iter().collect::<Vec<_>>();
+                                check_bounds(&format!("{struct_name}.{method}"), raw, bounds, &argv, scope, errors, span);
+                                let positions: Vec<(Option<String>, &Expr)> = raw.iter().cloned().zip(args.iter()).collect();
+                                check_generic_consistency(type_params, &positions, scope, errors, span, &format!("call to `{struct_name}.{method}`"));
+                            }
                             check_arg_types(
                                 &format!("method `{struct_name}.{method}`"),
                                 param_types.get(1..).unwrap_or(&[]),
