@@ -9,6 +9,44 @@
 pub struct Span {
     pub line: usize,
     pub col: usize,
+    /// 0 = the entry file (or unknown); otherwise a 1-based id from `register_file`.
+    /// Lets a diagnostic about an `import`ed file say which file the line is in.
+    pub file: u32,
+}
+
+thread_local! {
+    static CURRENT_FILE: std::cell::Cell<u32> = std::cell::Cell::new(0);
+    static FILE_NAMES: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// The file id the parser stamps onto every span it creates (0 = entry file).
+pub fn current_file() -> u32 {
+    CURRENT_FILE.with(|c| c.get())
+}
+
+/// Sets the file id for spans parsed from now on; returns the previous one.
+pub fn set_current_file(id: u32) -> u32 {
+    CURRENT_FILE.with(|c| c.replace(id))
+}
+
+/// Registers an imported file's path and returns its (stable, 1-based) id.
+pub fn register_file(path: &str) -> u32 {
+    FILE_NAMES.with(|n| {
+        let mut n = n.borrow_mut();
+        if let Some(i) = n.iter().position(|p| p == path) {
+            return (i + 1) as u32;
+        }
+        n.push(path.to_string());
+        n.len() as u32
+    })
+}
+
+/// The path registered for `id`, if any (None for 0 = entry file).
+pub fn file_name(id: u32) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
+    FILE_NAMES.with(|n| n.borrow().get((id - 1) as usize).cloned())
 }
 
 impl Span {

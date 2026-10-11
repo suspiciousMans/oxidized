@@ -71,7 +71,7 @@ impl<'a> Parser<'a> {
     fn span_at(&self, idx: usize) -> Span {
         match self.positions {
             Some(positions) => match positions.get(idx) {
-                Some(&(line, col)) => Span { line, col },
+                Some(&(line, col)) => Span { line, col, file: crate::ast::current_file() },
                 None => Span::default(),
             },
             None => Span::default(),
