@@ -866,16 +866,48 @@ functional — it returns a *new* map rather than mutating `m` in place
 `push`/reassign idiom). `map_get(m, key)` panics if `key` isn't present —
 check first with `map_has(m, key)`. `map_remove(m, key)` (also functional)
 and `map_keys`/`map_values` (both return a `List`) round it out. A key can
-be any value; equality between keys uses the same rules as `==` elsewhere
-(so two floats within `1e-9` of each other count as the same key). Backed
-by a plain association list rather than a real hash table — lookups are
-O(n), not O(1) — so this is fine for small maps, not a performance-minded
-dictionary.
+be an Int, Float, String, Bool, `None`, a List or tuple, a struct, or an enum
+value (see the key rules below). Backed by a hash index (see "Map internals" below): `map_get`/`map_has`/
+`map_set`/`map_remove` and `m[key]` are O(1) on average.
 
 A map also takes **index syntax**: `m[key]` reads (panicking on a missing key,
 like `map_get`), and `m[key] = v` / `m[key] += 1` write — inserting the key
 when it is new — exactly like assigning into a list element, including nested
 (`m["xs"][0] = 9`, `self.counts["a"] += 1`).
+
+#### Map internals and key rules
+
+A map is a hash index over an insertion-ordered entry table, shared
+copy-on-write like a list: passing or copying a map is O(1), and the first
+write to a shared map copies it (maps keep value semantics). Iteration
+(`map_keys`, `map_values`, printing) is in insertion order; overwriting a key
+keeps its position, and removing then re-adding a key moves it to the end.
+`m = map_set(m, k, v)` and `m = map_remove(m, k)` update in place, so a build
+loop is linear.
+
+Keys are compared by a canonical form, not by `==`:
+
+- Int, String, Bool, `None`, lists, tuples, structs (type name + every field)
+  and enum values (type + variant + payload) are equal when their contents are.
+- Float keys use **exact** equality (the `1e-9` tolerance of `==` cannot back
+  a hash), so `0.1 + 0.2` and `0.3` are different keys. A float with an
+  integral value is the same key as that Int (`m[3.0]` is `m[3]`, `-0.0` is
+  `0`). A **NaN key panics**.
+- A struct key ignores a user-defined `__eq__`; a Map or function used as a key
+  panics.
+
+```
+fn main() {
+    let m = map_new()
+    m[(1, "a")] = "tuple"
+    m[3.0] = "three"
+    m = map_set(m, "x", 1)
+    m = map_remove(m, "x")
+    m = map_set(m, "x", 2)
+    print(m[(1, "a")], m[3], len(m))   # tuple three 3
+    print(map_keys(m))                 # [(1, a), 3.0, x]
+}
+```
 
 ### Math and string builtins
 
@@ -1010,8 +1042,9 @@ a failed run left stale generated files behind.
   (`len`/`push`/`slice`) special-cased to also check for a same-named
   struct method — there's no way for a struct to opt into any other
   builtin or operator this way.
-- `Map` (see "Maps" above) is a linear association list, not a hash table —
-  fine for small maps, not for anything performance-sensitive.
+- `Map` (see "Maps" above) is hash-indexed (O(1) average operations), but keys
+  compare exactly, not with `==`'s float tolerance; NaN, Map and function keys
+  panic and a struct key ignores a custom `__eq__`.
 - Error handling (see "Error handling" above) is a built-in `Result` enum
   plus a handful of fallible stdlib functions, not a language-wide
   mechanism — every other panic point (indexing, `map_get`, a type
