@@ -1,6 +1,7 @@
 // oxidized/src/lib.rs — public API surface. Modules added in Tasks 2–7.
 pub mod ast;
 pub mod consteval;
+pub mod ext_crypto;
 pub mod fmt;
 pub mod lexer;
 pub mod parser;
