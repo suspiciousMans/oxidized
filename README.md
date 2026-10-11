@@ -1196,6 +1196,11 @@ fn main() {
 | `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` gets a Map `{method, path, query, headers, body}` and returns a String (sent as 200) or a Map `{status, body, headers}`. `Err` only if the port can't be bound |
 | `route_match(pattern, path)` | `Ok(Map)` of params or `Err("no match")`. `:name` binds one (percent-decoded) segment, a final `*` binds the rest under `"*"`; empty segments are ignored |
 | `query_parse(query)` | Map of decoded String values from `a=1&b=x%20y` (`+` is a space; no `=` gives `""`; last duplicate wins) |
+| `cookie_parse(header)` | Map of decoded cookie values from a `Cookie` header (`a=1; b=2`); pairs without `=` are skipped, first duplicate wins |
+| `sha256(s)` | 64-char lowercase hex SHA-256 of the UTF-8 bytes |
+| `hmac_sha256(key, msg)` | hex HMAC-SHA256 (RFC 2104/4231). Use it to sign cookies and tokens |
+| `const_time_eq(a, b)` | `Bool`; compares without stopping at the first difference, for MACs and tokens |
+| `random_hex(n)` | `2n` hex chars (n in 0..=4096) from OS-seeded randomness hashed with SHA-256, a clock and a counter. Good for session ids and CSRF tokens; not a vetted CSPRNG for key material |
 
 Deliberate limits:
 
@@ -1207,6 +1212,7 @@ Deliberate limits:
   handler on the calling thread, one request at a time, because values are `Rc`-based. A handler
   panic becomes a 500 and the server keeps going. Localhost only, no TLS, no keep-alive; `exit(n)`
   in a handler stops the server. Unavailable under `--wasm`.
+- `http_serve` answers `400` malformed, `408` stalled (10 s idle read, 15 s for headers, 60 s for a body), `413` body over 16 MiB, `431` headers over 64 KiB, `503` over 256 connections. A response header whose value is a List of Strings is sent once per element (`"Set-Cookie": ["a=1", "b=2"]`).
 - `write_file` is atomic: it writes a temp file beside the target, flushes it, then renames it over
   the target, so a crash leaves the old contents rather than a truncated file.
 - Under `--wasm` the file, env, time and JSON builtins work, but WASI has no

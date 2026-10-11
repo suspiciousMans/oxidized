@@ -746,10 +746,14 @@ pub fn __ox_http_get(url: DynamicValue) -> DynamicValue {
 // handed to the handler as a Map {method, path, query, headers, body}; the
 // handler returns a String (sent as 200 text/plain) or a Map
 // {status, body, headers}. Blocks while serving; returns Err only if binding fails.
-fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<(String, String)>, String)> {
+// Err(status) is the HTTP status to answer with: 400 malformed, 408 stalled
+// or timed out, 413 body too large, 431 headers too large.
+fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Result<(String, String, Vec<(String, String)>, String), i64> {
     use std::io::Read;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let started = std::time::Instant::now();
+    let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
     let head_end;
     loop {
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -757,43 +761,50 @@ fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Option<(String, S
             break;
         }
         if buf.len() > 65536 {
-            return None;
+            return Err(431);
+        }
+        // Overall budget: a client dribbling one byte at a time can't hold a thread forever.
+        if started.elapsed() > std::time::Duration::from_secs(15) {
+            return Err(408);
         }
         match stream.read(&mut chunk) {
-            Ok(0) => return None,
+            Ok(0) => return Err(400),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return None,
+            Err(e) => return Err(if timed_out(&e) { 408 } else { 400 }),
         }
     }
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let mut lines = head.split("\r\n");
-    let request_line = lines.next()?;
+    let request_line = lines.next().ok_or(400)?;
     let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let method = parts.next().ok_or(400)?.to_string();
+    let target = parts.next().ok_or(400)?.to_string();
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if let Some(i) = line.find(':') {
             headers.push((line[..i].trim().to_lowercase(), line[i + 1..].trim().to_string()));
         }
     }
-    let clen: usize = headers
-        .iter()
-        .find(|(k, _)| k.as_str() == "content-length")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
+    let clen: usize = match headers.iter().find(|(k, _)| k.as_str() == "content-length") {
+        Some((_, v)) => v.parse().map_err(|_| 400)?,
+        None => 0,
+    };
     if clen > 16 * 1024 * 1024 {
-        return None;
+        return Err(413);
     }
     let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
     while body.len() < clen {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            return Err(408);
+        }
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => return Err(400),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(if timed_out(&e) { 408 } else { 400 }),
         }
     }
     body.truncate(clen);
-    Some((method, target, headers, String::from_utf8_lossy(&body).to_string()))
+    Ok((method, target, headers, String::from_utf8_lossy(&body).to_string()))
 }
 
 fn __ox_http_build_req(method: &str, target: &str, headers: &[(String, String)], body: &str) -> DynamicValue {
@@ -831,8 +842,18 @@ fn __ox_http_reply(v: DynamicValue) -> (i64, Vec<(String, String)>, String) {
             let mut hdrs: Vec<(String, String)> = Vec::new();
             if let Some(DynamicValue::Map(hm)) = m.get(&DynamicValue::Str("headers".to_string())) {
                 for (k, v) in hm.iter() {
-                    if let (DynamicValue::Str(k), DynamicValue::Str(v)) = (k, v) {
-                        hdrs.push((k.clone(), v.clone()));
+                    if let DynamicValue::Str(k) = k {
+                        match v {
+                            DynamicValue::Str(v) => hdrs.push((k.clone(), v.clone())),
+                            DynamicValue::List(items) => {
+                                for it in items.iter() {
+                                    if let DynamicValue::Str(s) = it {
+                                        hdrs.push((k.clone(), s.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -855,7 +876,11 @@ fn __ox_http_write_response(stream: &mut std::net::TcpStream, status: i64, heade
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Unknown",
     };
     let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
@@ -922,7 +947,7 @@ pub fn __ox_http_serve(port: DynamicValue, handler: DynamicValue) -> DynamicValu
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                 match __ox_http_read_request(&mut stream) {
-                    Some((method, target, headers, body)) => {
+                    Ok((method, target, headers, body)) => {
                         let (rtx, rrx) = mpsc::channel::<__OxReply>();
                         if tx.send((method, target, headers, body, rtx)).is_ok() {
                             match rrx.recv() {
@@ -931,7 +956,7 @@ pub fn __ox_http_serve(port: DynamicValue, handler: DynamicValue) -> DynamicValu
                             }
                         }
                     }
-                    None => __ox_http_write_response(&mut stream, 400, Vec::new(), "bad request"),
+                    Err(code) => __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected"),
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
             });
@@ -1024,5 +1049,150 @@ pub fn __ox_query_parse(query: DynamicValue) -> DynamicValue {
         pairs.push((DynamicValue::Str(__ox_pct_decode(k, true)), DynamicValue::Str(__ox_pct_decode(v, true))));
     }
     __ox_map_from(pairs)
+}
+// ---------------------------------------------------------- cookies / crypto
+// cookie_parse("a=1; b=x%20y") -> {"a": "1", "b": "x y"}. Values are decoded
+// Strings; pairs without `=` are skipped; the first duplicate wins.
+pub fn __ox_cookie_parse(header: DynamicValue) -> DynamicValue {
+    let h = __ox_str_arg(&header, "cookie_parse");
+    let mut pairs: Vec<(DynamicValue, DynamicValue)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for part in h.split(';') {
+        let part = part.trim();
+        if let Some(i) = part.find('=') {
+            let k = part[..i].trim().to_string();
+            if k.is_empty() || seen.contains(&k) {
+                continue;
+            }
+            seen.push(k.clone());
+            pairs.push((DynamicValue::Str(k), DynamicValue::Str(__ox_pct_decode(part[i + 1..].trim(), false))));
+        }
+    }
+    __ox_map_from(pairs)
+}
+
+fn __ox_sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v[7] = v[6];
+            v[6] = v[5];
+            v[5] = v[4];
+            v[4] = v[3].wrapping_add(t1);
+            v[3] = v[2];
+            v[2] = v[1];
+            v[1] = v[0];
+            v[0] = t1.wrapping_add(t2);
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn __ox_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+// sha256("abc") -> 64-char lowercase hex digest of the UTF-8 bytes.
+pub fn __ox_sha256(s: DynamicValue) -> DynamicValue {
+    let t = __ox_str_arg(&s, "sha256");
+    DynamicValue::Str(__ox_hex(&__ox_sha256_bytes(t.as_bytes())))
+}
+
+// hmac_sha256(key, message) -> hex MAC (RFC 2104). Sign cookies with it and
+// compare with const_time_eq.
+pub fn __ox_hmac_sha256(key: DynamicValue, msg: DynamicValue) -> DynamicValue {
+    let k = __ox_str_arg(&key, "hmac_sha256");
+    let m = __ox_str_arg(&msg, "hmac_sha256");
+    let mut kb = k.into_bytes();
+    if kb.len() > 64 {
+        kb = __ox_sha256_bytes(&kb).to_vec();
+    }
+    kb.resize(64, 0);
+    let mut inner: Vec<u8> = kb.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(m.as_bytes());
+    let ih = __ox_sha256_bytes(&inner);
+    let mut outer: Vec<u8> = kb.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&ih);
+    DynamicValue::Str(__ox_hex(&__ox_sha256_bytes(&outer)))
+}
+
+// const_time_eq(a, b) -> Bool; does not stop at the first differing byte.
+pub fn __ox_const_time_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    let x = __ox_str_arg(&a, "const_time_eq");
+    let y = __ox_str_arg(&b, "const_time_eq");
+    let mut diff = (x.len() ^ y.len()) as u8;
+    for (p, q) in x.bytes().zip(y.bytes()) {
+        diff |= p ^ q;
+    }
+    DynamicValue::Bool(diff == 0)
+}
+
+// random_hex(n) -> 2n hex chars. Each 8 bytes come from SHA-256 over fresh
+// OS-seeded std RandomState output, the clock and a counter. Fine for session
+// ids and CSRF tokens; not a replacement for a vetted CSPRNG for key material.
+pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let want = match n {
+        DynamicValue::Int(i) if (0..=4096).contains(&i) => i as usize,
+        _ => panic!("random_hex() expects an Int in 0..=4096"),
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(want + 32);
+    while out.len() < want {
+        let mut seed: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(CTR.fetch_add(1, Ordering::SeqCst));
+            seed.extend_from_slice(&h.finish().to_le_bytes());
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        seed.extend_from_slice(&nanos.to_le_bytes());
+        out.extend_from_slice(&__ox_sha256_bytes(&seed));
+    }
+    out.truncate(want);
+    DynamicValue::Str(__ox_hex(&out))
 }
 "##;
