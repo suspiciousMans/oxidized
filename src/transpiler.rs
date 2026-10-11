@@ -97,9 +97,7 @@ pub fn __ox_idx<'a>(v: &'a DynamicValue, key: DynamicValue) -> std::borrow::Cow<
     match v {
         DynamicValue::Map(entries) => std::borrow::Cow::Borrowed(
             entries
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v)
+                .get(&key)
                 .unwrap_or_else(|| panic!("no entry for key {:?}", key)),
         ),
         DynamicValue::List(items) | DynamicValue::Tuple(items) => {
@@ -134,14 +132,7 @@ pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValu
     match v {
         // `m[key] = v` inserts the key when it is missing.
         DynamicValue::Map(entries) => {
-            let pos = match entries.iter().position(|(k, _)| *k == i) {
-                Some(p) => p,
-                None => {
-                    entries.push((i, DynamicValue::None));
-                    entries.len() - 1
-                }
-            };
-            &mut entries[pos].1
+            entries.entry_mut(i)
         }
         DynamicValue::List(items) => __ox_vec_index_mut(items, i),
         DynamicValue::Str(_) => panic!("type error: a String can't be assigned into by index"),
@@ -252,6 +243,209 @@ impl std::ops::DerefMut for OxList {
     }
 }
 
+// A Map's entries: a hash-indexed, insertion-ordered table shared
+// copy-on-write (cloning a map is O(1); the first write to a shared map
+// copies it), like `OxList`. `entries` keeps insertion order (a removed
+// entry leaves a `None` hole that the next rebuild squeezes out); `table` is
+// an open-addressing index (linear probing, 0 = empty, n = entry n-1) keyed
+// by a hash of the *canonical* key form, see `__ox_hash_into`/`__ox_key_eq`.
+#[derive(Clone, Debug)]
+pub struct OxMap(std::rc::Rc<OxMapData>);
+#[derive(Clone, Debug, Default)]
+pub struct OxMapData {
+    entries: Vec<Option<(u64, DynamicValue, DynamicValue)>>,
+    table: Vec<u32>,
+    live: usize,
+}
+// Float keys: NaN is rejected; a float with an integral value (including
+// -0.0) is the same key as the equal Int; any other float is its exact bits.
+// (Map keys do NOT use `==`'s 1e-9 tolerance: it cannot back a hash.)
+fn __ox_float_key(f: f64) -> Result<i64, u64> {
+    if f.is_nan() {
+        panic!("type error: NaN can't be used as a map key");
+    }
+    if f.fract() == 0.0 && f.abs() < 9.0e18 {
+        Ok(f as i64)
+    } else {
+        Err(f.to_bits())
+    }
+}
+fn __ox_hash_into(v: &DynamicValue, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    match v {
+        DynamicValue::Int(i) => { 0u8.hash(h); i.hash(h); }
+        DynamicValue::Float(f) => match __ox_float_key(*f) {
+            Ok(i) => { 0u8.hash(h); i.hash(h); }
+            Err(bits) => { 1u8.hash(h); bits.hash(h); }
+        },
+        DynamicValue::Str(s) => { 2u8.hash(h); s.hash(h); }
+        DynamicValue::Bool(b) => { 3u8.hash(h); b.hash(h); }
+        DynamicValue::None => { 4u8.hash(h); }
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => {
+            (if matches!(v, DynamicValue::List(_)) { 5u8 } else { 6u8 }).hash(h);
+            items.len().hash(h);
+            for x in items.iter() { __ox_hash_into(x, h); }
+        }
+        DynamicValue::Struct(n, fields) => {
+            7u8.hash(h);
+            n.hash(h);
+            for (fname, x) in fields.iter() { fname.hash(h); __ox_hash_into(x, h); }
+        }
+        DynamicValue::Enum(n, variant, payload) => {
+            8u8.hash(h);
+            n.hash(h);
+            variant.hash(h);
+            payload.len().hash(h);
+            for x in payload.iter() { __ox_hash_into(x, h); }
+        }
+        DynamicValue::Map(_) | DynamicValue::Function(_) => panic!("type error: a Map or Function can't be used as a map key"),
+    }
+}
+fn __ox_hash_key(v: &DynamicValue) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    __ox_hash_into(v, &mut h);
+    h.finish()
+}
+fn __ox_key_eq(a: &DynamicValue, b: &DynamicValue) -> bool {
+    type V = DynamicValue;
+    match (a, b) {
+        (V::Int(x), V::Int(y)) => x == y,
+        (V::Float(x), V::Float(y)) => __ox_float_key(*x) == __ox_float_key(*y),
+        (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => __ox_float_key(*y) == Ok(*x),
+        (V::Str(x), V::Str(y)) => x == y,
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::None, V::None) => true,
+        (V::List(x), V::List(y)) | (V::Tuple(x), V::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| __ox_key_eq(p, q))
+        }
+        (V::Struct(an, af), V::Struct(bn, bf)) => {
+            an == bn && af.len() == bf.len()
+                && af.iter().zip(bf.iter()).all(|((n1, x), (n2, y))| n1 == n2 && __ox_key_eq(x, y))
+        }
+        (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => {
+            an == bn && av == bv && ap.len() == bp.len() && ap.iter().zip(bp.iter()).all(|(x, y)| __ox_key_eq(x, y))
+        }
+        _ => false,
+    }
+}
+impl OxMapData {
+    fn find(&self, h: u64, key: &DynamicValue) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            let slot = self.table[i];
+            if slot == 0 {
+                return None;
+            }
+            if let Some((eh, k, _)) = &self.entries[(slot - 1) as usize] {
+                if *eh == h && __ox_key_eq(k, key) {
+                    return Some((slot - 1) as usize);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    fn rebuild(&mut self, want: usize) {
+        self.entries.retain(|e| e.is_some());
+        let mut cap = 8;
+        while cap < want * 4 {
+            cap *= 2;
+        }
+        self.table = vec![0; cap];
+        let mask = cap - 1;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if let Some((h, _, _)) = e {
+                let mut i = (*h as usize) & mask;
+                while self.table[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                self.table[i] = (idx + 1) as u32;
+            }
+        }
+    }
+    fn push_new(&mut self, h: u64, key: DynamicValue, val: DynamicValue) -> usize {
+        if (self.entries.len() + 1) * 2 > self.table.len() {
+            self.rebuild(self.live + 1);
+        }
+        let mask = self.table.len() - 1;
+        let mut i = (h as usize) & mask;
+        while self.table[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        self.entries.push(Some((h, key, val)));
+        self.table[i] = self.entries.len() as u32;
+        self.live += 1;
+        self.entries.len() - 1
+    }
+}
+impl OxMap {
+    pub fn new() -> OxMap {
+        OxMap(std::rc::Rc::new(OxMapData::default()))
+    }
+    pub fn len(&self) -> usize {
+        self.0.live
+    }
+    pub fn get(&self, key: &DynamicValue) -> Option<&DynamicValue> {
+        let h = __ox_hash_key(key);
+        self.0.find(h, key).map(|i| &self.0.entries[i].as_ref().unwrap().2)
+    }
+    pub fn contains(&self, key: &DynamicValue) -> bool {
+        self.0.find(__ox_hash_key(key), key).is_some()
+    }
+    pub fn insert(&mut self, key: DynamicValue, val: DynamicValue) {
+        *self.entry_mut(key) = val;
+    }
+    /// The value slot for `key`, inserting `None` first when it is missing.
+    pub fn entry_mut(&mut self, key: DynamicValue) -> &mut DynamicValue {
+        let h = __ox_hash_key(&key);
+        let data = std::rc::Rc::make_mut(&mut self.0);
+        let idx = match data.find(h, &key) {
+            Some(i) => i,
+            None => data.push_new(h, key, DynamicValue::None),
+        };
+        &mut data.entries[idx].as_mut().unwrap().2
+    }
+    pub fn remove(&mut self, key: &DynamicValue) {
+        let h = __ox_hash_key(key);
+        if self.0.find(h, key).is_none() {
+            return;
+        }
+        let data = std::rc::Rc::make_mut(&mut self.0);
+        if let Some(i) = data.find(h, key) {
+            data.entries[i] = None;
+            data.live -= 1;
+            if data.live == 0 {
+                data.entries.clear();
+                data.table.clear();
+            }
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&DynamicValue, &DynamicValue)> {
+        self.0.entries.iter().filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v)))
+    }
+    pub fn into_pairs(self) -> Vec<(DynamicValue, DynamicValue)> {
+        let data = match std::rc::Rc::try_unwrap(self.0) {
+            Ok(d) => d,
+            Err(shared) => (*shared).clone(),
+        };
+        data.entries.into_iter().flatten().map(|(_, k, v)| (k, v)).collect()
+    }
+}
+impl PartialEq for OxMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+    }
+}
+impl PartialOrd for OxMap {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.iter().collect::<Vec<_>>().partial_cmp(&other.iter().collect::<Vec<_>>())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DynamicValue {
     Int(i64),
@@ -270,12 +464,8 @@ pub enum DynamicValue {
     // `Struct`'s shape; `match` (see `emit_match`) dispatches on the
     // variant-name string at runtime.
     Enum(String, String, Vec<DynamicValue>),
-    // An association list rather than a real hash map — `DynamicValue`
-    // doesn't implement `Eq`/`Hash` (float equality here is epsilon-based,
-    // which can't back a hash), and this stays consistent with `Struct`
-    // above: correct, linear-scan lookups over raw performance, matching
-    // this transpiler's existing "correct, not necessarily fast" ethos.
-    Map(Vec<(DynamicValue, DynamicValue)>),
+    // A hash-indexed, insertion-ordered map (see `OxMap`).
+    Map(OxMap),
     Function(OxFn),
     None,
 }
@@ -586,9 +776,8 @@ impl DynamicValue {
     pub fn index_any(&self, key: DynamicValue) -> DynamicValue {
         match self {
             DynamicValue::Map(entries) => entries
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.clone())
+                .get(&key)
+                .cloned()
                 .unwrap_or_else(|| panic!("no entry for key {:?}", key)),
             _ => self.index(key.as_i64()),
         }
@@ -765,7 +954,7 @@ pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> Dynam
 }
 
 pub fn map_new() -> DynamicValue {
-    DynamicValue::Map(Vec::new())
+    DynamicValue::Map(OxMap::new())
 }
 
 // Functional-style, like `push`: returns a new map with `key` bound to
@@ -774,10 +963,7 @@ pub fn map_new() -> DynamicValue {
 pub fn map_set(m: DynamicValue, key: DynamicValue, val: DynamicValue) -> DynamicValue {
     match m {
         DynamicValue::Map(mut entries) => {
-            match entries.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => *v = val,
-                None => entries.push((key, val)),
-            }
+            entries.insert(key, val);
             DynamicValue::Map(entries)
         }
         other => panic!("type error: map_set() expects a Map, got {:?}", other),
@@ -787,9 +973,8 @@ pub fn map_set(m: DynamicValue, key: DynamicValue, val: DynamicValue) -> Dynamic
 pub fn map_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
     match m {
         DynamicValue::Map(entries) => entries
-            .into_iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v)
+            .get(&key)
+            .cloned()
             .unwrap_or_else(|| panic!("map_get(): no entry for key {:?}", key)),
         other => panic!("type error: map_get() expects a Map, got {:?}", other),
     }
@@ -797,7 +982,7 @@ pub fn map_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
 
 pub fn map_has(m: DynamicValue, key: DynamicValue) -> DynamicValue {
     match m {
-        DynamicValue::Map(entries) => DynamicValue::Bool(entries.iter().any(|(k, _)| *k == key)),
+        DynamicValue::Map(entries) => DynamicValue::Bool(entries.contains(&key)),
         other => panic!("type error: map_has() expects a Map, got {:?}", other),
     }
 }
@@ -807,7 +992,7 @@ pub fn map_has(m: DynamicValue, key: DynamicValue) -> DynamicValue {
 pub fn map_remove(m: DynamicValue, key: DynamicValue) -> DynamicValue {
     match m {
         DynamicValue::Map(mut entries) => {
-            entries.retain(|(k, _)| *k != key);
+            entries.remove(&key);
             DynamicValue::Map(entries)
         }
         other => panic!("type error: map_remove() expects a Map, got {:?}", other),
@@ -816,14 +1001,14 @@ pub fn map_remove(m: DynamicValue, key: DynamicValue) -> DynamicValue {
 
 pub fn map_keys(m: DynamicValue) -> DynamicValue {
     match m {
-        DynamicValue::Map(entries) => DynamicValue::List(entries.into_iter().map(|(k, _)| k).collect()),
+        DynamicValue::Map(entries) => DynamicValue::List(entries.iter().map(|(k, _)| k.clone()).collect()),
         other => panic!("type error: map_keys() expects a Map, got {:?}", other),
     }
 }
 
 pub fn map_values(m: DynamicValue) -> DynamicValue {
     match m {
-        DynamicValue::Map(entries) => DynamicValue::List(entries.into_iter().map(|(_, v)| v).collect()),
+        DynamicValue::Map(entries) => DynamicValue::List(entries.iter().map(|(_, v)| v.clone()).collect()),
         other => panic!("type error: map_values() expects a Map, got {:?}", other),
     }
 }
@@ -1111,8 +1296,8 @@ pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
 // Unlike `map_get`, doesn't panic when `key` is missing.
 pub fn map_try_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
     match m {
-        DynamicValue::Map(entries) => match entries.into_iter().find(|(k, _)| *k == key) {
-            Some((_, v)) => __ox_result_ok(v),
+        DynamicValue::Map(entries) => match entries.get(&key).cloned() {
+            Some(v) => __ox_result_ok(v),
             None => __ox_result_err(format!("no entry for key {}", key.to_string())),
         },
         other => panic!("type error: map_try_get() expects a Map, got {:?}", other),
@@ -1559,6 +1744,32 @@ fn in_place_push_item<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a 
         && !(name == "self_val" && ctx.self_is_ref)
         && struct_type_of(&args[0], ctx).is_none();
     (dynamic && plain).then_some(&args[1])
+}
+
+/// For `name = map_set(name, k, v)` / `name = map_remove(name, k)` on a plain
+/// dynamically-typed local: which builtin it is and its argument expressions,
+/// so the statement can update the map in place (the by-value call would
+/// copy the whole map on every write, because the variable still shares it).
+fn in_place_map_update<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<(&'a str, Vec<&'a Expr>)> {
+    let Expr::Call { callee, args } = value else { return None };
+    let Expr::Ident(callee_name) = callee.as_ref() else { return None };
+    let want = match callee_name.as_str() {
+        "map_set" => 3,
+        "map_remove" => 2,
+        _ => return None,
+    };
+    if args.len() != want || ctx.funcs.contains_key(callee_name.as_str()) {
+        return None;
+    }
+    if !matches!(&args[0], Expr::Ident(n) if n == name) {
+        return None;
+    }
+    let dynamic = matches!(ctx.vars.get(name), Some(None) | Some(Some(_)))
+        && matches!(ctx.vars.get(name).cloned().flatten().as_deref(), None | Some("DynamicValue"));
+    let plain = !ctx.mutable_captures.contains(name)
+        && !(name == "self_val" && ctx.self_is_ref)
+        && struct_type_of(&args[0], ctx).is_none();
+    (dynamic && plain).then(|| (callee_name.as_str(), args[1..].iter().collect()))
 }
 
 fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
@@ -2666,6 +2877,23 @@ fn emit_stmt(
                 let item = strip_outer_parens(emit_expr_typed(item, ctx, Some("DynamicValue".into())));
                 out.push_str(&format!(
                     "{indent}{{\n{indent}    let __ox_item = {item};\n{indent}    match &mut {name} {{\n{indent}        DynamicValue::List(items) => items.push(__ox_item),\n{indent}        other => panic!(\"type error: push() expects a List, got {{:?}}\", other),\n{indent}    }}\n{indent}}}\n"
+                ));
+                return;
+            }
+            if let Some((which, rest)) = in_place_map_update(name, value, ctx) {
+                let args: Vec<String> = rest
+                    .iter()
+                    .map(|a| strip_outer_parens(emit_expr_typed(a, ctx, Some("DynamicValue".into()))))
+                    .collect();
+                let body = if which == "map_set" {
+                    format!("entries.insert(__ox_key, {})", "__ox_val")
+                } else {
+                    "entries.remove(&__ox_key)".to_string()
+                };
+                let val_let = if which == "map_set" { format!("{indent}    let __ox_val = {};\n", args[1]) } else { String::new() };
+                out.push_str(&format!(
+                    "{indent}{{\n{indent}    let __ox_key = {};\n{val_let}{indent}    match &mut {name} {{\n{indent}        DynamicValue::Map(entries) => {body},\n{indent}        other => panic!(\"type error: {which}() expects a Map, got {{:?}}\", other),\n{indent}    }}\n{indent}}}\n",
+                    args[0]
                 ));
                 return;
             }
