@@ -477,7 +477,10 @@ impl std::ops::Add for DynamicValue {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a + b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a + b),
             (DynamicValue::Str(a), DynamicValue::Str(b)) => DynamicValue::Str(a + &b),
-            (l, r) => __ox_dispatch_op("__add__", l, Some(r)).unwrap_or_else(|| panic!("type error in +")),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__add__", l, Some(r)).unwrap_or_else(|| panic!("type error in +: cannot apply it to {} and {}", lk, rk))
+            }
         }
     }
 }
@@ -488,7 +491,10 @@ impl std::ops::Sub for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a - b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a - b),
-            (l, r) => __ox_dispatch_op("__sub__", l, Some(r)).unwrap_or_else(|| panic!("type error in -")),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__sub__", l, Some(r)).unwrap_or_else(|| panic!("type error in -: cannot apply it to {} and {}", lk, rk))
+            }
         }
     }
 }
@@ -499,7 +505,10 @@ impl std::ops::Mul for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a * b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a * b),
-            (l, r) => __ox_dispatch_op("__mul__", l, Some(r)).unwrap_or_else(|| panic!("type error in *")),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__mul__", l, Some(r)).unwrap_or_else(|| panic!("type error in *: cannot apply it to {} and {}", lk, rk))
+            }
         }
     }
 }
@@ -510,7 +519,10 @@ impl std::ops::Div for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a / b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a / b),
-            (l, r) => __ox_dispatch_op("__div__", l, Some(r)).unwrap_or_else(|| panic!("type error in /")),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__div__", l, Some(r)).unwrap_or_else(|| panic!("type error in /: cannot apply it to {} and {}", lk, rk))
+            }
         }
     }
 }
@@ -521,7 +533,7 @@ impl std::ops::Rem for DynamicValue {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a % b),
             (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a % b),
-            _ => panic!("type error in %"),
+            (l, r) => panic!("type error in %: cannot apply it to {} and {}", l.kind_name(), r.kind_name()),
         }
     }
 }
@@ -711,9 +723,29 @@ impl DynamicValue {
         }
     }
 
+    /// A short name for the kind of value, for error messages.
+    pub fn kind_name(&self) -> String {
+        match self {
+            DynamicValue::Int(_) => "Int".into(),
+            DynamicValue::Float(_) => "Float".into(),
+            DynamicValue::Str(_) => "String".into(),
+            DynamicValue::Bool(_) => "Bool".into(),
+            DynamicValue::List(_) => "List".into(),
+            DynamicValue::Tuple(_) => "Tuple".into(),
+            DynamicValue::Struct(n, _) => n.clone(),
+            DynamicValue::Enum(n, _, _) => n.clone(),
+            DynamicValue::Map(_) => "Map".into(),
+            DynamicValue::Function(_) => "Function".into(),
+            DynamicValue::None => "None".into(),
+        }
+    }
+
     pub fn enum_variant_name(&self) -> &str {
         match self {
             DynamicValue::Enum(_, variant, _) => variant.as_str(),
+            // `None` (end of a chain, a missing lookup) matches no variant,
+            // so it falls through to a `_` arm instead of panicking.
+            DynamicValue::None => "",
             other => panic!("type error: expected an enum value, got {:?}", other),
         }
     }

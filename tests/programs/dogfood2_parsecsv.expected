@@ -1,0 +1,8 @@
+skip: bad age: x
+skip: bad field count in 'erin,1'
+skip: bad score: abc
+alice|30|88.5
+carol|41|92.25
+dave|25|61.0
+n=3 avg_score=80.58333333333333 avg_age=32
+DAVE;CAROL;ALICE

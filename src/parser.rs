@@ -1245,7 +1245,18 @@ impl<'a> Parser<'a> {
         match self.bump() {
             Token::Int(n) => Ok(Pattern::Literal(Literal::Int(*n))),
             Token::Float(n) => Ok(Pattern::Literal(Literal::Float(*n))),
-            Token::Str(s) => Ok(Pattern::Literal(Literal::Str(s.clone()))),
+            Token::Str(s) => {
+                // Same brace rules as an expression string (`"}}"` is `}`),
+                // but a pattern can't interpolate.
+                let s = s.clone();
+                match self.interpolated_string(&s, err_idx)? {
+                    Expr::Literal(lit @ Literal::Str(_)) => Ok(Pattern::Literal(lit)),
+                    _ => Err(format!(
+                        "a string pattern can't contain `{{expr}}` interpolation (write `{{{{` for a literal brace){}",
+                        self.loc_at(err_idx)
+                    )),
+                }
+            }
             Token::True => Ok(Pattern::Literal(Literal::Bool(true))),
             Token::False => Ok(Pattern::Literal(Literal::Bool(false))),
             Token::Minus => match self.bump() {

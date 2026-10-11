@@ -1,0 +1,13 @@
+picked up key
+west: blocked
+up: a grand hall
+out: blocked
+east: a dusty library
+down: a steel vault
+picked up gold
+up: a dusty library
+west: a grand hall
+down: a damp cellar
+up: a grand hall
+out: the open air
+moves=10 inv=[key, gold]

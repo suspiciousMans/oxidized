@@ -1228,6 +1228,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             {
                 push_diag(errors, span, "a list index must be an Int".to_string());
             }
+            if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool) {
+                push_diag(errors, span, format!("cannot index into a {:?}", scope.category_of(target)));
+            }
             check_place(target, "an element", scope, errors, span);
         }
         StmtKind::FieldAssign { target, field, value } if !matches!(target.as_ref(), Expr::Ident(_)) => {
@@ -1246,6 +1249,12 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     "cannot assign to field `{field}` of `{name}`: it's typed `{t}`, not a struct"
                 )),
                 _ => {
+                    if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::List) {
+                        push_diag(errors, span, format!(
+                            "cannot assign to field `{field}` of `{name}`: it's a {:?}, not a struct",
+                            scope.category_of(target)
+                        ));
+                    }
                     if let Some(sname) = scope.var_struct_types.get(name)
                         && let Some(fields) = scope.structs.get(sname)
                         && !fields.contains(field)
@@ -1315,6 +1324,12 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::For { var, iterable, body } => {
             check_expr(iterable, scope, errors, span);
             forbid_unit_value(iterable, scope, errors, span);
+            if matches!(scope.category_of(iterable), Ty::Int | Ty::Float | Ty::Bool) {
+                push_diag(errors, span, format!(
+                    "cannot loop over a {:?} — `for` needs a List (use `range(a, b)` for a count)",
+                    scope.category_of(iterable)
+                ));
+            }
             check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
                 scope.vars.insert(var.clone(), None);
@@ -1836,6 +1851,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             {
                 push_diag(errors, span, "a list index must be an Int".to_string());
             }
+            if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool) {
+                push_diag(errors, span, format!("cannot index into a {:?}", scope.category_of(target)));
+            }
         }
         Expr::Cast { value, ty } => {
             check_expr(value, scope, errors, span);
@@ -1933,6 +1951,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             "builtin `{name}` takes {expected} argument(s), but {} were given", args.len()
                         ));
                     }
+                    check_builtin_arg_kinds(name, args, scope, errors, span);
                 }
                 if !shadowed && BUILTIN_FNS.contains(&name.as_str()) {
                     return;
@@ -1987,11 +2006,12 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 }
             }
         }
-        Expr::FieldAccess { target, .. } => {
+        Expr::FieldAccess { target, field } => {
             // Field names aren't tracked through variable types in this
             // coarse checker, so a bad field name here can only be caught
             // at runtime (via `DynamicValue::field`'s panic).
             check_expr(target, scope, errors, span);
+            check_field_read(target, field, scope, errors, span);
         }
         Expr::StructInit { name, fields } => {
             for (_, v) in fields {
@@ -3681,5 +3701,45 @@ fn check_binding_name(name: &str, what: &str, errors: &mut Vec<Diagnostic>, span
         push_diag(errors, span, format!(
             "`{name}` can't be used as {what}: it is reserved by the generated Rust — pick another name"
         ));
+    }
+}
+
+/// `target.field` where `target`'s struct type is statically known must name
+/// a declared field (a scalar or list has none at all); otherwise the program
+/// only fails at runtime with "no field".
+fn check_field_read(target: &Expr, field: &str, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::List) {
+        // Tuples are `Ty::Unknown`; only definitely-scalar values get here.
+        push_diag(errors, span, format!(
+            "cannot read field `{field}` of a {:?}, which has no fields",
+            scope.category_of(target)
+        ));
+        return;
+    }
+    if let Some(sname) = struct_type_of(target, scope)
+        && let Some(fields) = scope.structs.get(&sname)
+        && !fields.contains(&field.to_string())
+        && !field.chars().all(|c| c.is_ascii_digit())
+    {
+        push_diag(errors, span, format!("struct `{sname}` has no field `{field}`"));
+    }
+}
+
+/// A builtin whose first argument is definitely the wrong kind (`len(5)`,
+/// `upper([1])`, `push(3, 4)`) would only panic when it runs.
+fn check_builtin_arg_kinds(name: &str, args: &[Expr], scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    let Some(first) = args.first() else { return };
+    let cat = scope.category_of(first);
+    let scalar = matches!(cat, Ty::Int | Ty::Float | Ty::Bool);
+    let (bad, wanted) = match name {
+        "len" => (scalar, "a List, String or Map"),
+        "push" | "sort" | "sort_by" | "sum" | "join" => (scalar, "a List"),
+        "upper" | "lower" | "trim" | "chars" | "split" | "starts_with" | "ends_with" | "replace" | "ord" => {
+            (scalar || cat == Ty::List, "a String")
+        }
+        _ => (false, ""),
+    };
+    if bad {
+        push_diag(errors, span, format!("`{name}` expects {wanted}, but its first argument is a {cat:?}"));
     }
 }

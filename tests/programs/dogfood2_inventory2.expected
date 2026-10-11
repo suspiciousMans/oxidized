@@ -1,0 +1,12 @@
+[P] elixir ratio=900
+[W] axe ratio=500
+[W] bow ratio=500
+[W] sword ratio=500
+[P] herb ratio=400
+[J] rock ratio=20
+cap 0: 0
+cap 5: 25
+cap 10: 58
+cap 15: 83
+cap 22: 117
+weapon weight 19
