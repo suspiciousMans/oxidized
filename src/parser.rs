@@ -1477,6 +1477,12 @@ impl<'a> Parser<'a> {
                 let first = self.parse_expr()?;
                 if self.peek() != Some(&Token::Comma) {
                     self.expect(Token::RParen)?;
+                    // `(fn(x) { ... })(5)` — an immediately-invoked lambda.
+                    if matches!(first, Expr::Lambda { .. }) && self.peek() == Some(&Token::LParen) {
+                        self.bump();
+                        let args = self.parse_call_args()?;
+                        return Ok(Expr::Call { callee: Box::new(first), args });
+                    }
                     return Ok(first);
                 }
                 // `(a, b, ...)` — a tuple. A trailing comma is allowed, and

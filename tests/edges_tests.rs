@@ -415,3 +415,21 @@ fn main() { print(A(n: 3).twice()) }
     let e = src_err(src);
     assert!(e.contains("extra"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// (f) immediately-invoked lambdas
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f_immediately_invoked_lambda() {
+    let src = r#"
+fn main() {
+    let a = (fn(x) { return x + 1 })(5)
+    print(a)
+    let k = 10
+    print((fn(x, y) { return x * y + k })(3, 4))
+    print((fn() { return "hi" })())
+}
+"#;
+    assert_eq!(run_src(src, "f_iil"), "6\n22\nhi");
+}

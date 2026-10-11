@@ -3371,6 +3371,17 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     None | Some("DynamicValue") => call,
                     Some(et) => unwrap_from_dynamic(&call, et),
                 }
+            } else if matches!(callee.as_ref(), Expr::Lambda { .. }) {
+                // `(fn(x) { ... })(5)` — call a lambda literal directly.
+                let args_str: Vec<String> = args
+                    .iter()
+                    .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
+                    .collect();
+                let call = format!("({callee_str}).call_fn(vec![{}])", args_str.join(", "));
+                match expected.as_deref() {
+                    None | Some("DynamicValue") => call,
+                    Some(et) => unwrap_from_dynamic(&call, et),
+                }
             } else {
                 let (param_types, ret_ty) = if let Some((ptys, ret)) = ctx.funcs.get(&callee_str) {
                     (ptys.clone(), ret.clone())
