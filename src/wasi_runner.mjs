@@ -14,6 +14,8 @@ const wasi = new WASI({
     args: [wasmPath, ...programArgs],
     env: process.env,
     returnOnExit: true,
+    // File builtins: expose the real filesystem. Only absolute paths resolve (WASI has no cwd).
+    preopens: { "/": "/" },
 });
 
 const wasmBuffer = await readFile(wasmPath);

@@ -1,0 +1,16 @@
+café "ox"
+2
+20.00
+{"id":8,"name":"café \"ox\"","tags":["a","b","c"],"items":[{"price":2.5,"qty":4},{"price":10.0,"qty":1}],"ok":true}
+true
+{
+  "list": [
+    1,
+    [
+      2,
+      3
+    ],
+    {}
+  ]
+}
+invalid JSON: unexpected end of input at line 1 column 13

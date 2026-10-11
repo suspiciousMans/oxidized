@@ -945,6 +945,72 @@ an ordinary function, and no way to make your own operations fallible this
 way short of returning `Result::Ok`/`Result::Err` yourself and having
 callers `match` on it.
 
+### I/O and data standard library
+
+Files, environment, time, JSON, text helpers and a tiny HTTP client, all in
+plain Rust inside the generated program (no external crates). Every fallible
+builtin returns the built-in `Result` (`Ok(value)` / `Err(message)`) instead
+of panicking; passing the wrong *type* (say a number as a path) is still a
+runtime type error, like the other builtins.
+
+```
+fn main() {
+    let path = "/tmp/ox_readme_demo.txt"
+    write_file(path, "one two\ntwo three\n")
+    append_file(path, "three three\n")
+    match read_file(path) {
+        Result::Ok(text) => print(len(split_lines(text))),        # 3
+        Result::Err(e) => print("failed: {e}")
+    }
+    remove_file(path)
+    print(file_exists(path))                                      # false
+
+    let doc = unwrap(json_parse("{{\"name\": \"ox\", \"tags\": [1, 2.5, null]}}"))
+    print(doc["name"])                                            # ox
+    print(unwrap(json_stringify(doc)))                            # {"name":"ox","tags":[1,2.5,null]}
+    print(is_err(json_parse("[1,")))                              # true
+
+    print(pad_left("7", 3, "0") + "|" + pad_right("ab", 4, ".") + "|")   # 007|ab..|
+    print(format_float(3.14159, 2))                               # 3.14
+    print(unwrap_or(env("OX_SURELY_UNSET"), "default"))           # default
+}
+```
+
+| Builtin | Result |
+|---|---|
+| `read_file(path)` | `Ok(text)`; `Err` on missing file / invalid UTF-8 |
+| `write_file(path, text)`, `append_file(path, text)` | `Ok(None)` (append creates the file) |
+| `file_exists(path)` | `Bool` |
+| `list_dir(path)` | `Ok(sorted list of names)` |
+| `remove_file(path)` | `Ok(None)`; refuses directories |
+| `make_dir(path)` | `Ok(None)`; creates parents too (`mkdir -p`) |
+| `env(name)` | `Ok(value)`, `Err` if unset (`unwrap_or(env("X"), "d")`) |
+| `exit(code)` | flushes output, ends the process with `code` |
+| `now_ms()` / `mono_ms()` | wall-clock ms since the Unix epoch / monotonic ms since first call |
+| `sleep_ms(n)` | blocks `n` ms (`n <= 0` returns at once) |
+| `json_parse(text)` | `Ok(value)`: objects become Maps (key order kept, duplicate key: last wins), arrays Lists, integers `Int`, other numbers `Float`, `null` is `None`. Strict RFC 8259; the `Err` message has line and column. Nesting deeper than 200 is an `Err` |
+| `json_stringify(v)`, `json_pretty(v)` | `Ok(text)` (pretty: 2-space indent). Maps, Lists, Tuples and Structs (as objects) work; non-String map keys, NaN/infinity, enums and functions are `Err` |
+| `split_lines(s)` | lines without `\n` / `\r\n`; `""` gives `[]` |
+| `pad_left(s, width, pad)`, `pad_right(...)` | pads by characters (a multi-char `pad` cycles) |
+| `repeat(s, n)`, `trim_start(s)`, `trim_end(s)` | as named (`n <= 0` gives `""`) |
+| `format_float(x, digits)` | fixed decimals (Int accepted); `digits` clamped to 0..100 |
+| `http_get(url)` | `Ok(Map)` with `status` (Int), `headers` (Map, lower-cased names) and `body` |
+
+Deliberate limits:
+
+- `http_get` is a blocking HTTP/1.1 GET over `std::net::TcpStream`: **plain
+  `http://` only, no TLS** (`https://` URLs return an `Err` saying so), no
+  redirects, no IPv6 literals, 20 s connect/read timeouts, bodies up to
+  64 MiB; it understands `Content-Length`, chunked and read-until-close bodies.
+- Under `--wasm` the file, env, time and JSON builtins work, but WASI has no
+  working directory: only **absolute** file paths resolve (the runner
+  preopens `/`). `http_get` returns an `Err` mentioning wasm. `sleep_ms`
+  and the clocks depend on the WASI host.
+- Files are read and written whole as UTF-8 text; there are no file handles,
+  binary I/O, `stat`, recursive removal or POST requests.
+- Like every builtin, a user function or variable with the same name (e.g.
+  your own `fn repeat`) takes priority.
+
 ### Comments
 
 Both `#` and `//` start a line comment; there's no block-comment syntax.

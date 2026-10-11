@@ -1160,7 +1160,7 @@ pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
         _ => unreachable!(),
     }
 }
-"##.to_string()
+"##.to_string() + crate::stdlib::STDLIB_RUNTIME
 }
 
 #[derive(Clone)]
@@ -3039,12 +3039,25 @@ pub(crate) fn is_cli_builtin(name: &str) -> bool {
     cli_builtin_arity(name).is_some()
 }
 
+/// Arities of the I/O and data standard library (`src/stdlib.rs`).
+pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
+    ("read_file", 1), ("write_file", 2), ("append_file", 2), ("file_exists", 1), ("list_dir", 1),
+    ("remove_file", 1), ("make_dir", 1), ("env", 1), ("exit", 1), ("now_ms", 0), ("mono_ms", 0),
+    ("sleep_ms", 1), ("json_parse", 1), ("json_stringify", 1), ("json_pretty", 1),
+    ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
+    ("trim_start", 1), ("trim_end", 1), ("http_get", 1),
+];
+
+fn stdlib_builtin_arity(name: &str) -> Option<usize> {
+    STDLIB_BUILTINS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
+}
+
 /// The fixed argument count of a CLI builtin, or `None` for any other name.
 pub(crate) fn cli_builtin_arity(name: &str) -> Option<usize> {
     match name {
         "args" | "read_line" => Some(0),
         "int" | "float" | "str" | "bool" => Some(1),
-        _ => None,
+        _ => stdlib_builtin_arity(name),
     }
 }
 
@@ -3348,8 +3361,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "args" => "__ox_args()".to_string(),
                     "read_line" => "__ox_read_line()".to_string(),
                     other => {
-                        let arg = emit_expr_typed(&args[0], ctx, Some("DynamicValue".into()));
-                        format!("__ox_{other}({arg})")
+                        let a: Vec<String> = args
+                            .iter()
+                            .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
+                            .collect();
+                        format!("__ox_{other}({})", a.join(", "))
                     }
                 };
                 // These return a `DynamicValue`; unwrap it for a typed context
