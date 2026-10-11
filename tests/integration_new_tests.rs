@@ -2478,7 +2478,8 @@ fn e2e_program_corpus() {
         }
         let out = pipeline::run_captured(&bin).expect("run");
         let got = String::from_utf8_lossy(&out.stdout);
-        if got.trim() != expected.trim() {
+        // Normalize line endings: checkouts with autocrlf store `.expected` as CRLF.
+        if got.replace("\r\n", "\n").trim() != expected.replace("\r\n", "\n").trim() {
             failures.push(format!("{stem}: output differs\n--- got ---\n{got}\n--- expected ---\n{expected}"));
         }
     }

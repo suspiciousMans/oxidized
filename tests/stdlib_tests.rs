@@ -73,9 +73,20 @@ fn ox(s: &str) -> String {
     format!("\"{body}\"")
 }
 
-/// Ox string literal for a path (paths in tests contain no quotes/braces).
+/// Ox string literal for a path. Goes through `ox()` so Windows backslashes
+/// (and any braces) are escaped instead of being read as string escapes.
 fn lit(p: &std::path::Path) -> String {
-    format!("\"{}\"", p.display())
+    ox(&p.display().to_string())
+}
+
+/// Ox string literal for a path as seen by a WASI guest: forward slashes and no
+/// drive letter (the runner preopens `/`, which is the current drive root on
+/// Windows). Identical to a plain path on Unix.
+fn wasi_lit(p: &std::path::Path) -> String {
+    let s = p.display().to_string().replace('\\', "/");
+    let b = s.as_bytes();
+    let s = if b.len() > 2 && b[1] == b':' { s[2..].to_string() } else { s };
+    ox(&s)
 }
 
 // ---------------------------------------------------------------- files
@@ -434,7 +445,7 @@ fn builtin_arity_is_checked_for_every_new_builtin() {
         ("remove_file", 1), ("make_dir", 1), ("env", 1), ("exit", 1), ("now_ms", 0), ("mono_ms", 0),
         ("sleep_ms", 1), ("json_parse", 1), ("json_stringify", 1), ("json_pretty", 1),
         ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
-        ("trim_start", 1), ("trim_end", 1), ("http_get", 1),
+        ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
     ];
     for (name, arity) in cases {
         for n in [*arity + 1, arity.saturating_sub(1)] {
@@ -605,7 +616,7 @@ fn msg(r) {{
     }}
 }}
 "#,
-        f = lit(&f)
+        f = wasi_lit(&f)
     );
     let out = run_with(&src, |c| {
         c.arg("--wasm");
@@ -616,4 +627,65 @@ fn msg(r) {{
     assert_eq!(&lines[..4], ["true", "wasm text", "[1,\"a\"]", "true"]);
     assert!(lines[4].contains("wasm"), "{}", lines[4]);
     assert_eq!(fs::read_to_string(&f).unwrap(), "wasm text");
+}
+
+// ------------------------------------------------------------ http_serve
+
+fn raw_get(port: u16, path: &str) -> String {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok();
+    out
+}
+
+#[test]
+fn http_serve_survives_stalled_clients_and_handler_panics() {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let src = format!(
+        "fn handle(req) {{\n    if req[\"path\"] == \"/panic\" {{\n        return unwrap(parse_int(\"nope\"))\n    }}\n    if req[\"path\"] == \"/quit\" {{\n        exit(0)\n    }}\n    return \"fast\"\n}}\nfn main() {{\n    unwrap(http_serve({port}, handle))\n}}\n"
+    );
+    let path = write_ox("serve", &src);
+    let mut child = oxidized()
+        .arg("run")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait for the server (the first run includes a rustc compile).
+    let mut up = false;
+    for _ in 0..120 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(up, "server never started on port {port}");
+
+    // A client that sends half a request and stalls must not block others.
+    let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stalled.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+    let ok = raw_get(port, "/");
+    assert!(ok.starts_with("HTTP/1.1 200") && ok.ends_with("fast"), "got: {ok}");
+
+    // A panicking handler yields a 500 and the server keeps serving.
+    let bad = raw_get(port, "/panic");
+    assert!(bad.starts_with("HTTP/1.1 500"), "got: {bad}");
+    let again = raw_get(port, "/");
+    assert!(again.starts_with("HTTP/1.1 200"), "server died after a panic: {again}");
+
+    // Clean shutdown through exit(0) in the handler.
+    raw_get(port, "/quit");
+    for _ in 0..40 {
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    child.kill().ok();
+    panic!("server did not exit after /quit");
 }

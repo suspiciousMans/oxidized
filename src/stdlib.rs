@@ -718,4 +718,213 @@ pub fn __ox_http_get(url: DynamicValue) -> DynamicValue {
         Err(m) => __ox_result_err(m),
     }
 }
+// ------------------------------------------------------------ http_serve
+// Minimal single-threaded HTTP/1.1 server on 127.0.0.1. Each request is
+// handed to the handler as a Map {method, path, query, headers, body}; the
+// handler returns a String (sent as 200 text/plain) or a Map
+// {status, body, headers}. Blocks while serving; returns Err only if binding fails.
+fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<(String, String)>, String)> {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end;
+    loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            head_end = p;
+            break;
+        }
+        if buf.len() > 65536 {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some(i) = line.find(':') {
+            headers.push((line[..i].trim().to_lowercase(), line[i + 1..].trim().to_string()));
+        }
+    }
+    let clen: usize = headers
+        .iter()
+        .find(|(k, _)| k.as_str() == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    if clen > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
+    while body.len() < clen {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(clen);
+    Some((method, target, headers, String::from_utf8_lossy(&body).to_string()))
+}
+
+fn __ox_http_build_req(method: &str, target: &str, headers: &[(String, String)], body: &str) -> DynamicValue {
+    let (path, query) = match target.find('?') {
+        Some(i) => (&target[..i], &target[i + 1..]),
+        None => (target, ""),
+    };
+    let hm = __ox_map_from(
+        headers
+            .iter()
+            .map(|(k, v)| (DynamicValue::Str(k.clone()), DynamicValue::Str(v.clone())))
+            .collect(),
+    );
+    __ox_map_from(vec![
+        (DynamicValue::Str("method".to_string()), DynamicValue::Str(method.to_string())),
+        (DynamicValue::Str("path".to_string()), DynamicValue::Str(path.to_string())),
+        (DynamicValue::Str("query".to_string()), DynamicValue::Str(query.to_string())),
+        (DynamicValue::Str("headers".to_string()), hm),
+        (DynamicValue::Str("body".to_string()), DynamicValue::Str(body.to_string())),
+    ])
+}
+
+fn __ox_http_reply(v: DynamicValue) -> (i64, Vec<(String, String)>, String) {
+    match v {
+        DynamicValue::Str(s) => (200, Vec::new(), s),
+        DynamicValue::Map(m) => {
+            let status = match m.get(&DynamicValue::Str("status".to_string())) {
+                Some(DynamicValue::Int(i)) => *i,
+                _ => 200,
+            };
+            let body = match m.get(&DynamicValue::Str("body".to_string())) {
+                Some(DynamicValue::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let mut hdrs: Vec<(String, String)> = Vec::new();
+            if let Some(DynamicValue::Map(hm)) = m.get(&DynamicValue::Str("headers".to_string())) {
+                for (k, v) in hm.iter() {
+                    if let (DynamicValue::Str(k), DynamicValue::Str(v)) = (k, v) {
+                        hdrs.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            (status, hdrs, body)
+        }
+        _ => (500, Vec::new(), "handler must return a String or a Map".to_string()),
+    }
+}
+
+fn __ox_http_write_response(stream: &mut std::net::TcpStream, status: i64, headers: Vec<(String, String)>, body: &str) {
+    use std::io::Write;
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "Unknown",
+    };
+    let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
+    let mut has_ct = false;
+    for (k, v) in &headers {
+        if k.to_lowercase() == "content-type" {
+            has_ct = true;
+        }
+        let k: String = k.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        out.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if !has_ct {
+        out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    }
+    out.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    out.push_str(body);
+    let _ = stream.write_all(out.as_bytes());
+    let _ = stream.flush();
+}
+
+type __OxReply = (i64, Vec<(String, String)>, String);
+type __OxJob = (String, String, Vec<(String, String)>, String, std::sync::mpsc::Sender<__OxReply>);
+
+// Concurrency model: one thread per connection does the socket I/O (read,
+// parse, write), so a slow or stalled client never blocks anyone else. The
+// handler itself always runs on the calling thread, one request at a time,
+// because the value model (Rc) is not thread-safe. A panic inside the handler
+// becomes a 500 and the server keeps running.
+pub fn __ox_http_serve(port: DynamicValue, handler: DynamicValue) -> DynamicValue {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    if cfg!(target_family = "wasm") {
+        return __ox_result_err("http_serve is not supported under wasm (no sockets)".to_string());
+    }
+    let port_n: u16 = match port {
+        DynamicValue::Int(n) if (0..=65535).contains(&n) => n as u16,
+        _ => return __ox_result_err("http_serve: port must be an Int in 0..=65535".to_string()),
+    };
+    let f = match handler {
+        DynamicValue::Function(f) => f,
+        _ => return __ox_result_err("http_serve: handler must be a function".to_string()),
+    };
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", port_n)) {
+        Ok(l) => l,
+        Err(e) => return __ox_result_err(format!("http_serve: cannot bind 127.0.0.1:{}: {}", port_n, e)),
+    };
+    eprintln!("http_serve: listening on http://127.0.0.1:{}", port_n);
+    let (tx, rx) = mpsc::channel::<__OxJob>();
+    let active = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut stream = match conn {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if active.load(Ordering::SeqCst) >= 256 {
+                __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy");
+                continue;
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            let tx = tx.clone();
+            let active = active.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                match __ox_http_read_request(&mut stream) {
+                    Some((method, target, headers, body)) => {
+                        let (rtx, rrx) = mpsc::channel::<__OxReply>();
+                        if tx.send((method, target, headers, body, rtx)).is_ok() {
+                            match rrx.recv() {
+                                Ok((status, hdrs, text)) => __ox_http_write_response(&mut stream, status, hdrs, &text),
+                                Err(_) => __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error"),
+                            }
+                        }
+                    }
+                    None => __ox_http_write_response(&mut stream, 400, Vec::new(), "bad request"),
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    for (method, target, headers, body, rtx) in rx {
+        let t0 = std::time::Instant::now();
+        let req = __ox_http_build_req(&method, &target, &headers, &body);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.call(vec![req])));
+        let reply = match out {
+            Ok(v) => __ox_http_reply(v),
+            Err(_) => (500, Vec::new(), "internal server error".to_string()),
+        };
+        eprintln!("{} {} -> {} ({} ms)", method, target, reply.0, t0.elapsed().as_millis());
+        let _ = rtx.send(reply);
+    }
+    __ox_result_ok(DynamicValue::None)
+}
 "##;

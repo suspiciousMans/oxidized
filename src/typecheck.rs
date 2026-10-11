@@ -1013,7 +1013,7 @@ const BUILTIN_FNS: &[&str] = &[
     "read_file", "write_file", "append_file", "file_exists", "list_dir", "remove_file", "make_dir",
     "env", "exit", "now_ms", "mono_ms", "sleep_ms", "json_parse", "json_stringify", "json_pretty",
     "split_lines", "pad_left", "pad_right", "repeat", "format_float", "trim_start", "trim_end",
-    "http_get",
+    "http_get", "http_serve",
 ];
 
 /// Fixed argument counts of the runtime-library builtins (`print` and
