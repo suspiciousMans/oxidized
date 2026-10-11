@@ -620,8 +620,8 @@ of unknown type isn't checked, as elsewhere). Inside the body, a method called
 on a `T`-typed parameter must be declared by one of its bound traits, with that
 many arguments, and passing it to another bounded function requires that
 function's bounds to be among its own. Dispatch is unchanged: still resolved at
-runtime on the value's struct. Bounds go on free functions only; a struct's type
-parameters and a method's can't carry them.
+runtime on the value's struct. Bounds also go on struct type parameters and methods' own type
+parameters (see "Generic impls, bounds on structs and methods" below).
 
 ### Recursive structs
 
@@ -983,6 +983,51 @@ and `tests/cli.rs` are true end-to-end tests that go all the way through
 `/tmp/ox_cli_tests`, and `/tmp/oxidized_run` first if you're re-running after
 a failed run left stale generated files behind.
 
+### Generic impls, bounds on structs and methods, qualified names
+
+```
+import "lib.ox" as g
+
+struct P { n: Int }
+impl g::Greeter for P {                 # a trait from an aliased import
+    fn greet(self) -> String { return "p" + str(self.n) }
+}
+
+trait Shape {
+    fn area(self) -> Int
+    fn double(self) -> Int { return self.area() * 2 }   # default
+}
+struct Sq { s: Int }
+impl Shape for Sq {
+    fn area(self) -> Int { return self.s * self.s }
+}
+struct Slot<T: Shape> { item: T }        # bound on a struct type parameter
+struct Cell<T> { v: T }
+impl Cell<T> {                           # generic impl block
+    fn get(self) -> T { return self.v }
+    fn tag<U>(self, u: U) -> U { return u }   # method's own type parameter
+}
+struct Ledger { total: Int }
+impl Ledger {
+    fn add<S: Shape>(self, x: S) -> Int { return self.total + x.area() }
+}
+
+fn main() {
+    print(g::Pt(x: 3).greet())           # qualified struct construction
+    print(Slot(item: Sq(s: 3)).item.double())
+    print((fn(x) { return x + 1 })(5))   # immediately-invoked lambda
+}
+```
+
+- Qualified `alias::Name` works in impl headers, bounds and annotations.
+- Bounds on struct parameters are checked at construction (and on field
+  types); bounds on a method's own parameters at each call.
+- A trait default body is checked once against the trait alone (it may call
+  only methods the trait declares), even if every impl overrides it, and an
+  error in it is reported once rather than once per impl.
+- Limits: generic-impl consistency checking is as lenient as for generic
+  functions; closures still capture by value (see Known limitations).
+
 ## Known limitations
 
 - Recursion runs on a 1 GiB stack (hundreds of thousands of frames); unbounded
@@ -992,8 +1037,10 @@ a failed run left stale generated files behind.
 - Closures (see "Closures" above) capture by value at each call to the
   enclosing function — mutating a captured variable persists only within
   that one closure's own lifetime (and anything nested inside it), never
-  back to the original or across separately-constructed closures. There's
-  no immediately-invoked lambda syntax (`(fn(x) {...})(5)`) either.
+  back to the original or across separately-constructed closures. Closures never share a mutable
+  capture with the enclosing scope: an opt-in shared-mutable mode would need
+  reference cells and a second capture rule beside the documented by-value one,
+  so it was deliberately not added.
 - Struct methods use static dispatch only, and only work when the
   receiver's struct type is statically known (see "Methods" above).
 - Enums (see "Enums and pattern matching" above) support only tuple-style
@@ -1004,8 +1051,8 @@ a failed run left stale generated files behind.
   unaliased import still just detects a colliding name rather than
   resolving it.
 - Generics (see "Generics" above) are checker-level leniency, not real
-  static Rust generics — there's no cross-call unification, no bounds/
-  constraints on a type parameter, and no generic `impl` methods.
+  static Rust generics — there's no cross-call unification, bounds are
+  enforced at call/construction sites but not inferred or unified.
 - The "collection protocol" (see "Builtins" above) is just three builtins
   (`len`/`push`/`slice`) special-cased to also check for a same-named
   struct method — there's no way for a struct to opt into any other
@@ -1018,7 +1065,7 @@ a failed run left stale generated files behind.
   mismatch, ...) still panics, there's no `?`-style propagation operator,
   and user code can't make its own operations "fallible" beyond returning
   `Result::Ok`/`Result::Err` and asking callers to `match` on it.
-- Trait bounds apply to free functions only (not structs or methods). Arithmetic operator overloading covers `+ - * /` and unary `-`
+- Arithmetic operator overloading covers `+ - * /` and unary `-`
   (dispatched on the left operand); comparisons overload through `__eq__` and `__lt__` only.
 - A tuple's size is checked at compile time against a literal or an
   annotation, but a tuple returned from a call is only checked when it is
