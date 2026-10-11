@@ -305,7 +305,13 @@ pub struct Diagnostic {
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.span {
-            Some(span) => write!(f, "{} at line {}, col {}", self.message, span.line, span.col),
+            Some(span) => {
+                write!(f, "{} at line {}, col {}", self.message, span.line, span.col)?;
+                if let Some(file) = crate::ast::file_name(span.file) {
+                    write!(f, " — in {}", file)?;
+                }
+                Ok(())
+            }
             None => write!(f, "{}", self.message),
         }
     }
@@ -2265,7 +2271,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             }
                         }
                         None => {
-                            push_diag(errors, span, format!("construction of undefined enum `{enum_name}`"));
+                            push_diag(errors, span, format!("construction of undefined enum `{enum_name}` (there is no enum or function `{qualified}`; if `{enum_name}` is an import alias, check that the imported file declares `{variant}`)"));
                         }
                     }
                 }
@@ -3243,8 +3249,8 @@ assert(true, "ok")"#);
     fn diagnostic_with_position_info_has_span_on_the_offending_line() {
         let errors = check_source_with_spans("y = 1\nmystery(1)");
         assert_eq!(errors.len(), 2);
-        assert_eq!(errors[0].span, Some(Span { line: 1, col: 1 }));
-        assert_eq!(errors[1].span, Some(Span { line: 2, col: 1 }));
+        assert_eq!(errors[0].span, Some(Span { line: 1, col: 1, file: 0 }));
+        assert_eq!(errors[1].span, Some(Span { line: 2, col: 1, file: 0 }));
         assert!(errors[0].to_string().contains("at line 1, col 1"));
     }
 
@@ -3254,7 +3260,7 @@ assert(true, "ok")"#);
             "fn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\nadd(1)",
         );
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].span, Some(Span { line: 4, col: 1 }));
+        assert_eq!(errors[0].span, Some(Span { line: 4, col: 1, file: 0 }));
     }
     #[test]
     fn trait_impl_satisfying_its_trait_has_no_errors() {

@@ -75,6 +75,12 @@ fn test_add_negative() { assert_eq(add(-1, 1), 0) }
 - The file is compiled once. Its own `fn main` is **not** run (`oxidized run` is
   unaffected: test functions are ordinary functions there). `import` works as usual,
   so a test file can `import "../src/app.ox"` and test the real code.
+  A file that declares host-provided `fn native` functions (an embedded game's rules, say) can be
+  imported and tested too: under `oxidized test` each native gets a stand-in that panics with
+  "native function `name` is implemented by the host engine and is not available under `oxidized test`",
+  so pure functions are fully testable and a test that reaches host code fails loudly instead of
+  seeing made-up data. (Functions that call the host, e.g. through `host_rng()`, cannot be tested
+  until natives can be mocked.)
 - Each test runs in isolation under a panic guard on a big stack: a failing,
   panicking or `Err`-returning test is reported and the rest still run. A test
   that returns `Err(e)` fails with `e`; returning `Ok(..)` or nothing passes.

@@ -145,6 +145,22 @@ fn top_level_name(stmt: &Stmt) -> Option<&str> {
 /// still land in the same flat scope. `seen_aliases` holds every `as` alias
 /// used so far, mapped to the file it names, so reusing the same alias for
 /// two different files is caught the same way a flat name collision is.
+thread_local! {
+    /// Canonical paths of the files currently being parsed (the import chain). An import that
+    /// names one of them is a cycle and is skipped, even when it uses a new alias.
+    static IMPORT_STACK: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+}
+
+struct ImportStackGuard;
+
+impl Drop for ImportStackGuard {
+    fn drop(&mut self) {
+        IMPORT_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
 fn parse_file_with_imports(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
@@ -153,18 +169,42 @@ fn parse_file_with_imports(
 ) -> Result<Vec<Stmt>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-    let program = parse_source(&source).map_err(|e| format!("{} — in {}", e, path.display()))?;
+    IMPORT_STACK.with(|s| s.borrow_mut().push(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())));
+    let _import_guard = ImportStackGuard;
+    // Spans of an imported (non-entry) file are stamped with its file id so a
+    // later type error can say which file its line number refers to.
+    let file_id = if visited.len() <= 1 { 0 } else { crate::ast::register_file(&path.display().to_string()) };
+    let previous_file = crate::ast::set_current_file(file_id);
+    let parsed = parse_source(&source);
+    crate::ast::set_current_file(previous_file);
+    let program = parsed.map_err(|e| format!("{} — in {}", e, path.display()))?;
     let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
 
     let mut resolved = Vec::new();
     for stmt in program {
         if let StmtKind::Import { path: import_path, alias } = &stmt.kind {
             let target = dir.join(import_path);
-            let canonical = target
-                .canonicalize()
-                .map_err(|e| format!("cannot resolve import \"{import_path}\" from {}: {e}", path.display()))?;
-            if !visited.insert(canonical) {
-                continue; // already imported somewhere in this graph
+            let canonical = target.canonicalize().map_err(|e| {
+                format!(
+                    "cannot resolve import {:?} (line {}) from {}: {e}",
+                    import_path,
+                    stmt.span.line,
+                    path.display()
+                )
+            })?;
+            if IMPORT_STACK.with(|s| s.borrow().contains(&canonical)) {
+                continue; // import cycle: that file is already being expanded further up the chain
+            }
+            let already_seen = !visited.insert(canonical.clone());
+            if already_seen {
+                match alias {
+                    // a plain re-import (diamond / cycle): its names are already in scope
+                    None => continue,
+                    // the same alias for the same file again: nothing new to add
+                    Some(a) if seen_aliases.get(a).and_then(|o| o.canonicalize().ok()).as_ref() == Some(&canonical) => continue,
+                    // a NEW alias for a file already imported: it still needs its own namespaced copy
+                    Some(_) => {}
+                }
             }
             // An aliased import's own subtree gets an isolated `seen_names`
             // — its declarations (and anything it transitively imports
@@ -172,6 +212,13 @@ fn parse_file_with_imports(
             // of joining the shared flat namespace, so they must never be
             // checked against (or pollute) the caller's `seen_names`.
             let mut imported = match alias {
+                Some(_) if already_seen => {
+                    // fresh cycle guard (two entries so the nested parse is never mistaken for the entry file)
+                    let mut fresh: HashSet<PathBuf> = HashSet::new();
+                    fresh.insert(canonical.clone());
+                    fresh.insert(PathBuf::from("<alias re-import>"));
+                    parse_file_with_imports(&target, &mut fresh, &mut HashMap::new(), seen_aliases)?
+                }
                 Some(_) => parse_file_with_imports(&target, visited, &mut HashMap::new(), seen_aliases)?,
                 None => parse_file_with_imports(&target, visited, seen_names, seen_aliases)?,
             };
@@ -306,8 +353,15 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
             }
         }
         Expr::Lambda { body, .. } => qualify_stmts(body, alias, names),
-        Expr::EnumInit { enum_name, args, .. } => {
-            qualify_name(enum_name, alias, names);
+        Expr::EnumInit { enum_name, variant, args } => {
+            // `c::val(..)` parses as an enum construction; when `c` is a nested import alias
+            // the function `c::val` was already qualified into `names`, so its call site needs
+            // the outer alias in front of `c` too.
+            if names.contains(&format!("{enum_name}::{variant}")) {
+                *enum_name = format!("{alias}::{enum_name}");
+            } else {
+                qualify_name(enum_name, alias, names);
+            }
             for a in args {
                 qualify_expr(a, alias, names);
             }
@@ -696,8 +750,50 @@ pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> 
     if let Some(i) = rust.find("\n#[cfg(not(target_arch = \"wasm32\"))]\nfn main() {") {
         rust.truncate(i + 1);
     }
+    rust.push_str(&native_test_stubs(&program));
     rust.push_str(&test_harness(&tests));
     Ok((rust, tests))
+}
+
+/// Under `oxidized test` there is no embedding host, so a program that declares `fn native`
+/// functions (the game rules do) would not even compile: the generated code imports
+/// `crate::__oxidized_natives`, which only the host provides. This emits that module with one
+/// stand-in per declared native. Parameters are generic (any argument type is accepted), the
+/// return type follows the declaration, and calling a stand-in panics with a message naming
+/// the native, so a test that reaches host code fails loudly instead of seeing fake data.
+fn native_test_stubs(program: &[Stmt]) -> String {
+    let mut fns = String::new();
+    for s in program {
+        let StmtKind::Fn(fd) = &s.kind else { continue };
+        if !fd.is_native {
+            continue;
+        }
+        let gens: Vec<String> = (0..fd.params.len()).map(|i| format!("T{i}")).collect();
+        let params: Vec<String> = (0..fd.params.len()).map(|i| format!("_a{i}: T{i}")).collect();
+        let generics = if gens.is_empty() { String::new() } else { format!("<{}>", gens.join(", ")) };
+        let ret = match &fd.return_type {
+            None => "()",
+            Some(TypeAnn::Name(n)) => match n.as_str() {
+                "Int" | "i64" | "i32" | "u32" | "u64" | "usize" => "i64",
+                "Float" | "f64" | "f32" => "f64",
+                "Bool" | "bool" => "bool",
+                "String" | "str" => "String",
+                _ => "DynamicValue",
+            },
+            Some(_) => "DynamicValue",
+        };
+        fns.push_str(&format!(
+            "    pub fn {name}{generics}({params}) -> {ret} {{ panic!(\"native function `{name}` is implemented by the host engine and is not available under `oxidized test`\") }}\n",
+            name = fd.name,
+            generics = generics,
+            params = params.join(", "),
+            ret = ret
+        ));
+    }
+    if fns.is_empty() {
+        return String::new();
+    }
+    format!("\n#[allow(dead_code, unused_variables)]\npub mod __oxidized_natives {{\n    use super::*;\n{fns}}}\n")
 }
 
 fn test_harness(tests: &[String]) -> String {
