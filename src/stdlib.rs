@@ -1351,5 +1351,22 @@ pub fn __ox_with_lock(name: DynamicValue, f: DynamicValue) -> DynamicValue {
     };
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     func.call(Vec::new())
+// assert_eq(a, b) / assert_ne(a, b): panic with both values when the check fails.
+pub fn __ox_assert_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    if a != b {
+        let (l, r) = (a.to_string(), b.to_string());
+        if l == r {
+            panic!("assert_eq failed: left={} ({:?}), right={} ({:?})", l, a, r, b);
+        }
+        panic!("assert_eq failed: left={}, right={}", l, r);
+    }
+    DynamicValue::None
+}
+
+pub fn __ox_assert_ne(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    if a == b {
+        panic!("assert_ne failed: both sides are {}", a.to_string());
+    }
+    DynamicValue::None
 }
 "##;

@@ -637,6 +637,225 @@ fn parse_location(line: &str) -> Option<(usize, usize)> {
     Some((ln.trim().parse().ok()?, col.parse().ok()?))
 }
 
+// ------------------------------------------------------------- test runner
+//
+// `oxidized test`: every top-level `fn test_*()` with no parameters is a
+// test. The program is transpiled once, its own `main` wrapper is dropped, and
+// a generated harness `main` runs each test under `catch_unwind` on a big
+// stack (like the real `main`). The harness reports through markers on stdout
+// delimited by U+0001 (which program output will not contain), so whatever a
+// test prints is captured per test and never confused with the report.
+
+/// What happened to one test.
+#[derive(Debug, Clone)]
+pub struct TestOutcome {
+    pub name: String,
+    pub passed: bool,
+    /// Failure reason (empty when passed).
+    pub message: String,
+    /// Everything the test printed to stdout.
+    pub output: String,
+}
+
+fn is_test_fn(fd: &FunctionDef) -> bool {
+    fd.name.starts_with("test_") && fd.params.is_empty() && fd.type_params.is_empty() && !fd.is_native
+}
+
+/// Transpiles `path` (resolving imports) for testing. Returns the Rust source
+/// ending in the test harness, plus the discovered test names in source order.
+pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> {
+    let mut visited = HashSet::new();
+    if let Ok(canonical) = path.canonicalize() {
+        visited.insert(canonical);
+    }
+    let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    check_program(&mut program)?;
+    let tests: Vec<String> = program
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Fn(fd) if is_test_fn(fd) => Some(fd.name.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::consteval::fold(&mut program);
+    let mut rust = transpile(&program);
+    // Drop the program's own entry point: tests replace `main`.
+    if let Some(i) = rust.find("\n#[cfg(not(target_arch = \"wasm32\"))]\nfn main() {") {
+        rust.truncate(i + 1);
+    }
+    rust.push_str(&test_harness(&tests));
+    Ok((rust, tests))
+}
+
+fn test_harness(tests: &[String]) -> String {
+    let mut h = String::from(
+        r##"
+// ---- generated test harness ----
+#[allow(dead_code)]
+trait __OxTestOut { fn __ox_test_out(self) -> DynamicValue; }
+impl __OxTestOut for () { fn __ox_test_out(self) -> DynamicValue { DynamicValue::None } }
+impl __OxTestOut for DynamicValue { fn __ox_test_out(self) -> DynamicValue { self } }
+impl __OxTestOut for i64 { fn __ox_test_out(self) -> DynamicValue { DynamicValue::Int(self) } }
+impl __OxTestOut for f64 { fn __ox_test_out(self) -> DynamicValue { DynamicValue::Float(self) } }
+impl __OxTestOut for bool { fn __ox_test_out(self) -> DynamicValue { DynamicValue::Bool(self) } }
+impl __OxTestOut for String { fn __ox_test_out(self) -> DynamicValue { DynamicValue::Str(self) } }
+
+fn __ox_test_run_all() {
+    use std::io::Write;
+    let filter: Option<String> = std::env::var("OX_TEST_FILTER").ok().filter(|f| !f.is_empty());
+    std::panic::set_hook(Box::new(|_| {}));
+    let tests: Vec<(&str, Box<dyn Fn() -> DynamicValue>)> = vec![
+"##,
+    );
+    for t in tests {
+        h.push_str(&format!(
+            "        (\"{t}\", Box::new(|| __OxTestOut::__ox_test_out({t}()))),\n"
+        ));
+    }
+    h.push_str(
+        r##"    ];
+    for (name, f) in tests.iter() {
+        if let Some(flt) = &filter {
+            if !name.contains(flt.as_str()) {
+                continue;
+            }
+        }
+        print!("\u{1}OXT-START {}\u{1}", name);
+        let _ = std::io::stdout().flush();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+        let verdict = match r {
+            Ok(DynamicValue::Enum(ref n, ref v, ref p)) if n == "Result" && v == "Err" => {
+                format!("FAIL returned Err: {}", p[0].to_string())
+            }
+            Ok(_) => "PASS".to_string(),
+            Err(e) => {
+                let msg = if let Some(s) = e.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = e.downcast_ref::<&str>() {
+                    s.to_string()
+                } else {
+                    "test panicked".to_string()
+                };
+                format!("FAIL {}", msg)
+            }
+        };
+        print!("\u{1}OXT-END {} {}\u{1}", name, verdict.replace('\u{1}', " "));
+        let _ = std::io::stdout().flush();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    let run = || { __ox_set_stack_base(); __ox_test_run_all(); };
+    match std::thread::Builder::new().stack_size(1 << 30).spawn(run) {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                std::process::exit(101);
+            }
+        }
+        Err(_) => __ox_test_run_all(),
+    }
+}
+#[cfg(target_arch = "wasm32")]
+fn main() { __ox_test_run_all(); }
+"##,
+    );
+    h
+}
+
+/// Parses the harness's stdout into per-test outcomes. A test that started but
+/// never finished (it called `exit`, aborted or crashed) is a failure, and the
+/// tests after it are reported as not run.
+fn parse_test_stdout(stdout: &str, expected: &[String], filter: Option<&str>, exit_note: &str) -> Vec<TestOutcome> {
+    let mut outcomes: Vec<TestOutcome> = Vec::new();
+    let mut current: Option<(String, String)> = None; // (name, output so far)
+    for (i, seg) in stdout.split('\u{1}').enumerate() {
+        if i % 2 == 0 {
+            if let Some((_, out)) = current.as_mut() {
+                out.push_str(seg);
+            }
+            continue;
+        }
+        if let Some(name) = seg.strip_prefix("OXT-START ") {
+            current = Some((name.to_string(), String::new()));
+        } else if let Some(rest) = seg.strip_prefix("OXT-END ") {
+            let (name, verdict) = rest.split_once(' ').unwrap_or((rest, ""));
+            let out = current.take().map(|(_, o)| o).unwrap_or_default();
+            let (passed, message) = match verdict.strip_prefix("FAIL ") {
+                Some(m) => (false, m.to_string()),
+                None => (true, String::new()),
+            };
+            outcomes.push(TestOutcome { name: name.to_string(), passed, message, output: out });
+        }
+    }
+    if let Some((name, out)) = current {
+        outcomes.push(TestOutcome {
+            name,
+            passed: false,
+            message: format!("the test process ended before the test finished ({exit_note})"),
+            output: out,
+        });
+    }
+    let ran: HashSet<&str> = outcomes.iter().map(|o| o.name.as_str()).collect();
+    let missing: Vec<TestOutcome> = expected
+        .iter()
+        .filter(|n| filter.is_none_or(|f| n.contains(f)) && !ran.contains(n.as_str()))
+        .map(|n| TestOutcome {
+            name: n.clone(),
+            passed: false,
+            message: "not run: an earlier test ended the process".to_string(),
+            output: String::new(),
+        })
+        .collect();
+    outcomes.extend(missing);
+    outcomes
+}
+
+/// Compiles and runs the tests of one `.ox` file. `Err` is a compile error.
+pub fn run_tests_file(path: &Path, filter: Option<&str>) -> Result<Vec<TestOutcome>, String> {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (rust, tests) = compile_tests_file(path)?;
+    if tests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let work_dir = std::env::temp_dir().join("oxidized_test");
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("tests");
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let unique = format!("{}_{}_{}", stem, std::process::id(), n);
+    let rs_path = work_dir.join(format!("{unique}.rs"));
+    let bin_path = work_dir.join(format!("_ox_bin_{unique}"));
+    std::fs::write(&rs_path, rust).map_err(|e| e.to_string())?;
+    // Warnings in generated code are noise here; rustc's output is shown only if the build fails.
+    let built = Command::new("rustc")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-A")
+        .arg("warnings")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !built.status.success() {
+        return Err(format!(
+            "rustc failed compiling the generated test program for '{}':
+{}",
+            path.display(),
+            String::from_utf8_lossy(&built.stderr)
+        ));
+    }
+    let out = Command::new(&bin_path)
+        .env("OX_TEST_FILTER", filter.unwrap_or(""))
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&rs_path);
+    let _ = std::fs::remove_file(&bin_path);
+    let note = match out.status.code() {
+        Some(c) => format!("exit code {c}"),
+        None => "killed by a signal".to_string(),
+    };
+    Ok(parse_test_stdout(&String::from_utf8_lossy(&out.stdout), &tests, filter, &note))
+}
+
 #[cfg(test)]
 mod source_context_tests {
     use super::*;
