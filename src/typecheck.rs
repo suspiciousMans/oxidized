@@ -1037,6 +1037,7 @@ const BUILTIN_FNS: &[&str] = &[
     "split_lines", "pad_left", "pad_right", "repeat", "format_float", "trim_start", "trim_end",
     "http_get", "http_serve", "route_match", "query_parse",
     "cookie_parse", "sha256", "hmac_sha256", "const_time_eq", "random_hex",
+    "http_serve_pool", "with_lock",
 ];
 
 /// Fixed argument counts of the runtime-library builtins (`print` and
@@ -1950,6 +1951,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             "call to builtin `{name}` has {} argument(s), expected {want}",
                             args.len()
                         ));
+                    }
+                    if name == "http_serve_pool" && args.len() == 3 {
+                        let ok = matches!(&args[2], Expr::Ident(n)
+                            if scope.funcs.get(n).is_some_and(|(ps, _)| ps.len() == 1));
+                        if !ok {
+                            push_diag(errors, span,
+                                "http_serve_pool: the handler must be the name of a top-level fn with exactly one parameter (closures are not allowed: each worker thread needs its own copy of the handler)".to_string());
+                        }
                     }
                     return;
                 }
