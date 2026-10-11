@@ -1193,6 +1193,9 @@ fn main() {
 | `repeat(s, n)`, `trim_start(s)`, `trim_end(s)` | as named (`n <= 0` gives `""`) |
 | `format_float(x, digits)` | fixed decimals (Int accepted); `digits` clamped to 0..100 |
 | `http_get(url)` | `Ok(Map)` with `status` (Int), `headers` (Map, lower-cased names) and `body` |
+| `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` gets a Map `{method, path, query, headers, body}` and returns a String (sent as 200) or a Map `{status, body, headers}`. `Err` only if the port can't be bound |
+| `route_match(pattern, path)` | `Ok(Map)` of params or `Err("no match")`. `:name` binds one (percent-decoded) segment, a final `*` binds the rest under `"*"`; empty segments are ignored |
+| `query_parse(query)` | Map of decoded String values from `a=1&b=x%20y` (`+` is a space; no `=` gives `""`; last duplicate wins) |
 
 Deliberate limits:
 
@@ -1200,6 +1203,12 @@ Deliberate limits:
   `http://` only, no TLS** (`https://` URLs return an `Err` saying so), no
   redirects, no IPv6 literals, 20 s connect/read timeouts, bodies up to
   64 MiB; it understands `Content-Length`, chunked and read-until-close bodies.
+- `http_serve` does socket I/O on a thread per connection (256 at once, then 503) but runs the
+  handler on the calling thread, one request at a time, because values are `Rc`-based. A handler
+  panic becomes a 500 and the server keeps going. Localhost only, no TLS, no keep-alive; `exit(n)`
+  in a handler stops the server. Unavailable under `--wasm`.
+- `write_file` is atomic: it writes a temp file beside the target, flushes it, then renames it over
+  the target, so a crash leaves the old contents rather than a truncated file.
 - Under `--wasm` the file, env, time and JSON builtins work, but WASI has no
   working directory: only **absolute** file paths resolve (the runner
   preopens `/`). `http_get` returns an `Err` mentioning wasm. `sleep_ms`

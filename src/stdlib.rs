@@ -39,7 +39,30 @@ pub fn __ox_read_file(path: DynamicValue) -> DynamicValue {
 pub fn __ox_write_file(path: DynamicValue, text: DynamicValue) -> DynamicValue {
     let p = __ox_str_arg(&path, "write_file");
     let t = __ox_str_arg(&text, "write_file");
-    __ox_io_result(std::fs::write(&p, t).map(|_| DynamicValue::None), &p)
+    __ox_io_result(__ox_write_atomic(&p, t.as_bytes()).map(|_| DynamicValue::None), &p)
+}
+
+// Writes `data` to a temp file beside `path`, flushes it to disk, then renames
+// it over `path`, so a crash mid-write leaves the old file intact rather than
+// a truncated one. The temp file is removed if anything fails.
+fn __ox_write_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    // std::process::id() panics on wasm; there the counter alone is unique (single-threaded).
+    let pid = if cfg!(target_family = "wasm") { 0 } else { std::process::id() };
+    let tmp = format!("{}.oxtmp{}_{}", path, pid, SEQ.fetch_add(1, Ordering::SeqCst));
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn __ox_append_file(path: DynamicValue, text: DynamicValue) -> DynamicValue {
@@ -926,5 +949,80 @@ pub fn __ox_http_serve(port: DynamicValue, handler: DynamicValue) -> DynamicValu
         let _ = rtx.send(reply);
     }
     __ox_result_ok(DynamicValue::None)
+}
+// ----------------------------------------------------------------- routing
+// Percent-decodes `s` (`+` becomes a space only when `plus` is set, i.e. in
+// query strings). Malformed escapes are kept literally.
+fn __ox_pct_decode(s: &str, plus: bool) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(v) = hex {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        if c == b'+' && plus {
+            out.push(b' ');
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// route_match("/api/items/:id", "/api/items/7") -> Ok({"id": "7"}); a
+// non-matching path is Err("no match"). `:name` binds one segment (decoded),
+// a final `*` binds the rest of the path under the key "*". Empty segments
+// (leading, trailing or doubled slashes) are ignored, so "/a/" matches "/a".
+pub fn __ox_route_match(pattern: DynamicValue, path: DynamicValue) -> DynamicValue {
+    let pat = __ox_str_arg(&pattern, "route_match");
+    let pth = __ox_str_arg(&path, "route_match");
+    let psegs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let tsegs: Vec<&str> = pth.split('/').filter(|s| !s.is_empty()).collect();
+    let mut params: Vec<(DynamicValue, DynamicValue)> = Vec::new();
+    for (i, ps) in psegs.iter().enumerate() {
+        if *ps == "*" && i == psegs.len() - 1 {
+            let rest = if i <= tsegs.len() { tsegs[i..].join("/") } else { String::new() };
+            params.push((DynamicValue::Str("*".to_string()), DynamicValue::Str(__ox_pct_decode(&rest, false))));
+            return __ox_result_ok(__ox_map_from(params));
+        }
+        if i >= tsegs.len() {
+            return __ox_result_err("no match".to_string());
+        }
+        if let Some(name) = ps.strip_prefix(':') {
+            params.push((DynamicValue::Str(name.to_string()), DynamicValue::Str(__ox_pct_decode(tsegs[i], false))));
+        } else if *ps != tsegs[i] {
+            return __ox_result_err("no match".to_string());
+        }
+    }
+    if tsegs.len() != psegs.len() {
+        return __ox_result_err("no match".to_string());
+    }
+    __ox_result_ok(__ox_map_from(params))
+}
+
+// query_parse("a=1&b=x%20y") -> {"a": "1", "b": "x y"}. Values are Strings;
+// a key without `=` maps to ""; a repeated key keeps the last value.
+pub fn __ox_query_parse(query: DynamicValue) -> DynamicValue {
+    let q = __ox_str_arg(&query, "query_parse");
+    let mut pairs: Vec<(DynamicValue, DynamicValue)> = Vec::new();
+    for part in q.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.find('=') {
+            Some(i) => (&part[..i], &part[i + 1..]),
+            None => (part, ""),
+        };
+        pairs.push((DynamicValue::Str(__ox_pct_decode(k, true)), DynamicValue::Str(__ox_pct_decode(v, true))));
+    }
+    __ox_map_from(pairs)
 }
 "##;

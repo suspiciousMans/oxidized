@@ -446,6 +446,7 @@ fn builtin_arity_is_checked_for_every_new_builtin() {
         ("sleep_ms", 1), ("json_parse", 1), ("json_stringify", 1), ("json_pretty", 1),
         ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
         ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
+        ("route_match", 2), ("query_parse", 1),
     ];
     for (name, arity) in cases {
         for n in [*arity + 1, arity.saturating_sub(1)] {

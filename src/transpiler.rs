@@ -3466,6 +3466,7 @@ pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("sleep_ms", 1), ("json_parse", 1), ("json_stringify", 1), ("json_pretty", 1),
     ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
     ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
+    ("route_match", 2), ("query_parse", 1),
 ];
 
 fn stdlib_builtin_arity(name: &str) -> Option<usize> {
