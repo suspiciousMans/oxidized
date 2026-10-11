@@ -32,8 +32,10 @@ fn expand(stmts: &mut [Stmt], inherited: &Defaults) {
             StmtKind::ImplTraitFor { trait_name, methods, .. } => {
                 for default in defaults.get(trait_name).into_iter().flatten() {
                     if !methods.iter().any(|m| m.name == default.name) {
-                        let mut inherited_method = default.clone();
-                        inherited_method.is_default = false;
+                        let inherited_method = default.clone();
+                        // Stays `is_default`: the checker has already checked this
+                        // body once, against the trait alone (`check_default_method`),
+                        // and skips the per-impl copies so an error isn't repeated.
                         methods.push(inherited_method);
                     }
                 }

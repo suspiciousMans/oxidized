@@ -327,3 +327,91 @@ fn main() {{ let h = Holder(v: 1)\n print(h.put(Tri(b: 1.0))) }}
     let e = src_err(&src);
     assert!(e.contains("doesn't implement trait `Shape`"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// (d) default-method bodies are checked once, against the trait alone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn d_uninherited_default_body_is_still_checked() {
+    // The only impl overrides `twice`, so no copy of the default ever exists.
+    let src = r#"
+trait T {
+    fn base(self) -> Int
+    fn twice(self) -> Int { return undefined_name + self.base() }
+}
+struct S { n: Int }
+impl T for S {
+    fn base(self) -> Int { return self.n }
+    fn twice(self) -> Int { return 2 }
+}
+fn main() { print(S(n: 1).twice()) }
+"#;
+    let e = src_err(src);
+    assert!(e.contains("undefined_name"), "{e}");
+}
+
+#[test]
+fn d_trait_with_no_impls_has_its_default_checked() {
+    let src = r#"
+trait T {
+    fn base(self) -> Int
+    fn twice(self) -> Int { return self.missing() }
+}
+fn main() { print(1) }
+"#;
+    let e = src_err(src);
+    assert!(e.contains("missing"), "{e}");
+}
+
+#[test]
+fn d_error_in_inherited_default_is_reported_once_for_many_impls() {
+    let src = r#"
+trait T {
+    fn base(self) -> Int
+    fn twice(self) -> Int { return undefined_name }
+}
+struct A { n: Int }
+struct B { n: Int }
+struct C { n: Int }
+impl T for A { fn base(self) -> Int { return 1 } }
+impl T for B { fn base(self) -> Int { return 2 } }
+impl T for C { fn base(self) -> Int { return 3 } }
+fn main() { print(A(n: 1).twice()) }
+"#;
+    let e = src_err(src);
+    assert_eq!(e.matches("undefined variable").count(), 1, "{e}");
+}
+
+#[test]
+fn d_default_may_call_declared_and_other_default_methods() {
+    let src = r#"
+trait T {
+    fn base(self) -> Int
+    fn twice(self) -> Int { return self.base() * 2 }
+    fn quad(self) -> Int { return self.twice() * 2 }
+}
+struct A { n: Int }
+impl T for A { fn base(self) -> Int { return self.n } }
+fn main() { print(A(n: 3).quad()) }
+"#;
+    assert_eq!(run_src(src, "d_ok"), "12");
+}
+
+#[test]
+fn d_default_calling_a_method_the_trait_does_not_declare_is_rejected() {
+    let src = r#"
+trait T {
+    fn base(self) -> Int
+    fn twice(self) -> Int { return self.extra() }
+}
+struct A { n: Int }
+impl T for A {
+    fn base(self) -> Int { return self.n }
+}
+impl A { fn extra(self) -> Int { return 1 } }
+fn main() { print(A(n: 3).twice()) }
+"#;
+    let e = src_err(src);
+    assert!(e.contains("extra"), "{e}");
+}

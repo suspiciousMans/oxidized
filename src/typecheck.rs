@@ -1244,6 +1244,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         }
         StmtKind::TraitDef { name, methods } => {
             check_trait_def(name, methods, scope, errors, span);
+            for fd in methods.iter().filter(|m| m.is_default) {
+                check_default_method(name, fd, scope, errors, span);
+            }
         }
         StmtKind::ImplTraitFor { trait_name, struct_name, methods } => {
             check_trait_impl(trait_name, struct_name, methods, scope, errors, span);
@@ -1365,6 +1368,10 @@ fn check_impl_methods(
     span: Span,
 ) {
     for fd in methods {
+        // An inherited trait default was checked once against the trait.
+        if fd.is_default {
+            continue;
+        }
         for (pname, _) in &fd.params {
             check_binding_name(pname, "a parameter name", errors, span);
         }
@@ -1524,6 +1531,52 @@ fn check_trait_def(
             ));
         }
     }
+}
+
+/// A trait's default method body, checked once with a receiver that is only
+/// known to implement the trait itself (so `self.m()` must be a method the
+/// trait declares, exactly as for a `T: Trait` parameter). Impls that inherit
+/// the default carry a copy that `check_impl_methods` skips.
+fn check_default_method(
+    trait_name: &str,
+    fd: &crate::ast::FunctionDef,
+    scope: &Scope,
+    errors: &mut Vec<Diagnostic>,
+    span: Span,
+) {
+    let mut inner = Scope::new();
+    inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
+    inner.funcs = scope.funcs.clone();
+    inner.structs = scope.structs.clone();
+    inner.methods = scope.methods.clone();
+    inner.method_return_structs = scope.method_return_structs.clone();
+    inner.method_operand_types = scope.method_operand_types.clone();
+    inner.mutating_methods = scope.mutating_methods.clone();
+    inner.enums = scope.enums.clone();
+    inner.generic_funcs = scope.generic_funcs.clone();
+    inner.generic_structs = scope.generic_structs.clone();
+    inner.traits = scope.traits.clone();
+    inner.trait_impls = scope.trait_impls.clone();
+    register_fn_signatures(&fd.body, &mut inner.funcs);
+    register_struct_defs(&fd.body, &mut inner.structs);
+    register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
+    register_enum_defs(&fd.body, &mut inner.enums);
+    register_generic_funcs(&fd.body, &mut inner.generic_funcs);
+    register_generic_structs(&fd.body, &mut inner.generic_structs);
+    register_trait_defs(&fd.body, &mut inner.traits);
+    register_trait_impls(&fd.body, &mut inner.trait_impls);
+    for (pname, pty) in &fd.params {
+        inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
+        if pname == "self" {
+            inner.type_bounds.insert(pname.clone(), vec![trait_name.to_string()]);
+        } else if let Some(t) = pty {
+            inner.track_named_type(pname, t);
+        }
+    }
+    check_duplicate_defs(&fd.body, errors);
+    check_struct_types(&fd.body, &inner, errors);
+    check_return_paths(fd, errors, span);
+    check_stmts(&fd.body, &mut inner, errors);
 }
 
 /// The contract half of `impl Trait for Struct`: the trait and struct both
