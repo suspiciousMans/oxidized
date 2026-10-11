@@ -187,7 +187,12 @@ impl<'a> Parser<'a> {
                     self.destructure(p, elem, span, err_idx, out)?;
                 }
             }
-            Pattern::Literal(_) | Pattern::EnumVariant { .. } => {
+            Pattern::Literal(_)
+            | Pattern::EnumVariant { .. }
+            | Pattern::Variant { .. }
+            | Pattern::Fields { .. }
+            | Pattern::Struct { .. }
+            | Pattern::Guarded(..) => {
                 return Err(format!(
                     "a `let` pattern can only contain names, `_` and nested tuples{}",
                     self.loc_at(err_idx)
@@ -628,6 +633,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::LBrace)?;
         let mut variants = Vec::new();
+        let mut variant_fields: Vec<(String, Vec<String>)> = Vec::new();
         if self.peek() != Some(&Token::RBrace) {
             loop {
                 let err_idx = self.pos.saturating_sub(1);
@@ -653,6 +659,11 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(Token::RParen)?;
+                } else if self.peek() == Some(&Token::LBrace) {
+                    // Struct-style variant: `V { field: Type, ... }`.
+                    let (names, types) = self.parse_struct_variant_fields(&variant_name)?;
+                    payload = types;
+                    variant_fields.push((variant_name.clone(), names));
                 }
                 variants.push((variant_name, payload));
                 if self.peek() == Some(&Token::Comma) {
@@ -667,7 +678,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::EnumDef { name, variants })
+        Ok(StmtKind::EnumDef { name, variants, variant_fields })
     }
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
@@ -1169,6 +1180,11 @@ impl<'a> Parser<'a> {
             Token::Str(s) => Ok(Pattern::Literal(Literal::Str(s.clone()))),
             Token::True => Ok(Pattern::Literal(Literal::Bool(true))),
             Token::False => Ok(Pattern::Literal(Literal::Bool(false))),
+            Token::Minus => match self.bump() {
+                Token::Int(n) => Ok(Pattern::Literal(Literal::Int(-*n))),
+                Token::Float(n) => Ok(Pattern::Literal(Literal::Float(-*n))),
+                other => Err(format!("expected a number after `-` in a pattern, found {:?}{}", other, self.loc_at(err_idx))),
+            },
             Token::Ident(name) if name == "_" => Ok(Pattern::Wildcard),
             Token::LParen => {
                 let mut items = Vec::new();
@@ -1189,7 +1205,9 @@ impl<'a> Parser<'a> {
                 Ok(Pattern::Tuple(items))
             }
             Token::Ident(name) => {
+                let name = name.clone();
                 let mut variant = name.clone();
+                let mut enum_name = None;
                 if self.peek() == Some(&Token::ColonColon) {
                     self.bump();
                     let err_idx = self.pos.saturating_sub(1);
@@ -1197,37 +1215,48 @@ impl<'a> Parser<'a> {
                         Token::Ident(v) => v.clone(),
                         other => return Err(format!("expected variant name after `::` in pattern, found {:?}{}", other, self.loc_at(err_idx))),
                     };
+                    enum_name = Some(name.clone());
                 }
                 if self.peek() == Some(&Token::LParen) {
                     self.bump();
-                    let bindings = self.parse_pattern_bindings()?;
-                    Ok(Pattern::EnumVariant { variant, bindings })
-                } else if &variant != name {
+                    let subs = self.parse_pattern_list()?;
+                    // Payloads that are all plain names keep the flat form.
+                    let flat: Option<Vec<String>> = subs
+                        .iter()
+                        .map(|p| match p {
+                            Pattern::Binding(n) => Some(n.clone()),
+                            Pattern::Wildcard => Some("_".to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    match flat {
+                        Some(bindings) => Ok(Pattern::EnumVariant { variant, bindings }),
+                        None => Ok(Pattern::Variant { variant, subs }),
+                    }
+                } else if self.peek() == Some(&Token::LBrace) {
+                    self.bump();
+                    let (fields, rest) = self.parse_pattern_fields()?;
+                    Ok(Pattern::Fields { enum_name, name: variant, fields, rest })
+                } else if variant != name {
                     // `Enum::Variant` with no parens — unambiguous (a plain
                     // `Binding` never contains `::`), so a zero-payload
                     // variant doesn't need the empty-parens rule here.
                     Ok(Pattern::EnumVariant { variant, bindings: Vec::new() })
                 } else {
-                    Ok(Pattern::Binding(name.clone()))
+                    Ok(Pattern::Binding(name))
                 }
             }
             other => Err(format!("unexpected token {:?} in pattern{}", other, self.loc_at(err_idx))),
         }
     }
 
-    /// A variant pattern's binding-name list up to (and consuming) the
-    /// closing `)`. The opening `(` must already have been consumed. Each
-    /// binding is a plain name — no nested patterns in v1.
-    fn parse_pattern_bindings(&mut self) -> Result<Vec<String>, String> {
-        let mut bindings = Vec::new();
+    /// A comma-separated pattern list up to (and consuming) the closing
+    /// `)`; the opening `(` must already have been consumed.
+    fn parse_pattern_list(&mut self) -> Result<Vec<Pattern>, String> {
+        let mut subs = Vec::new();
         if self.peek() != Some(&Token::RParen) {
             loop {
-                let err_idx = self.pos.saturating_sub(1);
-                let name = match self.bump() {
-                    Token::Ident(n) => n.clone(),
-                    other => return Err(format!("expected binding name in pattern, found {:?}{}", other, self.loc_at(err_idx))),
-                };
-                bindings.push(name);
+                subs.push(self.parse_pattern()?);
                 if self.peek() == Some(&Token::Comma) {
                     self.bump();
                     // A trailing comma before the closer is allowed.
@@ -1240,7 +1269,75 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        Ok(bindings)
+        Ok(subs)
+    }
+
+    /// `field, other: pattern, ..` up to (and consuming) the closing `}` of
+    /// a struct-style pattern. A bare `field` is shorthand for
+    /// `field: field`.
+    fn parse_pattern_fields(&mut self) -> Result<(Vec<(String, Pattern)>, bool), String> {
+        let mut fields: Vec<(String, Pattern)> = Vec::new();
+        let mut rest = false;
+        while self.peek() != Some(&Token::RBrace) {
+            if self.peek() == Some(&Token::DotDot) {
+                self.bump();
+                rest = true;
+                break;
+            }
+            let err_idx = self.pos.saturating_sub(1);
+            let fname = match self.bump() {
+                Token::Ident(n) => n.clone(),
+                other => return Err(format!("expected a field name in struct pattern, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            if fields.iter().any(|(n, _)| n == &fname) {
+                return Err(format!("field `{fname}` appears twice in one pattern{}", self.loc_at(err_idx)));
+            }
+            let pat = if self.peek() == Some(&Token::Colon) {
+                self.bump();
+                self.parse_pattern()?
+            } else {
+                Pattern::Binding(fname.clone())
+            };
+            fields.push((fname, pat));
+            if self.peek() == Some(&Token::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(Token::RBrace)?;
+        Ok((fields, rest))
+    }
+
+    /// `{ field: Type, ... }` of a struct-style enum variant, starting at
+    /// the `{`. Returns the field names and their types in order.
+    fn parse_struct_variant_fields(&mut self, variant: &str) -> Result<(Vec<String>, Vec<TypeAnn>), String> {
+        self.expect(Token::LBrace)?;
+        let mut names: Vec<String> = Vec::new();
+        let mut types = Vec::new();
+        while self.peek() != Some(&Token::RBrace) {
+            let err_idx = self.pos.saturating_sub(1);
+            let fname = match self.bump() {
+                Token::Ident(n) => n.clone(),
+                other => return Err(format!("expected a field name in variant `{variant}`, found {:?}{}", other, self.loc_at(err_idx))),
+            };
+            if names.contains(&fname) {
+                return Err(format!("variant `{variant}` declares field `{fname}` twice{}", self.loc_at(err_idx)));
+            }
+            self.expect(Token::Colon)?;
+            types.push(self.parse_type_ann("type name in variant field")?);
+            names.push(fname);
+            if self.peek() == Some(&Token::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if names.is_empty() {
+            return Err(format!("struct-style variant `{variant}` needs at least one field; write it without braces{}", self.loc_at(self.pos.saturating_sub(1))));
+        }
+        self.expect(Token::RBrace)?;
+        Ok((names, types))
     }
 
     /// A string literal, with `{expr}` segments interpolated.
@@ -1366,7 +1463,12 @@ impl<'a> Parser<'a> {
                 self.expect(Token::LBrace)?;
                 let mut arms = Vec::new();
                 while self.peek() != Some(&Token::RBrace) {
-                    let pattern = self.parse_pattern()?;
+                    let mut pattern = self.parse_pattern()?;
+                    if self.peek() == Some(&Token::If) {
+                        self.bump();
+                        let guard = self.parse_expr()?;
+                        pattern = Pattern::Guarded(Box::new(pattern), Box::new(guard));
+                    }
                     self.expect(Token::FatArrow)?;
                     // `=> { stmts }` — a block arm; anything else is one expression.
                     let body = if self.peek() == Some(&Token::LBrace) {
@@ -1896,7 +1998,7 @@ mod tests {
         let src = "enum Shape {\n    Circle(Int),\n    Rect(Int, Int),\n    Point\n}";
         let stmts = parse(src).unwrap();
         match &stmts[0].kind {
-            StmtKind::EnumDef { name, variants } => {
+            StmtKind::EnumDef { name, variants, .. } => {
                 assert_eq!(name, "Shape");
                 assert_eq!(variants.len(), 3);
                 assert_eq!(variants[0].0, "Circle");

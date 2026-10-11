@@ -200,6 +200,34 @@ pub enum Pattern {
     /// each against its own sub-pattern (literal, `_`, a binding, or a
     /// nested tuple).
     Tuple(Vec<Pattern>),
+    /// `Variant(p1, p2)` / `Enum::Variant(p1, p2)` where at least one
+    /// sub-pattern is not a plain name (a nested variant, struct, tuple or
+    /// literal pattern). All-name payloads stay `EnumVariant` above.
+    Variant {
+        variant: String,
+        subs: Vec<Pattern>,
+    },
+    /// `Enum::Variant { field, other: pat, .. }` / `Name { x, y: 0 }` as
+    /// written; `patterns::resolve` rewrites it (before the checker runs)
+    /// into `Variant` (positional, in declaration order, missing fields
+    /// `_`) or `Struct`. `rest` is true when the source ended with `..`.
+    Fields {
+        enum_name: Option<String>,
+        name: String,
+        fields: Vec<(String, Pattern)>,
+        rest: bool,
+    },
+    /// A struct pattern: the value must be a struct called `name`, and each
+    /// listed field is matched against its sub-pattern. After
+    /// `patterns::resolve` it lists every declared field in declaration
+    /// order.
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
+    /// `pattern if guard` — only matches when the guard is true. Arms with a
+    /// guard never count towards exhaustiveness.
+    Guarded(Box<Pattern>, Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -423,6 +451,10 @@ pub enum StmtKind {
     EnumDef {
         name: String,
         variants: Vec<(String, Vec<TypeAnn>)>,
+        /// Field names of the struct-style variants (`V { a: T, b: U }`),
+        /// whose payload types are in `variants` in the same order.
+        /// Tuple-style variants have no entry.
+        variant_fields: Vec<(String, Vec<String>)>,
     },
     /// `impl StructName { fn method(self, ...) { ... } }` — static dispatch
     /// only (see `Expr::MethodCall`); each method transpiles to a free
