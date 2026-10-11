@@ -1198,6 +1198,10 @@ fn main() {
 | `format_float(x, digits)` | fixed decimals (Int accepted); `digits` clamped to 0..100 |
 | `http_get(url)` | `Ok(Map)` with `status` (Int), `headers` (Map, lower-cased names) and `body` |
 | `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` gets a Map `{method, path, query, headers, body}` and returns a String (sent as 200) or a Map `{status, body, headers}`. `Err` only if the port can't be bound |
+| `db_open(path)` | `Ok(handle)` (an Int) for a SQLite database file, created if missing; `":memory:"` is a private in-memory database. `Err` if the SQLite library can't be loaded or the file can't be opened |
+| `db_exec(db, sql, params)` | Runs SQL; `Ok(rows changed)`. `?` placeholders are bound from the List `params` (Int, Float, String, Bool as 0/1, `None` as NULL); the count must match. Without params `sql` may be a script of several statements |
+| `db_query(db, sql, params)` | `Ok(List)` of row Maps, column name to value: INTEGER is Int, REAL is Float, TEXT is String, NULL is `None`, BLOB is lowercase hex text. Exactly one statement |
+| `db_last_insert_id(db)`, `db_close(db)` | `Ok(rowid)` / `Ok(None)`. A closed or unknown handle is an `Err`, never a crash |
 | `route_match(pattern, path)` | `Ok(Map)` of params or `Err("no match")`. `:name` binds one (percent-decoded) segment, a final `*` binds the rest under `"*"`; empty segments are ignored |
 | `query_parse(query)` | Map of decoded String values from `a=1&b=x%20y` (`+` is a space; no `=` gives `""`; last duplicate wins) |
 | `cookie_parse(header)` | Map of decoded cookie values from a `Cookie` header (`a=1; b=2`); pairs without `=` are skipped, first duplicate wins |
@@ -1217,6 +1221,7 @@ Deliberate limits:
   panic becomes a 500 and the server keeps going. Localhost only, no TLS, no keep-alive; `exit(n)`
   in a handler stops the server. Unavailable under `--wasm`.
 - `http_serve` answers `400` malformed, `408` stalled (10 s idle read, 15 s for headers, 60 s for a body), `413` body over 16 MiB, `431` headers over 64 KiB, `503` over 256 connections. A response header whose value is a List of Strings is sent once per element (`"Set-Cookie": ["a=1", "b=2"]`).
+- **Databases** use the system SQLite library, loaded at run time (no crates, no link step), so programs that never call `db_*` need nothing. It is looked up in this order: the file named by `OXIDIZED_SQLITE_DLL` (used exclusively when set), `sqlite3.dll` on the normal DLL search path, then `%LOCALAPPDATA%\Programs\Python\Python*\DLLs\sqlite3.dll`. A missing library is an `Err` from `db_open` that says how to fix it. Windows only in this build (other targets get an `Err`). Values are always bound parameters, never spliced into the SQL, so `db_exec(db, "INSERT INTO t VALUES (?)", [user_input])` is injection-safe; build SQL text only from constants. `sqlite3_initialize` is called on load because some builds (Python's) crash without it. A busy database waits up to 5 s. Connections are process-wide handles that SQLite serializes, so for `http_serve_pool` open one connection per worker (call `db_open` inside the handler's first use) rather than sharing a handle across transactions.
 - `write_file` is atomic: it writes a temp file beside the target, flushes it, then renames it over
   the target, so a crash leaves the old contents rather than a truncated file.
 - Under `--wasm` the file, env, time and JSON builtins work, but WASI has no

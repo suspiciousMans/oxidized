@@ -1195,4 +1195,443 @@ pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
     out.truncate(want);
     DynamicValue::Str(__ox_hex(&out))
 }
+// ------------------------------------------------------------------ SQLite
+// Databases through the system SQLite library, loaded at RUNTIME with
+// LoadLibraryA/GetProcAddress (hand-declared, no crates, nothing to link), so a
+// program that never calls db_* needs nothing and a missing library is an
+// ordinary `Err` from db_open. Values always travel as bound parameters,
+// never spliced into SQL text. Windows only in this build.
+#[allow(dead_code)]
+mod __ox_sqlite {
+    pub enum Val {
+        Null,
+        Int(i64),
+        Float(f64),
+        Text(String),
+    }
+    pub type Row = Vec<(String, Val)>;
+
+    #[cfg(windows)]
+    mod imp {
+        use super::{Row, Val};
+        use std::ffi::{c_char, c_int, c_void, CStr, CString};
+        use std::sync::{Mutex, OnceLock};
+
+        extern "system" {
+            fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+
+        type Db = *mut c_void;
+        type Stmt = *mut c_void;
+        struct Api {
+            initialize: unsafe extern "C" fn() -> c_int,
+            open_v2: unsafe extern "C" fn(*const c_char, *mut Db, c_int, *const c_char) -> c_int,
+            close_v2: unsafe extern "C" fn(Db) -> c_int,
+            prepare_v2: unsafe extern "C" fn(Db, *const c_char, c_int, *mut Stmt, *mut *const c_char) -> c_int,
+            step: unsafe extern "C" fn(Stmt) -> c_int,
+            finalize: unsafe extern "C" fn(Stmt) -> c_int,
+            errmsg: unsafe extern "C" fn(Db) -> *const c_char,
+            bind_param_count: unsafe extern "C" fn(Stmt) -> c_int,
+            bind_int64: unsafe extern "C" fn(Stmt, c_int, i64) -> c_int,
+            bind_double: unsafe extern "C" fn(Stmt, c_int, f64) -> c_int,
+            bind_text: unsafe extern "C" fn(Stmt, c_int, *const c_char, c_int, isize) -> c_int,
+            bind_null: unsafe extern "C" fn(Stmt, c_int) -> c_int,
+            column_count: unsafe extern "C" fn(Stmt) -> c_int,
+            column_name: unsafe extern "C" fn(Stmt, c_int) -> *const c_char,
+            column_type: unsafe extern "C" fn(Stmt, c_int) -> c_int,
+            column_int64: unsafe extern "C" fn(Stmt, c_int) -> i64,
+            column_double: unsafe extern "C" fn(Stmt, c_int) -> f64,
+            column_text: unsafe extern "C" fn(Stmt, c_int) -> *const u8,
+            column_blob: unsafe extern "C" fn(Stmt, c_int) -> *const u8,
+            column_bytes: unsafe extern "C" fn(Stmt, c_int) -> c_int,
+            total_changes: unsafe extern "C" fn(Db) -> c_int,
+            last_insert_rowid: unsafe extern "C" fn(Db) -> i64,
+            busy_timeout: unsafe extern "C" fn(Db, c_int) -> c_int,
+        }
+
+        unsafe fn load_api(path: &str) -> Result<Api, String> {
+            let c = CString::new(path).map_err(|_| "path contains a NUL byte".to_string())?;
+            let h = LoadLibraryA(c.as_ptr());
+            if h.is_null() {
+                return Err(format!("cannot load `{}`", path));
+            }
+            macro_rules! sym {
+                ($name:literal) => {{
+                    let p = GetProcAddress(h, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return Err(format!("`{}` has no function {} (is it a real SQLite 3?)", path, $name));
+                    }
+                    std::mem::transmute(p)
+                }};
+            }
+            let api = Api {
+                initialize: sym!("sqlite3_initialize"),
+                open_v2: sym!("sqlite3_open_v2"),
+                close_v2: sym!("sqlite3_close_v2"),
+                prepare_v2: sym!("sqlite3_prepare_v2"),
+                step: sym!("sqlite3_step"),
+                finalize: sym!("sqlite3_finalize"),
+                errmsg: sym!("sqlite3_errmsg"),
+                bind_param_count: sym!("sqlite3_bind_parameter_count"),
+                bind_int64: sym!("sqlite3_bind_int64"),
+                bind_double: sym!("sqlite3_bind_double"),
+                bind_text: sym!("sqlite3_bind_text"),
+                bind_null: sym!("sqlite3_bind_null"),
+                column_count: sym!("sqlite3_column_count"),
+                column_name: sym!("sqlite3_column_name"),
+                column_type: sym!("sqlite3_column_type"),
+                column_int64: sym!("sqlite3_column_int64"),
+                column_double: sym!("sqlite3_column_double"),
+                column_text: sym!("sqlite3_column_text"),
+                column_blob: sym!("sqlite3_column_blob"),
+                column_bytes: sym!("sqlite3_column_bytes"),
+                total_changes: sym!("sqlite3_total_changes"),
+                last_insert_rowid: sym!("sqlite3_last_insert_rowid"),
+                busy_timeout: sym!("sqlite3_busy_timeout"),
+            };
+            // Some builds (e.g. Python's) omit auto-initialization: calling anything else first crashes.
+            let rc = (api.initialize)();
+            if rc != 0 {
+                return Err(format!("`{}`: sqlite3_initialize failed with code {}", path, rc));
+            }
+            Ok(api)
+        }
+
+        // Where to look: OXIDIZED_SQLITE_DLL (exclusively, if set), then the normal DLL search
+        // path (app dir, system dirs, PATH), then any Python 3 install's DLLs folder.
+        fn find_api() -> Result<Api, String> {
+            if let Ok(p) = std::env::var("OXIDIZED_SQLITE_DLL") {
+                return unsafe { load_api(&p) }.map_err(|e| format!("OXIDIZED_SQLITE_DLL: {}", e));
+            }
+            let mut tried: Vec<String> = vec!["sqlite3.dll".to_string()];
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let root = std::path::Path::new(&local).join("Programs").join("Python");
+                if let Ok(rd) = std::fs::read_dir(&root) {
+                    let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                    dirs.sort();
+                    dirs.reverse();
+                    for d in dirs {
+                        let dll = d.join("DLLs").join("sqlite3.dll");
+                        if dll.exists() {
+                            tried.push(dll.display().to_string());
+                        }
+                    }
+                }
+            }
+            for t in &tried {
+                if let Ok(api) = unsafe { load_api(t) } {
+                    return Ok(api);
+                }
+            }
+            Err(format!(
+                "SQLite library not found (tried: {}). Install a 64-bit sqlite3.dll on PATH or set OXIDIZED_SQLITE_DLL to its full path",
+                tried.join(", ")
+            ))
+        }
+
+        fn api() -> Result<&'static Api, String> {
+            static API: OnceLock<Result<Api, String>> = OnceLock::new();
+            API.get_or_init(find_api).as_ref().map_err(|e| e.clone())
+        }
+
+        // Open connections, by handle (index + 1). 0 marks a closed slot.
+        static DBS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+        fn lookup(handle: i64) -> Result<Db, String> {
+            let table = DBS.lock().unwrap_or_else(|e| e.into_inner());
+            if handle >= 1 {
+                if let Some(&p) = table.get(handle as usize - 1) {
+                    if p != 0 {
+                        return Ok(p as Db);
+                    }
+                }
+            }
+            Err(format!("invalid or closed database handle {}", handle))
+        }
+
+        unsafe fn msg(a: &Api, db: Db) -> String {
+            let p = (a.errmsg)(db);
+            if p.is_null() { "unknown SQLite error".to_string() } else { CStr::from_ptr(p).to_string_lossy().to_string() }
+        }
+
+        pub fn open(path: &str) -> Result<i64, String> {
+            let a = api()?;
+            let c = CString::new(path).map_err(|_| "path contains a NUL byte".to_string())?;
+            unsafe {
+                let mut db: Db = std::ptr::null_mut();
+                // READWRITE | CREATE | FULLMUTEX
+                let rc = (a.open_v2)(c.as_ptr(), &mut db, 0x2 | 0x4 | 0x10000, std::ptr::null());
+                if rc != 0 {
+                    let m = if db.is_null() { format!("SQLite error code {}", rc) } else { msg(a, db) };
+                    if !db.is_null() {
+                        (a.close_v2)(db);
+                    }
+                    return Err(format!("cannot open `{}`: {}", path, m));
+                }
+                (a.busy_timeout)(db, 5000);
+                let mut table = DBS.lock().unwrap_or_else(|e| e.into_inner());
+                table.push(db as usize);
+                Ok(table.len() as i64)
+            }
+        }
+
+        pub fn close(handle: i64) -> Result<(), String> {
+            let a = api()?;
+            let db = lookup(handle)?;
+            unsafe {
+                (a.close_v2)(db);
+            }
+            DBS.lock().unwrap_or_else(|e| e.into_inner())[handle as usize - 1] = 0;
+            Ok(())
+        }
+
+        pub fn last_insert_id(handle: i64) -> Result<i64, String> {
+            let a = api()?;
+            let db = lookup(handle)?;
+            Ok(unsafe { (a.last_insert_rowid)(db) })
+        }
+
+        unsafe fn bind_all(a: &Api, db: Db, stmt: Stmt, params: &[Val]) -> Result<(), String> {
+            let want = (a.bind_param_count)(stmt) as usize;
+            if want != params.len() {
+                return Err(format!("the SQL has {} parameter(s) but {} value(s) were given", want, params.len()));
+            }
+            for (i, p) in params.iter().enumerate() {
+                let idx = (i + 1) as c_int;
+                let rc = match p {
+                    Val::Null => (a.bind_null)(stmt, idx),
+                    Val::Int(n) => (a.bind_int64)(stmt, idx, *n),
+                    Val::Float(f) => (a.bind_double)(stmt, idx, *f),
+                    // SQLITE_TRANSIENT (-1): SQLite copies the text before bind returns.
+                    Val::Text(s) => (a.bind_text)(stmt, idx, s.as_ptr() as *const c_char, s.len() as c_int, -1),
+                };
+                if rc != 0 {
+                    return Err(msg(a, db));
+                }
+            }
+            Ok(())
+        }
+
+        unsafe fn read_row(a: &Api, stmt: Stmt) -> Row {
+            let n = (a.column_count)(stmt);
+            let mut row: Row = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let name = CStr::from_ptr((a.column_name)(stmt, i)).to_string_lossy().to_string();
+                let v = match (a.column_type)(stmt, i) {
+                    1 => Val::Int((a.column_int64)(stmt, i)),
+                    2 => Val::Float((a.column_double)(stmt, i)),
+                    3 => {
+                        let p = (a.column_text)(stmt, i);
+                        let len = (a.column_bytes)(stmt, i) as usize;
+                        Val::Text(String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).to_string())
+                    }
+                    4 => {
+                        // BLOBs come back as lowercase hex text.
+                        let len = (a.column_bytes)(stmt, i) as usize;
+                        let p = (a.column_blob)(stmt, i);
+                        let bytes: &[u8] = if len == 0 || p.is_null() { &[] } else { std::slice::from_raw_parts(p, len) };
+                        Val::Text(bytes.iter().map(|b| format!("{:02x}", b)).collect())
+                    }
+                    _ => Val::Null,
+                };
+                row.push((name, v));
+            }
+            row
+        }
+
+        /// Runs `sql`. `collect` = a query: exactly one statement, rows returned.
+        /// Otherwise any number of statements (params only with a single one).
+        fn run(handle: i64, sql: &str, params: &[Val], collect: bool) -> Result<(i64, Vec<Row>), String> {
+            let a = api()?;
+            let db = lookup(handle)?;
+            let csql = CString::new(sql).map_err(|_| "SQL contains a NUL byte".to_string())?;
+            unsafe {
+                let end = csql.as_ptr().add(csql.as_bytes().len());
+                let mut cur = csql.as_ptr();
+                let before = (a.total_changes)(db);
+                let mut rows: Vec<Row> = Vec::new();
+                let mut count = 0usize;
+                loop {
+                    let mut stmt: Stmt = std::ptr::null_mut();
+                    let mut tail: *const c_char = cur;
+                    let rc = (a.prepare_v2)(db, cur, (end as usize - cur as usize) as c_int, &mut stmt, &mut tail);
+                    if rc != 0 {
+                        return Err(msg(a, db));
+                    }
+                    let consumed = tail as usize > cur as usize;
+                    if !stmt.is_null() {
+                        count += 1;
+                        let rest = std::slice::from_raw_parts(tail as *const u8, end as usize - tail as usize);
+                        let more = rest.iter().any(|b| !b.is_ascii_whitespace() && *b != b';');
+                        if (collect || !params.is_empty()) && (count > 1 || more) {
+                            (a.finalize)(stmt);
+                            return Err(if collect {
+                                "db_query takes exactly one statement".to_string()
+                            } else {
+                                "parameters can only be used with a single statement".to_string()
+                            });
+                        }
+                        let bound = if count == 1 && !params.is_empty() {
+                            bind_all(a, db, stmt, params)
+                        } else if (a.bind_param_count)(stmt) != 0 {
+                            Err(format!("the SQL has {} parameter(s) but none were given", (a.bind_param_count)(stmt)))
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(e) = bound {
+                            (a.finalize)(stmt);
+                            return Err(e);
+                        }
+                        loop {
+                            match (a.step)(stmt) {
+                                100 => {
+                                    if collect {
+                                        rows.push(read_row(a, stmt));
+                                    }
+                                }
+                                101 => break,
+                                _ => {
+                                    let m = msg(a, db);
+                                    (a.finalize)(stmt);
+                                    return Err(m);
+                                }
+                            }
+                        }
+                        (a.finalize)(stmt);
+                    }
+                    if !consumed || tail as usize >= end as usize {
+                        break;
+                    }
+                    cur = tail;
+                }
+                if collect && count == 0 {
+                    return Err("db_query needs a statement".to_string());
+                }
+                Ok((((a.total_changes)(db) - before) as i64, rows))
+            }
+        }
+
+        pub fn exec(handle: i64, sql: &str, params: &[Val]) -> Result<i64, String> {
+            run(handle, sql, params, false).map(|(n, _)| n)
+        }
+        pub fn query(handle: i64, sql: &str, params: &[Val]) -> Result<Vec<Row>, String> {
+            run(handle, sql, params, true).map(|(_, r)| r)
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod imp {
+        use super::{Row, Val};
+        const NO: &str = "databases are only supported by Windows builds of oxidized";
+        pub fn open(_: &str) -> Result<i64, String> { Err(NO.to_string()) }
+        pub fn close(_: i64) -> Result<(), String> { Err(NO.to_string()) }
+        pub fn last_insert_id(_: i64) -> Result<i64, String> { Err(NO.to_string()) }
+        pub fn exec(_: i64, _: &str, _: &[Val]) -> Result<i64, String> { Err(NO.to_string()) }
+        pub fn query(_: i64, _: &str, _: &[Val]) -> Result<Vec<Row>, String> { Err(NO.to_string()) }
+    }
+
+    pub use self::imp::{close, exec, last_insert_id, open, query};
+}
+
+fn __ox_db_params(v: &DynamicValue, who: &str) -> Result<Vec<__ox_sqlite::Val>, String> {
+    use __ox_sqlite::Val;
+    let items = match v {
+        DynamicValue::List(items) => items,
+        other => return Err(format!("{}: the parameters must be a List, got {:?}", who, other)),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        out.push(match it {
+            DynamicValue::Int(n) => Val::Int(*n),
+            DynamicValue::Float(f) => Val::Float(*f),
+            DynamicValue::Str(s) => Val::Text(s.clone()),
+            DynamicValue::Bool(b) => Val::Int(*b as i64),
+            DynamicValue::None => Val::Null,
+            other => return Err(format!("{}: parameter {} has an unsupported type ({:?}); use Int, Float, String, Bool or None", who, i + 1, other)),
+        });
+    }
+    Ok(out)
+}
+
+fn __ox_db_handle(v: &DynamicValue, who: &str) -> Result<i64, String> {
+    match v {
+        DynamicValue::Int(n) => Ok(*n),
+        other => Err(format!("{}: the database handle must be an Int, got {:?}", who, other)),
+    }
+}
+
+// db_open(path) -> Ok(handle); ":memory:" gives a private in-memory database.
+pub fn __ox_db_open(path: DynamicValue) -> DynamicValue {
+    let p = __ox_str_arg(&path, "db_open");
+    match __ox_sqlite::open(&p) {
+        Ok(h) => __ox_result_ok(DynamicValue::Int(h)),
+        Err(e) => __ox_result_err(format!("db_open: {}", e)),
+    }
+}
+
+pub fn __ox_db_close(db: DynamicValue) -> DynamicValue {
+    match __ox_db_handle(&db, "db_close").and_then(__ox_sqlite::close) {
+        Ok(()) => __ox_result_ok(DynamicValue::None),
+        Err(e) => __ox_result_err(format!("db_close: {}", e)),
+    }
+}
+
+// db_exec(db, sql, params) -> Ok(rows changed). `?` placeholders bind `params`.
+pub fn __ox_db_exec(db: DynamicValue, sql: DynamicValue, params: DynamicValue) -> DynamicValue {
+    let r = (|| {
+        let h = __ox_db_handle(&db, "db_exec")?;
+        let s = __ox_str_arg(&sql, "db_exec");
+        let p = __ox_db_params(&params, "db_exec")?;
+        __ox_sqlite::exec(h, &s, &p)
+    })();
+    match r {
+        Ok(n) => __ox_result_ok(DynamicValue::Int(n)),
+        Err(e) => __ox_result_err(format!("db_exec: {}", e)),
+    }
+}
+
+// db_query(db, sql, params) -> Ok(List of Maps column -> value).
+pub fn __ox_db_query(db: DynamicValue, sql: DynamicValue, params: DynamicValue) -> DynamicValue {
+    use __ox_sqlite::Val;
+    let r = (|| {
+        let h = __ox_db_handle(&db, "db_query")?;
+        let s = __ox_str_arg(&sql, "db_query");
+        let p = __ox_db_params(&params, "db_query")?;
+        __ox_sqlite::query(h, &s, &p)
+    })();
+    match r {
+        Ok(rows) => {
+            let list: Vec<DynamicValue> = rows
+                .into_iter()
+                .map(|row| {
+                    __ox_map_from(
+                        row.into_iter()
+                            .map(|(k, v)| {
+                                (
+                                    DynamicValue::Str(k),
+                                    match v {
+                                        Val::Null => DynamicValue::None,
+                                        Val::Int(n) => DynamicValue::Int(n),
+                                        Val::Float(f) => DynamicValue::Float(f),
+                                        Val::Text(t) => DynamicValue::Str(t),
+                                    },
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            __ox_result_ok(DynamicValue::List(list.into()))
+        }
+        Err(e) => __ox_result_err(format!("db_query: {}", e)),
+    }
+}
+
+pub fn __ox_db_last_insert_id(db: DynamicValue) -> DynamicValue {
+    match __ox_db_handle(&db, "db_last_insert_id").and_then(__ox_sqlite::last_insert_id) {
+        Ok(n) => __ox_result_ok(DynamicValue::Int(n)),
+        Err(e) => __ox_result_err(format!("db_last_insert_id: {}", e)),
+    }
+}
 "##;

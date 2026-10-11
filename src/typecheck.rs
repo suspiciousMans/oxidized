@@ -1016,6 +1016,7 @@ const BUILTIN_FNS: &[&str] = &[
     "split_lines", "pad_left", "pad_right", "repeat", "format_float", "trim_start", "trim_end",
     "http_get", "http_serve", "route_match", "query_parse",
     "cookie_parse", "sha256", "hmac_sha256", "const_time_eq", "random_hex",
+    "db_open", "db_close", "db_exec", "db_query", "db_last_insert_id",
 ];
 
 /// Fixed argument counts of the runtime-library builtins (`print` and

@@ -3480,6 +3480,7 @@ pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
     ("route_match", 2), ("query_parse", 1),
     ("cookie_parse", 1), ("sha256", 1), ("hmac_sha256", 2), ("const_time_eq", 2), ("random_hex", 1),
+    ("db_open", 1), ("db_close", 1), ("db_exec", 3), ("db_query", 3), ("db_last_insert_id", 1),
 ];
 
 fn stdlib_builtin_arity(name: &str) -> Option<usize> {
