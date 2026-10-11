@@ -1198,6 +1198,8 @@ fn main() {
 | `format_float(x, digits)` | fixed decimals (Int accepted); `digits` clamped to 0..100 |
 | `http_get(url)` | `Ok(Map)` with `status` (Int), `headers` (Map, lower-cased names) and `body` |
 | `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` gets a Map `{method, path, query, headers, body}` and returns a String (sent as 200) or a Map `{status, body, headers}`. `Err` only if the port can't be bound |
+| `http_serve_pool(port, workers, handler)` | Like `http_serve`, but `workers` (1..=64) threads run the handler **in parallel**. `handler` must be the *name* of a top-level `fn` with one parameter (the checker rejects closures). Each worker calls that function with values it creates itself, so nothing `Rc`-based ever crosses threads. Returns `Err` for a bad port/worker count or a bind failure |
+| `with_lock(name, f)` | Runs `f()` while holding the process-wide lock `name` and returns its result; released even if `f` panics. Wrap read-modify-write sections of shared files in it when using a pool. Not re-entrant: the same name inside `f` deadlocks |
 | `route_match(pattern, path)` | `Ok(Map)` of params or `Err("no match")`. `:name` binds one (percent-decoded) segment, a final `*` binds the rest under `"*"`; empty segments are ignored |
 | `query_parse(query)` | Map of decoded String values from `a=1&b=x%20y` (`+` is a space; no `=` gives `""`; last duplicate wins) |
 | `cookie_parse(header)` | Map of decoded cookie values from a `Cookie` header (`a=1; b=2`); pairs without `=` are skipped, first duplicate wins |
@@ -1217,6 +1219,7 @@ Deliberate limits:
   panic becomes a 500 and the server keeps going. Localhost only, no TLS, no keep-alive; `exit(n)`
   in a handler stops the server. Unavailable under `--wasm`.
 - `http_serve` answers `400` malformed, `408` stalled (10 s idle read, 15 s for headers, 60 s for a body), `413` body over 16 MiB, `431` headers over 64 KiB, `503` over 256 connections. A response header whose value is a List of Strings is sent once per element (`"Set-Cookie": ["a=1", "b=2"]`).
+- `http_serve_pool` measured on this machine: 8 concurrent requests that each sleep 500 ms took 4.01 s with `http_serve` and 0.50 s with 8 workers. Workers do **not** share memory: a Map or global changed in one worker is invisible to the others, so shared state must live in files (guarded by `with_lock`) or a database. A handler panic is a 500 and the worker carries on. Each worker reserves a 1 GiB stack (virtual, like `main`), hence the cap of 64.
 - `write_file` is atomic: it writes a temp file beside the target, flushes it, then renames it over
   the target, so a crash leaves the old contents rather than a truncated file.
 - Under `--wasm` the file, env, time and JSON builtins work, but WASI has no

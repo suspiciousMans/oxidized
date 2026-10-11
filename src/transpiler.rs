@@ -3480,6 +3480,7 @@ pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),
     ("route_match", 2), ("query_parse", 1),
     ("cookie_parse", 1), ("sha256", 1), ("hmac_sha256", 2), ("const_time_eq", 2), ("random_hex", 1),
+    ("http_serve_pool", 3), ("with_lock", 2),
 ];
 
 fn stdlib_builtin_arity(name: &str) -> Option<usize> {
@@ -3787,6 +3788,25 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "\"assert\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
+            } else if callee_str == "http_serve_pool"
+                && !ctx.funcs.contains_key("http_serve_pool")
+                && args.len() == 3
+                && matches!(&args[2], Expr::Ident(n) if ctx.funcs.contains_key(n))
+            {
+                // The handler is passed as a bare `fn` pointer (not the Rc closure wrapper a
+                // function value normally becomes) so each worker thread can call it with
+                // values it creates itself. The typechecker guarantees the shape.
+                let fname = match &args[2] {
+                    Expr::Ident(n) => n.clone(),
+                    _ => unreachable!(),
+                };
+                let a0 = emit_arg(&args[0], ctx, Some("DynamicValue".into()));
+                let a1 = emit_arg(&args[1], ctx, Some("DynamicValue".into()));
+                let ident = user_fn_ident(&fname, ctx);
+                let call = format!(
+                    "__ox_http_serve_pool({a0}, {a1}, (|a: DynamicValue| {ident}(a)) as fn(DynamicValue) -> DynamicValue)"
+                );
+                convert_call_result(&call, "DynamicValue", expected.as_deref())
             } else if is_cli_builtin(&callee_str) && !ctx.funcs.contains_key(&callee_str) && !callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
                 // `args`, `read_line`, `int`, `float`, `str`, `bool`: a user
                 // function (or local variable) of the same name wins. Argument

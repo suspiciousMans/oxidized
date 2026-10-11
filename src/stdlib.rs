@@ -1195,4 +1195,118 @@ pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
     out.truncate(want);
     DynamicValue::Str(__ox_hex(&out))
 }
+// ----------------------------------------------------------- http_serve_pool
+// http_serve_pool(port, workers, handler): like http_serve, but N worker
+// threads run the handler in parallel. Share-nothing: `handler` is a plain
+// `fn(DynamicValue) -> DynamicValue` pointer (the transpiler passes the bare
+// name of a top-level function; closures are rejected by the checker), so every
+// worker builds and drops its own Rc-based values and no DynamicValue ever
+// crosses a thread. Only Strings and Vecs travel between threads.
+type __OxPoolReply = (i64, Vec<(String, String)>, String);
+type __OxPoolJob = (String, String, Vec<(String, String)>, String, std::sync::mpsc::Sender<__OxPoolReply>);
+
+pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: fn(DynamicValue) -> DynamicValue) -> DynamicValue {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    if cfg!(target_family = "wasm") {
+        return __ox_result_err("http_serve_pool is not supported under wasm (no sockets)".to_string());
+    }
+    let port_n: u16 = match port {
+        DynamicValue::Int(n) if (0..=65535).contains(&n) => n as u16,
+        _ => return __ox_result_err("http_serve_pool: port must be an Int in 0..=65535".to_string()),
+    };
+    let n_workers: usize = match workers {
+        DynamicValue::Int(n) if (1..=64).contains(&n) => n as usize,
+        _ => return __ox_result_err("http_serve_pool: workers must be an Int in 1..=64".to_string()),
+    };
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", port_n)) {
+        Ok(l) => l,
+        Err(e) => return __ox_result_err(format!("http_serve_pool: cannot bind 127.0.0.1:{}: {}", port_n, e)),
+    };
+    eprintln!("http_serve_pool: listening on http://127.0.0.1:{} with {} workers", port_n, n_workers);
+    let (tx, rx) = mpsc::channel::<__OxPoolJob>();
+    let rx = Arc::new(Mutex::new(rx));
+    for id in 0..n_workers {
+        let rx = Arc::clone(&rx);
+        let spawned = std::thread::Builder::new().stack_size(1 << 30).spawn(move || {
+            __ox_set_stack_base();
+            loop {
+                // Hold the queue lock only while waiting for a job, never while running one.
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => return,
+                };
+                let (method, target, headers, body, rtx) = match job {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+                let t0 = std::time::Instant::now();
+                let req = __ox_http_build_req(&method, &target, &headers, &body);
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(req)));
+                let reply = match out {
+                    Ok(v) => __ox_http_reply(v),
+                    Err(_) => (500, Vec::new(), "internal server error".to_string()),
+                };
+                eprintln!("{} {} -> {} ({} ms) [w{}]", method, target, reply.0, t0.elapsed().as_millis(), id);
+                let _ = rtx.send(reply);
+            }
+        });
+        if let Err(e) = spawned {
+            return __ox_result_err(format!("http_serve_pool: cannot start worker {}: {}", id, e));
+        }
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if active.load(Ordering::SeqCst) >= 256 {
+            __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy");
+            continue;
+        }
+        active.fetch_add(1, Ordering::SeqCst);
+        let tx = tx.clone();
+        let active = Arc::clone(&active);
+        std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            match __ox_http_read_request(&mut stream) {
+                Ok((method, target, headers, body)) => {
+                    let (rtx, rrx) = mpsc::channel::<__OxPoolReply>();
+                    if tx.send((method, target, headers, body, rtx)).is_ok() {
+                        match rrx.recv() {
+                            Ok((status, hdrs, text)) => __ox_http_write_response(&mut stream, status, hdrs, &text),
+                            Err(_) => __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error"),
+                        }
+                    }
+                }
+                Err(code) => __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected"),
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    __ox_result_ok(DynamicValue::None)
+}
+
+// with_lock(name, f): runs `f()` while holding the process-wide lock called
+// `name`, and returns its result. Use it around read-modify-write sections
+// (e.g. load items.json, change, save) when several workers share state.
+// The lock is released even if `f` panics. It is NOT re-entrant: calling
+// with_lock with the same name from inside `f` deadlocks.
+pub fn __ox_with_lock(name: DynamicValue, f: DynamicValue) -> DynamicValue {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = __ox_str_arg(&name, "with_lock");
+    let func = match f {
+        DynamicValue::Function(func) => func,
+        other => panic!("type error: with_lock() expects a function, got {:?}", other),
+    };
+    let lock = {
+        let mut table = LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(table.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    };
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    func.call(Vec::new())
+}
 "##;
