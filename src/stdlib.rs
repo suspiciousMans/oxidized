@@ -9,6 +9,13 @@
 // `transpiler::cli_builtin_arity`; each is called as `__ox_<name>(..)`.
 
 pub const STDLIB_RUNTIME: &str = r##"
+fn __ox_map_from(pairs: Vec<(DynamicValue, DynamicValue)>) -> DynamicValue {
+    let mut m = OxMap::new();
+    for (k, v) in pairs {
+        m.insert(k, v);
+    }
+    DynamicValue::Map(m)
+}
 // ---------------------------------------------------------------- stdlib
 fn __ox_str_arg(v: &DynamicValue, who: &str) -> String {
     match v {
@@ -387,7 +394,7 @@ impl<'a> __OxJsonParser<'a> {
         self.ws();
         if self.i < self.b.len() && self.b[self.i] == b'}' {
             self.i += 1;
-            return Ok(DynamicValue::Map(entries));
+            return Ok(__ox_map_from(entries));
         }
         loop {
             self.ws();
@@ -416,7 +423,7 @@ impl<'a> __OxJsonParser<'a> {
                 b',' => self.i += 1,
                 b'}' => {
                     self.i += 1;
-                    return Ok(DynamicValue::Map(entries));
+                    return Ok(__ox_map_from(entries));
                 }
                 _ => return self.err("expected `,` or `}`"),
             }
@@ -501,7 +508,7 @@ fn __ox_json_write(v: &DynamicValue, pretty: bool, level: usize, out: &mut Strin
             }
         }
         DynamicValue::Map(entries) => {
-            if entries.is_empty() {
+            if entries.len() == 0 {
                 out.push_str("{}");
             } else {
                 out.push('{');
@@ -697,9 +704,9 @@ fn __ox_http_fetch(url: &str) -> Result<DynamicValue, String> {
         body_raw.to_vec()
     };
     let body = String::from_utf8_lossy(&body_bytes).to_string();
-    Ok(DynamicValue::Map(vec![
+    Ok(__ox_map_from(vec![
         (DynamicValue::Str("status".to_string()), DynamicValue::Int(status)),
-        (DynamicValue::Str("headers".to_string()), DynamicValue::Map(headers)),
+        (DynamicValue::Str("headers".to_string()), __ox_map_from(headers)),
         (DynamicValue::Str("body".to_string()), DynamicValue::Str(body)),
     ]))
 }
