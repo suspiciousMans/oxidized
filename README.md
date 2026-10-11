@@ -1197,7 +1197,7 @@ fn main() {
 | `repeat(s, n)`, `trim_start(s)`, `trim_end(s)` | as named (`n <= 0` gives `""`) |
 | `format_float(x, digits)` | fixed decimals (Int accepted); `digits` clamped to 0..100 |
 | `http_get(url)` | `Ok(Map)` with `status` (Int), `headers` (Map, lower-cased names) and `body` |
-| `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` gets a Map `{method, path, query, headers, body}` and returns a String (sent as 200) or a Map `{status, body, headers}`. `Err` only if the port can't be bound |
+| `http_serve(port, handler)` | Serves HTTP/1.1 on `127.0.0.1:port`, blocking. `handler(req)` receives the request and returns a response. Untyped handlers get a Map `{method, path, query, headers: Map, body}` and return a String (sent as 200) or a Map `{status, body, headers}`. For compile-time field checking, annotate the handler as `fn handle(req: Request) -> Response { ... }` — `Request` has fields `method`, `path`, `query`, `headers` (Map), `body`; `Response` has `status`, `body`, `headers` (Map), all required except `status` defaults to 200. User-defined structs with the same names shadow the built-in ones. `Err` only if the port can't be bound |
 | `route_match(pattern, path)` | `Ok(Map)` of params or `Err("no match")`. `:name` binds one (percent-decoded) segment, a final `*` binds the rest under `"*"`; empty segments are ignored |
 | `query_parse(query)` | Map of decoded String values from `a=1&b=x%20y` (`+` is a space; no `=` gives `""`; last duplicate wins) |
 | `cookie_parse(header)` | Map of decoded cookie values from a `Cookie` header (`a=1; b=2`); pairs without `=` are skipped, first duplicate wins |

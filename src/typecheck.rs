@@ -160,13 +160,34 @@ impl Scope {
                 ("Err".to_string(), vec![TypeAnn::Name("String".to_string())]),
             ],
         );
+        let mut structs = HashMap::new();
+        // Built-in Request struct for typed http_serve handlers.
+        structs.insert(
+            "Request".to_string(),
+            vec![
+                "method".to_string(),
+                "path".to_string(),
+                "query".to_string(),
+                "headers".to_string(),
+                "body".to_string(),
+            ],
+        );
+        // Built-in Response struct for typed http_serve handlers.
+        structs.insert(
+            "Response".to_string(),
+            vec![
+                "status".to_string(),
+                "body".to_string(),
+                "headers".to_string(),
+            ],
+        );
         Scope {
             vars: HashMap::new(),
             inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
             var_enum_types: HashMap::new(),
             funcs: HashMap::new(),
-            structs: HashMap::new(),
+            structs,
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
             method_operand_types: HashMap::new(),

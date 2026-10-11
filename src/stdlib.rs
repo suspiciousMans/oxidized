@@ -830,6 +830,49 @@ fn __ox_http_build_req(method: &str, target: &str, headers: &[(String, String)],
 fn __ox_http_reply(v: DynamicValue) -> (i64, Vec<(String, String)>, String) {
     match v {
         DynamicValue::Str(s) => (200, Vec::new(), s),
+        DynamicValue::Struct(ref name, ref fields) if name == "Response" => {
+            let status = fields
+                .iter()
+                .find(|(n, _)| n == "status")
+                .and_then(|(_, v)| {
+                    if let DynamicValue::Int(i) = v {
+                        Some(*i)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(200);
+            let body = fields
+                .iter()
+                .find(|(n, _)| n == "body")
+                .and_then(|(_, v)| {
+                    if let DynamicValue::Str(s) = v {
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let mut hdrs: Vec<(String, String)> = Vec::new();
+            if let Some((_, DynamicValue::Map(hm))) = fields.iter().find(|(n, _)| n == "headers") {
+                for (k, v) in hm.iter() {
+                    if let DynamicValue::Str(k) = k {
+                        match v {
+                            DynamicValue::Str(v) => hdrs.push((k.clone(), v.clone())),
+                            DynamicValue::List(items) => {
+                                for it in items.iter() {
+                                    if let DynamicValue::Str(s) = it {
+                                        hdrs.push((k.clone(), s.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (status, hdrs, body)
+        }
         DynamicValue::Map(m) => {
             let status = match m.get(&DynamicValue::Str("status".to_string())) {
                 Some(DynamicValue::Int(i)) => *i,
@@ -859,7 +902,7 @@ fn __ox_http_reply(v: DynamicValue) -> (i64, Vec<(String, String)>, String) {
             }
             (status, hdrs, body)
         }
-        _ => (500, Vec::new(), "handler must return a String or a Map".to_string()),
+        _ => (500, Vec::new(), "handler must return a String, Response struct, or a Map".to_string()),
     }
 }
 
