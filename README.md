@@ -1322,6 +1322,14 @@ See [`examples/`](examples/): `fizzbuzz.ox`, `structs.ox`, `higher_order.ox`,
 `const_eval.ox`, and `modules/` (a two-file `import` example). Run any of them
 with `oxidized run examples/<name>.ox`.
 
+## Deployment
+
+For production use, see [`docs/DEPLOY.md`](docs/DEPLOY.md) for:
+- Running behind Caddy (reverse proxy with automatic HTTPS)
+- Windows Task Scheduler setup for persistent services
+- Building once and running precompiled binaries
+- Known limitations (no TLS, keep-alive, or file logging yet)
+
 ## Testing
 
 ```sh

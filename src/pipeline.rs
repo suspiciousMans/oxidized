@@ -4,6 +4,7 @@
 // by hand-rolling their own copies of the rustc-invocation step.
 
 use crate::ast::{Expr, FunctionDef, Stmt, StmtKind, TypeAnn};
+use crate::jobobject::JobObject;
 use crate::lexer::tokenize_with_spans;
 use crate::parser::Parser;
 use crate::transpiler::transpile;
@@ -485,8 +486,20 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
 /// Runs `bin_path` with inherited stdio, so a real user sees the program's
 /// output live, and forwards its exit status. The primary way to execute a
 /// compiled program — used by `oxidized run`.
+///
+/// On Windows, the child is placed in a Job Object that will kill it if the
+/// wrapper process dies for any reason. If job creation fails, falls back
+/// silently to normal behavior.
 pub fn run_streaming(bin_path: &Path) -> io::Result<ExitStatus> {
-    Command::new(bin_path).args(program_args()).status()
+    crate::jobobject::install_ctrl_handler();
+    let mut child = Command::new(bin_path).args(program_args()).spawn()?;
+    
+    // Attempt to place the child in a job object on Windows.
+    // If it fails (e.g., wrapper is already in a non-nested job), continue anyway.
+    let _job = JobObject::create_and_assign(&mut child);
+    
+    // Wait for the child and return its exit status.
+    child.wait()
 }
 
 static PROGRAM_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
