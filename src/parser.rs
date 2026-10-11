@@ -553,6 +553,9 @@ impl<'a> Parser<'a> {
     fn parse_if_expr(&mut self) -> Result<Expr, String> {
         let cond = self.parse_expr()?;
         let mut then_stmts = self.parse_block()?;
+        if then_stmts.is_empty() {
+            return Err(format!("an `if` used as a value needs a value in its `then` block, but it is empty{}", self.loc()));
+        }
         tail_if_to_value(&mut then_stmts);
         if self.peek() != Some(&Token::Else) {
             return Err(format!("an `if` used as a value needs an `else` branch{}", self.loc()));
@@ -563,6 +566,9 @@ impl<'a> Parser<'a> {
             self.parse_if_expr()?
         } else {
             let mut stmts = self.parse_block()?;
+            if stmts.is_empty() {
+                return Err(format!("an `if` used as a value needs a value in its `else` block, but it is empty{}", self.loc()));
+            }
             tail_if_to_value(&mut stmts);
             branch_body(stmts)
         };

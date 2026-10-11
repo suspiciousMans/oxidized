@@ -433,3 +433,11 @@ fn main() {
 "#;
     assert_eq!(run_src(src, "f_iil"), "6\n22\nhi");
 }
+
+#[test]
+fn g_empty_branch_of_a_value_if_is_rejected() {
+    let e = src_err("fn main() {\n let x = 5\n print((if x > 3 { x } else { }) * 2)\n}\n");
+    assert!(e.contains("else` block, but it is empty"), "{e}");
+    let e = src_err("fn main() {\n let x = 5\n print((if x > 3 { } else { 1 }) * 2)\n}\n");
+    assert!(e.contains("`then` block, but it is empty"), "{e}");
+}
