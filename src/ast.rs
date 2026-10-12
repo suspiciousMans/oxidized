@@ -424,6 +424,10 @@ pub struct FunctionDef {
     /// that outruns the evaluator's budget) is simply left to run at
     /// runtime.
     pub is_const: bool,
+    /// `mock fn native_name(...)` — a test-only mock for a native function.
+    /// When transpiling under `oxidized test`, the `__oxidized_natives` module
+    /// uses this implementation instead of a panic stub.
+    pub is_mock: bool,
     /// A trait method written with a body: the *default implementation* an
     /// `impl Trait for Struct` block inherits when it doesn't define the
     /// method itself. Only ever true on `TraitDef` methods; `traits::expand_defaults`

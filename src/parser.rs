@@ -284,6 +284,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Let) => self.parse_let(),
             Some(Token::Fn) => self.parse_fn(),
+            Some(Token::Mock) => self.parse_fn(),  // `mock fn ...` — reuse parse_fn
             Some(Token::Const) => self.parse_const_fn(),
             Some(Token::Return) => self.parse_return(),
             Some(Token::If) => self.parse_if(),
@@ -376,13 +377,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self) -> Result<StmtKind, String> {
-        self.bump();
+        // Handle both `fn` and `mock` keywords
+        let is_mock_keyword = self.peek() == Some(&Token::Mock);
+        self.bump();  // Consume `fn` or `mock`
+        
+        // If we saw `mock`, the next token should be `fn`
+        if is_mock_keyword {
+            if self.peek() != Some(&Token::Fn) {
+                return Err(format!(
+                    "expected `fn` after `mock`, found {:?}{}",
+                    self.peek(),
+                    self.loc_at(self.pos.saturating_sub(1))
+                ));
+            }
+            self.bump();  // Consume the `fn`
+        }
+        
         // `fn native name(...)` — an optional `native` modifier between the
         // `fn` keyword and the name. A native declaration has no oxidized
         // body to parse, so the `;`-terminated signature form is accepted
         // here; a braced body is still parsed (and simply never transpiled)
         // so the error surfaces as a missing host symbol at link time
         // rather than as a confusing parse error.
+        //
+        // `mock fn name(...)` — an optional `mock` modifier for test-only mocks.
+        // A mock declares an implementation of a native for testing purposes.
+        // Mocks must have a body and are only used under `oxidized test`.
         let is_native = if self.peek() == Some(&Token::Native) {
             self.bump();
             true
@@ -417,7 +437,7 @@ impl<'a> Parser<'a> {
             self.fn_ctx = saved;
             body?
         };
-        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body, is_native, is_const: false, is_default: false }))
+        Ok(StmtKind::Fn(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body, is_native, is_const: false, is_default: false, is_mock: is_mock_keyword }))
     }
 
     /// Parses an optional `<T, U, ...>` type-parameter list right after a
@@ -821,7 +841,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body: Vec::new(), is_native: false, is_const: false, is_default: false })
+        Ok(crate::ast::FunctionDef { name, type_params, bounds, params, return_type, body: Vec::new(), is_native: false, is_const: false, is_default: false, is_mock: false })
     }
 
     fn parse_import(&mut self) -> Result<StmtKind, String> {

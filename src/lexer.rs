@@ -21,6 +21,8 @@ pub enum Token {
     Return,
     /// `native` — modifier on a `fn` declaration (see `ast::FunctionDef::is_native`)
     Native,
+    /// `mock` — modifier on a `fn` declaration to provide a test-only mock for a native (see `ast::FunctionDef::is_mock`)
+    Mock,
     Print,
     Assert,
     True,
@@ -253,6 +255,7 @@ fn read_ident(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         "import" => Token::Import,
         "return" => Token::Return,
         "native" => Token::Native,
+        "mock" => Token::Mock,
         "print" => Token::Print,
         "assert" => Token::Assert,
         "true" => Token::True,
