@@ -20,6 +20,7 @@ fn main() {
         "fmt" => cmd_fmt(&args[2..]),
         "test" => cmd_test(&args[2..]),
         "lsp" => cmd_lsp(),
+        "init" => cmd_init(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
     }
@@ -380,4 +381,54 @@ fn cmd_lsp() {
         eprintln!(" oxidized LSP: {}", e);
         process::exit(1);
     }
+}
+
+/// `oxidized init [--name <pkg>]`: scaffold a new project with ox.toml and src/ directory.
+fn cmd_init(args: &[String]) {
+    let mut pkg_name = String::from("myproject");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                if let Some(name) = args.get(i) {
+                    pkg_name = name.clone();
+                } else {
+                    eprintln!(" oxidized: --name requires a value");
+                    process::exit(1);
+                }
+            }
+            _ => {
+                eprintln!(" oxidized: unknown argument: {}", args[i]);
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    // Create src/ directory.
+    if let Err(e) = fs::create_dir("src") {
+        eprintln!(" oxidized: cannot create src/: {}", e);
+        process::exit(1);
+    }
+
+    // Create src/lib.ox (empty library file).
+    let lib_ox = "// Library for ".to_string() + &pkg_name + "\n";
+    if let Err(e) = fs::write("src/lib.ox", &lib_ox) {
+        eprintln!(" oxidized: cannot create src/lib.ox: {}", e);
+        process::exit(1);
+    }
+
+    // Create ox.toml.
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+        pkg_name
+    );
+    if let Err(e) = fs::write("ox.toml", &manifest) {
+        eprintln!(" oxidized: cannot create ox.toml: {}", e);
+        process::exit(1);
+    }
+
+    println!(" oxidized: created package '{}' with ox.toml and src/lib.ox", pkg_name);
 }
