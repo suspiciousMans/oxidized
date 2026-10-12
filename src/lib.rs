@@ -8,6 +8,7 @@ pub mod ext_crypto;
 pub mod fmt;
 pub mod jobobject;
 pub mod lexer;
+pub mod lsp;
 pub mod parser;
 pub mod patterns;
 pub mod pipeline;

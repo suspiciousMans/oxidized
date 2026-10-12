@@ -19,6 +19,7 @@ fn main() {
         "check" => cmd_check(&args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
         "test" => cmd_test(&args[2..]),
+        "lsp" => cmd_lsp(),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
     }
@@ -368,6 +369,15 @@ fn cmd_test(args: &[String]) {
     }
     println!("\n{passed} passed, {failed} failed");
     if failed > 0 {
+        process::exit(1);
+    }
+}
+
+/// `oxidized lsp`: start the Language Server Protocol server.
+fn cmd_lsp() {
+    let mut server = oxidized::lsp::LanguageServer::new();
+    if let Err(e) = server.run() {
+        eprintln!(" oxidized LSP: {}", e);
         process::exit(1);
     }
 }

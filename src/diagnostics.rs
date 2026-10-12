@@ -2,7 +2,6 @@
 // Machine-readable JSON diagnostic output: file, line, col, end col, severity, message.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// A single diagnostic (error, warning, or note).
 #[derive(Debug, Clone, Serialize, Deserialize)]

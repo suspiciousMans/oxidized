@@ -965,6 +965,14 @@ pub fn run_tests_file(path: &Path, filter: Option<&str>) -> Result<Vec<TestOutco
     Ok(parse_test_stdout(&String::from_utf8_lossy(&out.stdout), &tests, filter, &note))
 }
 
+/// Parse and check a source without file imports (used by LSP).
+/// Returns the parsed AST if successful, or an error string.
+pub fn parse_and_check_for_lsp(source: &str) -> Result<Vec<crate::ast::Stmt>, String> {
+    let mut program = parse_source(source)?;
+    check_program(&mut program)?;
+    Ok(program)
+}
+
 #[cfg(test)]
 mod source_context_tests {
     use super::*;
