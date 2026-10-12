@@ -160,6 +160,14 @@ impl Scope {
                 ("Err".to_string(), vec![TypeAnn::Name("String".to_string())]),
             ],
         );
+        // `Option` is another built-in enum: Some(T) and None()
+        enums.insert(
+            "Option".to_string(),
+            vec![
+                ("Some".to_string(), vec![TypeAnn::Name("DynamicValue".to_string())]),
+                ("None".to_string(), vec![]),
+            ],
+        );
         let mut structs = HashMap::new();
         // Built-in Request struct for typed http_serve handlers.
         structs.insert(
@@ -1534,6 +1542,16 @@ fn check_type_ann(
         TypeAnn::Tuple(items) => items
             .iter()
             .for_each(|t| check_type_ann(t, type_params, what, scope, errors, span)),
+        TypeAnn::Generic { name, args } => {
+            // Check the base name is known
+            if !type_name_is_known(name, scope) {
+                push_diag(errors, span, format!("{what} uses unknown type `{name}`"));
+            }
+            // Check each type argument
+            for arg in args {
+                check_type_ann(arg, type_params, what, scope, errors, span);
+            }
+        }
     }
 }
 

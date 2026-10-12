@@ -27,6 +27,9 @@ pub(crate) fn rust_type_for(ann: &TypeAnn) -> String {
         // pointer to keep the generated type finite-sized, and the boxed
         // and unboxed forms generate identical code.
         TypeAnn::Boxed(_) => "DynamicValue".into(),
+        // Generic types also compile to dynamic at the runtime level
+        // (e.g., Pair<Int, String> and Pair are both structs at runtime)
+        TypeAnn::Generic { .. } => "DynamicValue".into(),
         // A tuple value is a `DynamicValue::Tuple` at runtime.
         TypeAnn::Tuple(_) => "DynamicValue".into(),
     }

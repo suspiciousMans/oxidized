@@ -76,6 +76,10 @@ pub enum TypeAnn {
     /// `Vec`, so the generated Rust is finite-sized with or without it (see
     /// `transpiler::rust_type_for`).
     Boxed(Box<TypeAnn>),
+    /// `Generic<T, ...>` — a generic type instantiation like `Pair<Int, String>`,
+    /// `Result<Int, String>`, or `Option<Int>`. The name is the generic type
+    /// and args are the type parameters being instantiated.
+    Generic { name: String, args: Vec<TypeAnn> },
 }
 
 impl TypeAnn {
@@ -86,6 +90,7 @@ impl TypeAnn {
         match self {
             TypeAnn::Name(n) => n,
             TypeAnn::Boxed(inner) => inner.base_name(),
+            TypeAnn::Generic { name, .. } => name,
             // A tuple has no single named type; it never names a struct.
             TypeAnn::Tuple(_) => "(tuple)",
         }
@@ -105,6 +110,16 @@ impl std::fmt::Display for TypeAnn {
         match self {
             TypeAnn::Name(n) => write!(f, "{n}"),
             TypeAnn::Boxed(inner) => write!(f, "Box<{inner}>"),
+            TypeAnn::Generic { name, args } => {
+                write!(f, "{name}<")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                write!(f, ">")
+            }
             TypeAnn::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, t) in items.iter().enumerate() {
@@ -492,10 +507,14 @@ pub enum StmtKind {
     Break,
     Continue,
     StructDef(StructDef),
-    /// `enum Name { Variant(Type, ...), ... }` — tuple-style payloads only
+    /// `enum Name<T, ...> { Variant(Type, ...), ... }` — tuple-style payloads only
     /// (no struct-style `Variant { field: Type }` payload in v1).
+    /// `type_params` is empty for a non-generic enum.
     EnumDef {
         name: String,
+        type_params: Vec<String>,
+        /// `(type parameter, trait)` pairs from `enum E<T: Shape> { ... }`
+        bounds: Vec<(String, String)>,
         variants: Vec<(String, Vec<TypeAnn>)>,
         /// Field names of the struct-style variants (`V { a: T, b: U }`),
         /// whose payload types are in `variants` in the same order.

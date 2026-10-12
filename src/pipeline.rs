@@ -335,6 +335,10 @@ fn qualify_type_ann(ty: &mut TypeAnn, alias: &str, names: &HashSet<String>) {
         TypeAnn::Name(n) => qualify_name(n, alias, names),
         TypeAnn::Boxed(inner) => qualify_type_ann(inner, alias, names),
         TypeAnn::Tuple(items) => items.iter_mut().for_each(|t| qualify_type_ann(t, alias, names)),
+        TypeAnn::Generic { name, args } => {
+            qualify_name(name, alias, names);
+            args.iter_mut().for_each(|t| qualify_type_ann(t, alias, names));
+        }
     }
 }
 
