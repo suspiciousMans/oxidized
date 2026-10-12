@@ -29,7 +29,7 @@ impl Manifest {
     }
 
     /// Parse ox.toml content.
-    fn parse(content: &str, base_dir: &Path) -> Result<Self, String> {
+    pub fn parse(content: &str, base_dir: &Path) -> Result<Self, String> {
         let mut name = String::new();
         let mut version = String::new();
         let mut dependencies = HashMap::new();
