@@ -20,6 +20,7 @@ fn main() {
         "fmt" => cmd_fmt(&args[2..]),
         "test" => cmd_test(&args[2..]),
         "lsp" => cmd_lsp(),
+        "repl" => cmd_repl(),
         "init" => cmd_init(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
@@ -379,6 +380,15 @@ fn cmd_lsp() {
     let mut server = oxidized::lsp::LanguageServer::new();
     if let Err(e) = server.run() {
         eprintln!(" oxidized LSP: {}", e);
+        process::exit(1);
+    }
+}
+
+/// `oxidized repl`: start the read-eval-print loop.
+fn cmd_repl() {
+    let mut repl = oxidized::repl::Repl::new();
+    if let Err(e) = repl.run() {
+        eprintln!(" oxidized REPL: {}", e);
         process::exit(1);
     }
 }
