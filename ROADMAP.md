@@ -473,7 +473,7 @@ Every item below was verified by running the real binary, not from agent reports
 | Cross-platform SQLite loader | NOT DONE | still LoadLibrary-only in stdlib.rs |
 | `oxidized check --json`, `lsp`, `repl`, `doc`, `init` + `ox.toml` packages | DONE | tests/tooling_real_tests.rs (real LSP session), manifest verified by hand; no hover/completion yet |
 | Generics checking, typed Result/Option, inference | DONE (v1) | src/types.rs, tests/types_tests.rs (25). See limits below |
-| Rc to Arc (shared-memory concurrency) | NOT STARTED | blocked on the type work |
+| Rc to Arc (shared-memory concurrency) | DONE | DynamicValue is Send + Sync (compile-time asserted). http_serve_pool takes closures; shared_get/set/update. Cost: list push +17%, map +10%, closure call +35%, recursion/struct unchanged (tests/shared_tests.rs) |
 
 ### Type system (v1) - what it does and does not do
 

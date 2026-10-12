@@ -131,6 +131,7 @@ fn control_unlocked_read_then_write_loses_updates() {
     let (status, body) = get(port, "/getr");
     assert_eq!(status, 200);
     let n: i64 = body.parse().unwrap();
+    println!("racy control: {n} of 64 increments survived without the lock");
     assert!(n < 64, "expected lost updates without the lock, got {n}: the atomic test would prove nothing");
 }
 
