@@ -1337,8 +1337,24 @@ impl<'a> Parser<'a> {
                         })
                         .collect();
                     match flat {
-                        Some(bindings) => Ok(Pattern::EnumVariant { variant, bindings }),
-                        None => Ok(Pattern::Variant { variant, subs }),
+                        Some(bindings) => {
+                            // Special handling for `Some(x)` and `Ok(x)` / `Err(e)` without enum name
+                            if variant == "Some" && enum_name.is_none() {
+                                enum_name = Some("Option".to_string());
+                            } else if (variant == "Ok" || variant == "Err") && enum_name.is_none() {
+                                enum_name = Some("Result".to_string());
+                            }
+                            Ok(Pattern::EnumVariant { variant, bindings })
+                        }
+                        None => {
+                            // Same special handling for nested patterns
+                            if variant == "Some" && enum_name.is_none() {
+                                enum_name = Some("Option".to_string());
+                            } else if (variant == "Ok" || variant == "Err") && enum_name.is_none() {
+                                enum_name = Some("Result".to_string());
+                            }
+                            Ok(Pattern::Variant { variant, subs })
+                        }
                     }
                 } else if self.peek() == Some(&Token::LBrace) {
                     self.bump();
@@ -1351,6 +1367,34 @@ impl<'a> Parser<'a> {
                     Ok(Pattern::EnumVariant { variant, bindings: Vec::new() })
                 } else {
                     Ok(Pattern::Binding(name))
+                }
+            }
+            Token::None => {
+                // `None()` — enum variant for Option
+                if self.peek() == Some(&Token::LParen) {
+                    self.bump();
+                    let subs = self.parse_pattern_list()?;
+                    // Check if all are plain names (shouldn't be for None with no args)
+                    let flat: Option<Vec<String>> = subs
+                        .iter()
+                        .map(|p| match p {
+                            Pattern::Binding(n) => Some(n.clone()),
+                            Pattern::Wildcard => Some("_".to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    match flat {
+                        Some(bindings) => Ok(Pattern::EnumVariant {
+                            variant: "None".to_string(),
+                            bindings,
+                        }),
+                        None => Ok(Pattern::Variant {
+                            variant: "None".to_string(),
+                            subs,
+                        }),
+                    }
+                } else {
+                    Err(format!("`None` in pattern must be followed by `()`, found{}", self.loc_at(err_idx)))
                 }
             }
             other => Err(format!("unexpected token {:?} in pattern{}", other, self.loc_at(err_idx))),
@@ -1547,7 +1591,24 @@ impl<'a> Parser<'a> {
             Token::Str(s) => self.interpolated_string(s, err_idx),
             Token::True => Ok(Expr::Literal(Literal::Bool(true))),
             Token::False => Ok(Expr::Literal(Literal::Bool(false))),
-            Token::None => Ok(Expr::Literal(Literal::None)),
+            Token::None => {
+                // `None` can be either:
+                // 1. A literal value: `None` (for backward compat with dynamic code)
+                // 2. An enum variant: `None()` (for Option type)
+                if self.peek() == Some(&Token::LParen) {
+                    // `None()` — treat as enum variant construction
+                    self.bump(); // consume `(`
+                    let args = self.parse_call_args()?;
+                    Ok(Expr::EnumInit {
+                        enum_name: "Option".to_string(),
+                        variant: "None".to_string(),
+                        args,
+                    })
+                } else {
+                    // `None` literal — backward compat with dynamic code
+                    Ok(Expr::Literal(Literal::None))
+                }
+            }
             Token::Fn => {
                 // `fn(params) { body }` — a lambda literal, expression
                 // position only (a statement starting with `fn` is always
@@ -1669,7 +1730,8 @@ impl<'a> Parser<'a> {
                     } else {
                         let args = self.parse_call_args()?;
                         // `Ok(x)` / `Err(e)` are shorthand for `Result::Ok(x)` / `Result::Err(e)`.
-                        // Both names are reserved, so a program can never define its own.
+                        // `Some(x)` is shorthand for `Option::Some(x)`.
+                        // All these names are reserved, so a program can never define its own.
                         if name == "Ok" || name == "Err" {
                             if args.len() != 1 {
                                 return Err(format!(
@@ -1682,6 +1744,19 @@ impl<'a> Parser<'a> {
                             return Ok(Expr::EnumInit {
                                 enum_name: "Result".into(),
                                 variant: name.clone(),
+                                args,
+                            });
+                        } else if name == "Some" {
+                            if args.len() != 1 {
+                                return Err(format!(
+                                    "`Some` takes exactly one value, got {}{}",
+                                    args.len(),
+                                    self.loc_at(err_idx)
+                                ));
+                            }
+                            return Ok(Expr::EnumInit {
+                                enum_name: "Option".into(),
+                                variant: "Some".to_string(),
                                 args,
                             });
                         }
