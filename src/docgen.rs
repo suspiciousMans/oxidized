@@ -13,38 +13,41 @@ pub struct DocItem {
     pub line: usize,
 }
 
-/// Generate markdown documentation from a program's doc comments.
-pub fn generate_markdown(program: &[Stmt]) -> String {
-    // We need the source to extract doc comments, but we don't have it here.
-    // Instead, we'll work from the AST and provide signatures.
-    let mut output = String::from("# Documentation\n\n");
-    
+/// Generate markdown documentation: one section per top-level fn/struct/enum/
+/// trait, with its signature line and any `///` comment lines directly above.
+pub fn generate_markdown(program: &[Stmt], source: &str) -> String {
+    let docs = extract_doc_from_source(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut output = String::from("# Documentation
+
+");
     for stmt in program {
-        match &stmt.kind {
-            crate::ast::StmtKind::Fn(fd) => {
-                output.push_str(&format!("## fn {}\n\n", fd.name));
-                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
-                output.push_str("Function definition.\n\n");
-            }
-            crate::ast::StmtKind::StructDef(sd) => {
-                output.push_str(&format!("## struct {}\n\n", sd.name));
-                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
-                output.push_str("Structure definition.\n\n");
-            }
-            crate::ast::StmtKind::EnumDef { name, .. } => {
-                output.push_str(&format!("## enum {}\n\n", name));
-                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
-                output.push_str("Enumeration definition.\n\n");
-            }
-            crate::ast::StmtKind::TraitDef { name, .. } => {
-                output.push_str(&format!("## trait {}\n\n", name));
-                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
-                output.push_str("Trait definition.\n\n");
-            }
-            _ => {}
+        let (kind, name) = match &stmt.kind {
+            crate::ast::StmtKind::Fn(fd) => ("fn", fd.name.clone()),
+            crate::ast::StmtKind::StructDef(sd) => ("struct", sd.name.clone()),
+            crate::ast::StmtKind::EnumDef { name, .. } => ("enum", name.clone()),
+            crate::ast::StmtKind::TraitDef { name, .. } => ("trait", name.clone()),
+            _ => continue,
+        };
+        let line = stmt.span.line;
+        output.push_str(&format!("## {} {}
+
+", kind, name));
+        if let Some(l) = lines.get(line.wrapping_sub(1)) {
+            let sig = l.trim().trim_end_matches('{').trim_end();
+            output.push_str(&format!("```
+{}
+```
+
+", sig));
+        }
+        if let Some(d) = docs.get(&line) {
+            output.push_str(d);
+            output.push_str("
+
+");
         }
     }
-
     output
 }
 

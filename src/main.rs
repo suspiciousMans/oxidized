@@ -406,7 +406,7 @@ fn cmd_doc(args: &[String]) {
     // Try to parse and extract documentation.
     match oxidized::pipeline::parse_and_check_for_lsp(&source) {
         Ok(program) => {
-            let markdown = oxidized::docgen::generate_markdown(&program);
+            let markdown = oxidized::docgen::generate_markdown(&program, &source);
             io::stdout()
                 .write_all(markdown.as_bytes())
                 .expect("writing markdown to stdout");
