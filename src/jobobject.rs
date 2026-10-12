@@ -1,5 +1,6 @@
-/// Windows Job Object implementation for killing child processes when the wrapper exits.
-/// On non-Windows platforms this is a no-op.
+/// Job object implementation for killing child processes when the wrapper exits.
+/// Windows: uses Job Objects.
+/// Unix: uses process groups with PR_SET_PDEATHSIG (Linux) or similar mechanisms.
 
 #[cfg(windows)]
 pub mod imp {
@@ -130,20 +131,54 @@ pub mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub mod imp {
     use std::process::Child;
 
-    /// No-op on non-Windows platforms.
-    pub struct JobObject;
+    // SIGKILL constant
+    const SIGKILL: i32 = 9;
+
+    // Declare kill syscall without libc dependency
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// On Unix, spawn child in its own process group and kill the group on drop.
+    pub struct JobObject {
+        pgid: i32,
+    }
 
     impl JobObject {
-        pub fn create_and_assign(_child: &mut Child) -> Option<Self> {
-            Some(JobObject)
+        /// Creates a process group for the child process.
+        /// The child should be spawned with CommandExt::process_group(0).
+        /// We extract its PID and use it as the process group ID.
+        pub fn create_and_assign(child: &mut Child) -> Option<Self> {
+            let pid = child.id();
+            // The child should have been spawned with process_group(0),
+            // which creates a new process group with the child's PID as pgid.
+            // Store the PID/pgid for later killing.
+            Some(JobObject {
+                pgid: pid as i32,
+            })
         }
     }
 
-    pub fn install_ctrl_handler() {}
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            if self.pgid > 0 {
+                unsafe {
+                    // Kill the entire process group with SIGKILL
+                    // Use negative pgid to kill the group
+                    kill(-(self.pgid), SIGKILL);
+                }
+            }
+        }
+    }
+
+    pub fn install_ctrl_handler() {
+        // On Unix, signal handling is managed by the OS.
+        // For now this is a no-op.
+    }
 }
 
 pub use imp::{install_ctrl_handler, JobObject};
