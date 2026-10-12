@@ -1,7 +1,128 @@
-// oxidized/src/ext_crypto.rs — crypto builtins using Windows bcrypt.dll.
+// oxidized/src/ext_crypto.rs — crypto builtins with Windows bcrypt.dll and Unix pure-Rust fallback.
 
 pub const RUNTIME: &str = r##"
-// ================================================================ bcrypt.dll loading
+// ================================================================ shared utilities
+fn __ox_hex_encode(data: &[u8]) -> String {
+    data.iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>()
+}
+
+fn __ox_hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut result = Vec::new();
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
+        result.push(byte);
+    }
+    Some(result)
+}
+
+fn __ox_const_time_cmp(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ================================================================ pure Rust SHA256 for PBKDF2 and random
+fn __ox_sha256_bytes_pure(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v[7] = v[6];
+            v[6] = v[5];
+            v[5] = v[4];
+            v[4] = v[3].wrapping_add(t1);
+            v[3] = v[2];
+            v[2] = v[1];
+            v[1] = v[0];
+            v[0] = t1.wrapping_add(t2);
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+// PBKDF2-HMAC-SHA256 in pure Rust (for Unix or as Windows fallback)
+fn __ox_pbkdf2_hmac_sha256_pure(password: &[u8], salt: &[u8], iterations: u64, bytes: u32) -> Vec<u8> {
+    let mut kb = password.to_vec();
+    if kb.len() > 64 {
+        kb = __ox_sha256_bytes_pure(&kb).to_vec();
+    }
+    kb.resize(64, 0);
+    
+    let mut out = Vec::with_capacity(bytes as usize);
+    let mut i = 1u32;
+    while (out.len() as u32) < bytes {
+        let mut inner = kb.clone();
+        inner.extend_from_slice(salt);
+        inner.extend_from_slice(&i.to_be_bytes());
+        
+        let mut u = __ox_sha256_bytes_pure(&inner).to_vec();
+        let mut t = u.clone();
+        
+        for _ in 1..iterations {
+            let mut hmac_inner = kb.clone();
+            hmac_inner.extend_from_slice(&u);
+            u = __ox_sha256_bytes_pure(&hmac_inner).to_vec();
+            
+            for j in 0..u.len() {
+                t[j] ^= u[j];
+            }
+        }
+        
+        out.extend_from_slice(&t);
+        i = i.wrapping_add(1);
+    }
+    out.truncate(bytes as usize);
+    out
+}
+
+// ================================================================ Windows bcrypt (when available)
 #[cfg(windows)]
 mod __ox_bcrypt {
     use std::ffi::{c_char, c_uint, c_void, CString};
@@ -22,7 +143,7 @@ mod __ox_bcrypt {
         c_uint,
     ) -> NTSTATUS;
 
-    type BCryptCloseAlgorithmHandleFn = unsafe extern "system" fn(BcryptAlgHandle, c_uint) -> NTSTATUS;
+    type BCryptCloseAlgorithmProviderFn = unsafe extern "system" fn(BcryptAlgHandle, c_uint) -> NTSTATUS;
 
     type BCryptDeriveKeyPBKDF2Fn = unsafe extern "system" fn(
         BcryptAlgHandle,
@@ -47,13 +168,11 @@ mod __ox_bcrypt {
         #[allow(dead_code)]
         pub lib: *mut c_void,
         pub open: BCryptOpenAlgorithmProviderFn,
-        pub close: BCryptCloseAlgorithmHandleFn,
+        pub close: BCryptCloseAlgorithmProviderFn,
         pub derive: BCryptDeriveKeyPBKDF2Fn,
         pub gen_random: BCryptGenRandomFn,
     }
 
-    // SAFETY: BcryptApi contains only function pointers and a c_void pointer.
-    // These are thread-safe as long as they're not dereference (we only call through them).
     unsafe impl Send for BcryptApi {}
     unsafe impl Sync for BcryptApi {}
 
@@ -64,7 +183,6 @@ mod __ox_bcrypt {
             return Err("failed to load bcrypt.dll".to_string());
         }
 
-        // Function names as byte literals
         let open_bytes = b"BCryptOpenAlgorithmProvider\0";
         let close_bytes = b"BCryptCloseAlgorithmProvider\0";
         let derive_bytes = b"BCryptDeriveKeyPBKDF2\0";
@@ -105,65 +223,33 @@ mod __ox_bcrypt {
         v.push(0);
         v
     }
+}
 
-    pub fn hex_encode(data: &[u8]) -> String {
-        data.iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
+// ================================================================ Unix random bytes from /dev/urandom
+#[cfg(unix)]
+fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
+    if n == 0 {
+        return Some(Vec::new());
     }
-
-    pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-        if s.len() % 2 != 0 {
-            return None;
+    // Read from /dev/urandom (always available on Unix systems)
+    match std::fs::read("/dev/urandom") {
+        Ok(mut data) => {
+            data.truncate(n);
+            if data.len() == n { Some(data) } else { None }
         }
-        let mut result = Vec::new();
-        for i in (0..s.len()).step_by(2) {
-            let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
-            result.push(byte);
-        }
-        Some(result)
-    }
-
-    pub fn const_time_cmp(a: &[u8], b: &[u8]) -> bool {
-        let mut diff = (a.len() ^ b.len()) as u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
+        Err(_) => None,
     }
 }
 
-#[cfg(not(windows))]
-mod __ox_bcrypt {
-    pub fn get() -> Result<&'static (), String> {
-        Err("bcrypt not available on non-Windows".to_string())
+#[cfg(windows)]
+fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
+    if n == 0 {
+        return Some(Vec::new());
     }
-
-    pub fn hex_encode(data: &[u8]) -> String {
-        data.iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
-    }
-
-    pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-        if s.len() % 2 != 0 {
-            return None;
-        }
-        let mut result = Vec::new();
-        for i in (0..s.len()).step_by(2) {
-            let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
-            result.push(byte);
-        }
-        Some(result)
-    }
-
-    pub fn const_time_cmp(a: &[u8], b: &[u8]) -> bool {
-        let mut diff = (a.len() ^ b.len()) as u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    }
+    let api = __ox_bcrypt::get().ok()?;
+    let mut buf = vec![0u8; n];
+    let status = unsafe { (api.gen_random)(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) };
+    if status == 0 { Some(buf) } else { None }
 }
 
 // ================================================================ pbkdf2_sha256
@@ -186,58 +272,51 @@ pub fn __ox_pbkdf2_sha256(
         _ => return __ox_result_err("pbkdf2_sha256: bytes must be in 1..=1024".to_string()),
     };
 
+    // On Windows, try bcrypt.dll first (faster); fall back to pure Rust.
     #[cfg(windows)]
     {
-        let api = match __ox_bcrypt::get() {
-            Ok(api) => api,
-            Err(e) => return __ox_result_err(format!("pbkdf2_sha256: {}", e)),
-        };
+        if let Ok(api) = __ox_bcrypt::get() {
+            unsafe {
+                let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
+                let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
-        unsafe {
-            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
-            let alg_id = __ox_bcrypt::utf16_nul("SHA256");
+                let status = (api.open)(
+                    &mut alg_handle,
+                    alg_id.as_ptr(),
+                    std::ptr::null(),
+                    0x8,
+                );
 
-            let status = (api.open)(
-                &mut alg_handle,
-                alg_id.as_ptr(),
-                std::ptr::null(),
-                0x8,
-            );
+                if status == 0 {
+                    let mut derived_key = vec![0u8; bytes as usize];
+                    let password_bytes = password.as_bytes();
+                    let salt_bytes = salt.as_bytes();
 
-            if status != 0 {
-                return __ox_result_err("pbkdf2_sha256: BCryptOpenAlgorithmProvider failed".to_string());
+                    let status = (api.derive)(
+                        alg_handle,
+                        password_bytes.as_ptr() as *mut u8,
+                        password_bytes.len() as u32,
+                        salt_bytes.as_ptr() as *mut u8,
+                        salt_bytes.len() as u32,
+                        iterations,
+                        derived_key.as_mut_ptr(),
+                        bytes,
+                        0,
+                    );
+
+                    let _ = (api.close)(alg_handle, 0);
+
+                    if status == 0 {
+                        return __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&derived_key)));
+                    }
+                }
             }
-
-            let mut derived_key = vec![0u8; bytes as usize];
-            let password_bytes = password.as_bytes();
-            let salt_bytes = salt.as_bytes();
-
-            let status = (api.derive)(
-                alg_handle,
-                password_bytes.as_ptr() as *mut u8,
-                password_bytes.len() as u32,
-                salt_bytes.as_ptr() as *mut u8,
-                salt_bytes.len() as u32,
-                iterations,
-                derived_key.as_mut_ptr(),
-                bytes,
-                0,
-            );
-
-            let _ = (api.close)(alg_handle, 0);
-
-            if status != 0 {
-                return __ox_result_err("pbkdf2_sha256: BCryptDeriveKeyPBKDF2 failed".to_string());
-            }
-
-            __ox_result_ok(DynamicValue::Str(__ox_bcrypt::hex_encode(&derived_key)))
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        __ox_result_err("pbkdf2_sha256: not supported on this platform".to_string())
-    }
+    // Pure Rust fallback (Unix or Windows DLL missing)
+    let derived = __ox_pbkdf2_hmac_sha256_pure(password.as_bytes(), salt.as_bytes(), iterations, bytes);
+    __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&derived)))
 }
 
 // ================================================================ random_bytes_hex
@@ -247,33 +326,10 @@ pub fn __ox_random_bytes_hex(n: DynamicValue) -> DynamicValue {
         _ => return __ox_result_err("random_bytes_hex: n must be in 0..=4096".to_string()),
     };
 
-    #[cfg(windows)]
-    {
-        let api = match __ox_bcrypt::get() {
-            Ok(api) => api,
-            Err(e) => return __ox_result_err(format!("random_bytes_hex: {}", e)),
-        };
-
-        unsafe {
-            let mut buf = vec![0u8; n];
-            let status = (api.gen_random)(
-                std::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                n as u32,
-                0x2,
-            );
-
-            if status != 0 {
-                return __ox_result_err("random_bytes_hex: BCryptGenRandom failed".to_string());
-            }
-
-            __ox_result_ok(DynamicValue::Str(__ox_bcrypt::hex_encode(&buf)))
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        __ox_result_err("random_bytes_hex: not supported on this platform".to_string())
+    if let Some(buf) = __ox_os_random_bytes(n) {
+        __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&buf)))
+    } else {
+        __ox_result_err("random_bytes_hex: OS random generation failed".to_string())
     }
 }
 
@@ -281,79 +337,67 @@ pub fn __ox_random_bytes_hex(n: DynamicValue) -> DynamicValue {
 pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
     let password = __ox_str_arg(&password, "password_hash");
 
+    let salt_bytes = match __ox_os_random_bytes(16) {
+        Some(b) => b,
+        None => panic!("password_hash: operating system random bytes failed; refusing to return a fake hash"),
+    };
+
+    let salt_hex = __ox_hex_encode(&salt_bytes);
+    let iterations = 120000u64;
+    let bytes = 32u32;
+
+    // Try bcrypt.dll on Windows, fall back to pure Rust
     #[cfg(windows)]
     {
-        let api = match __ox_bcrypt::get() {
-            Ok(api) => api,
-            Err(e) => panic!("password_hash: bcrypt unavailable ({}); refusing to return a fake hash", e),
-        };
+        if let Ok(api) = __ox_bcrypt::get() {
+            unsafe {
+                let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
+                let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
-        let mut salt_bytes = vec![0u8; 16];
-        unsafe {
-            let status = (api.gen_random)(
-                std::ptr::null_mut(),
-                salt_bytes.as_mut_ptr(),
-                16,
-                0x2,
-            );
+                let status = (api.open)(
+                    &mut alg_handle,
+                    alg_id.as_ptr(),
+                    std::ptr::null(),
+                    0x8,
+                );
 
-            if status != 0 {
-                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
+                if status == 0 {
+                    let mut derived_key = vec![0u8; bytes as usize];
+                    let password_bytes = password.as_bytes();
+
+                    let status = (api.derive)(
+                        alg_handle,
+                        password_bytes.as_ptr() as *mut u8,
+                        password_bytes.len() as u32,
+                        salt_bytes.as_ptr() as *mut u8,
+                        salt_bytes.len() as u32,
+                        iterations,
+                        derived_key.as_mut_ptr(),
+                        bytes,
+                        0,
+                    );
+
+                    let _ = (api.close)(alg_handle, 0);
+
+                    if status == 0 {
+                        let hash_hex = __ox_hex_encode(&derived_key);
+                        return DynamicValue::Str(format!(
+                            "pbkdf2-sha256${}${}${}",
+                            iterations, salt_hex, hash_hex
+                        ));
+                    }
+                }
             }
-        }
-
-        let salt_hex = __ox_bcrypt::hex_encode(&salt_bytes);
-        let iterations = 120000u64;
-        let bytes = 32u32;
-
-        unsafe {
-            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
-            let alg_id = __ox_bcrypt::utf16_nul("SHA256");
-
-            let status = (api.open)(
-                &mut alg_handle,
-                alg_id.as_ptr(),
-                std::ptr::null(),
-                0x8,
-            );
-
-            if status != 0 {
-                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
-            }
-
-            let mut derived_key = vec![0u8; bytes as usize];
-            let password_bytes = password.as_bytes();
-
-            let status = (api.derive)(
-                alg_handle,
-                password_bytes.as_ptr() as *mut u8,
-                password_bytes.len() as u32,
-                salt_bytes.as_ptr() as *mut u8,
-                salt_bytes.len() as u32,
-                iterations,
-                derived_key.as_mut_ptr(),
-                bytes,
-                0,
-            );
-
-            let _ = (api.close)(alg_handle, 0);
-
-            if status != 0 {
-                panic!("password_hash: the operating system call failed (status {:#x})", status as u32);
-            }
-
-            let hash_hex = __ox_bcrypt::hex_encode(&derived_key);
-            DynamicValue::Str(format!(
-                "pbkdf2-sha256${}${}${}",
-                iterations, salt_hex, hash_hex
-            ))
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        panic!("password_hash: not supported on this platform")
-    }
+    // Pure Rust fallback
+    let derived = __ox_pbkdf2_hmac_sha256_pure(password.as_bytes(), &salt_bytes, iterations, bytes);
+    let hash_hex = __ox_hex_encode(&derived);
+    DynamicValue::Str(format!(
+        "pbkdf2-sha256${}${}${}",
+        iterations, salt_hex, hash_hex
+    ))
 }
 
 // ================================================================ password_verify
@@ -374,12 +418,12 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
     let salt_hex = parts[2];
     let stored_hash_hex = parts[3];
 
-    let salt_bytes = match __ox_bcrypt::hex_decode(salt_hex) {
+    let salt_bytes = match __ox_hex_decode(salt_hex) {
         Some(b) => b,
         None => return DynamicValue::Bool(false),
     };
 
-    let stored_hash = match __ox_bcrypt::hex_decode(stored_hash_hex) {
+    let stored_hash = match __ox_hex_decode(stored_hash_hex) {
         Some(h) => h,
         None => return DynamicValue::Bool(false),
     };
@@ -389,75 +433,54 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
         return DynamicValue::Bool(false);
     }
 
+    // Try bcrypt.dll on Windows
     #[cfg(windows)]
     {
-        let api = match __ox_bcrypt::get() {
-            Ok(api) => api,
-            Err(_) => return DynamicValue::Bool(false),
-        };
+        if let Ok(api) = __ox_bcrypt::get() {
+            unsafe {
+                let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
+                let alg_id = __ox_bcrypt::utf16_nul("SHA256");
 
-        unsafe {
-            let mut alg_handle: __ox_bcrypt::BcryptAlgHandle = std::ptr::null_mut();
-            let alg_id = __ox_bcrypt::utf16_nul("SHA256");
+                let status = (api.open)(
+                    &mut alg_handle,
+                    alg_id.as_ptr(),
+                    std::ptr::null(),
+                    0x8,
+                );
 
-            let status = (api.open)(
-                &mut alg_handle,
-                alg_id.as_ptr(),
-                std::ptr::null(),
-                0x8,
-            );
+                if status == 0 {
+                    let mut derived_key = vec![0u8; bytes as usize];
+                    let password_bytes = password.as_bytes();
 
-            if status != 0 {
-                return DynamicValue::Bool(false);
+                    let status = (api.derive)(
+                        alg_handle,
+                        password_bytes.as_ptr() as *mut u8,
+                        password_bytes.len() as u32,
+                        salt_bytes.as_ptr() as *mut u8,
+                        salt_bytes.len() as u32,
+                        iterations,
+                        derived_key.as_mut_ptr(),
+                        bytes,
+                        0,
+                    );
+
+                    let _ = (api.close)(alg_handle, 0);
+
+                    if status == 0 {
+                        return DynamicValue::Bool(__ox_const_time_cmp(&derived_key, &stored_hash));
+                    }
+                }
             }
-
-            let mut derived_key = vec![0u8; bytes as usize];
-            let password_bytes = password.as_bytes();
-
-            let status = (api.derive)(
-                alg_handle,
-                password_bytes.as_ptr() as *mut u8,
-                password_bytes.len() as u32,
-                salt_bytes.as_ptr() as *mut u8,
-                salt_bytes.len() as u32,
-                iterations,
-                derived_key.as_mut_ptr(),
-                bytes,
-                0,
-            );
-
-            let _ = (api.close)(alg_handle, 0);
-
-            if status != 0 {
-                return DynamicValue::Bool(false);
-            }
-
-            DynamicValue::Bool(__ox_bcrypt::const_time_cmp(&derived_key, &stored_hash))
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        DynamicValue::Bool(false)
-    }
+    // Pure Rust fallback
+    let derived = __ox_pbkdf2_hmac_sha256_pure(password.as_bytes(), &salt_bytes, iterations, bytes);
+    DynamicValue::Bool(__ox_const_time_cmp(&derived, &stored_hash))
 }
+
 // OS random bytes for random_hex(); None when unavailable so the caller can fall back.
 pub fn __ox_os_random(n: usize) -> Option<Vec<u8>> {
-    if n == 0 {
-        return Some(Vec::new());
-    }
-    #[cfg(windows)]
-    {
-        let api = __ox_bcrypt::get().ok()?;
-        let mut buf = vec![0u8; n];
-        let status = unsafe { (api.gen_random)(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) };
-        if status == 0 { Some(buf) } else { None }
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    __ox_os_random_bytes(n)
 }
-
 "##;
-

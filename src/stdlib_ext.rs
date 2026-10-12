@@ -1,7 +1,7 @@
 // oxidized/src/stdlib_ext.rs — extension runtimes.
 //
 // Each stdlib feature that needs Rust runtime code keeps it in its OWN file
-// (`src/ext_<name>.rs`, exporting `pub const RUNTIME: &str = r##"..."##;`) and
+// (`src/ext_<name>.rs`, exporting `pub const RUNTIME: &str = r##\"...\"##;`) and
 // adds exactly one line below plus one `pub mod ext_<name>;` line in lib.rs.
 // Features therefore never edit the same text block, so merging them cannot
 // interleave or drop code. The result is appended to every generated program,
