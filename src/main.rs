@@ -21,6 +21,7 @@ fn main() {
         "test" => cmd_test(&args[2..]),
         "lsp" => cmd_lsp(),
         "repl" => cmd_repl(),
+        "doc" => cmd_doc(&args[2..]),
         "init" => cmd_init(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
@@ -390,6 +391,30 @@ fn cmd_repl() {
     if let Err(e) = repl.run() {
         eprintln!(" oxidized REPL: {}", e);
         process::exit(1);
+    }
+}
+
+/// `oxidized doc <file.ox>`: extract and render `///` doc comments as markdown.
+fn cmd_doc(args: &[String]) {
+    if args.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let input = &args[0];
+    let source = read_source(input);
+
+    // Try to parse and extract documentation.
+    match oxidized::pipeline::parse_and_check_for_lsp(&source) {
+        Ok(program) => {
+            let markdown = oxidized::docgen::generate_markdown(&program);
+            io::stdout()
+                .write_all(markdown.as_bytes())
+                .expect("writing markdown to stdout");
+        }
+        Err(e) => {
+            report_error(&e, input, Some(&source));
+            process::exit(1);
+        }
     }
 }
 
