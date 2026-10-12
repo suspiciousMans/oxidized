@@ -3482,7 +3482,7 @@ pub(crate) fn is_cli_builtin(name: &str) -> bool {
 /// Arities of the I/O and data standard library (`src/stdlib.rs`).
 pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("read_file", 1), ("write_file", 2), ("append_file", 2), ("file_exists", 1), ("list_dir", 1),
-    ("remove_file", 1), ("make_dir", 1), ("env", 1), ("exit", 1), ("now_ms", 0), ("mono_ms", 0),
+    ("remove_file", 1), ("make_dir", 1), ("read_bytes", 1), ("write_bytes", 2), ("hex_encode", 1), ("hex_decode", 1), ("base64_encode", 1), ("base64_decode", 1), ("env", 1), ("exit", 1), ("now_ms", 0), ("mono_ms", 0),
     ("sleep_ms", 1), ("json_parse", 1), ("json_stringify", 1), ("json_pretty", 1),
     ("split_lines", 1), ("pad_left", 3), ("pad_right", 3), ("repeat", 2), ("format_float", 2),
     ("trim_start", 1), ("trim_end", 1), ("http_get", 1), ("http_serve", 2),

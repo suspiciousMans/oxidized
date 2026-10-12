@@ -125,7 +125,14 @@ pub fn check_only(source: &str) -> Result<(), String> {
 /// isn't a "declaration" collisions matter for).
 fn top_level_name(stmt: &Stmt) -> Option<&str> {
     match &stmt.kind {
-        StmtKind::Fn(fd) => Some(fd.name.as_str()),
+        StmtKind::Fn(fd) => {
+            // Mock functions are internal and don't collide with native declarations
+            if fd.is_mock {
+                None
+            } else {
+                Some(fd.name.as_str())
+            }
+        }
         StmtKind::StructDef(sd) => Some(sd.name.as_str()),
         StmtKind::EnumDef { name, .. } => Some(name.as_str()),
         StmtKind::TraitDef { name, .. } => Some(name.as_str()),
@@ -774,6 +781,17 @@ pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> 
         visited.insert(canonical);
     }
     let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    
+    // Rename mock functions to __oxmock_* so they don't conflict with their native names
+    // Do this BEFORE checking so the duplicate name checker doesn't see both the native and mock
+    for s in &mut program {
+        if let StmtKind::Fn(fd) = &mut s.kind {
+            if fd.is_mock {
+                fd.name = format!("__oxmock_{}", fd.name);
+            }
+        }
+    }
+    
     check_program(&mut program)?;
     let tests: Vec<String> = program
         .iter()
@@ -783,6 +801,7 @@ pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> 
         })
         .collect();
     crate::consteval::fold(&mut program);
+    
     let mut rust = transpile(&program);
     // Drop the program's own entry point: tests replace `main`.
     if let Some(i) = rust.find("\n#[cfg(not(target_arch = \"wasm32\"))]\nfn main() {") {
@@ -796,30 +815,61 @@ pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> 
 /// Under `oxidized test` there is no embedding host, so a program that declares `fn native`
 /// functions (the game rules do) would not even compile: the generated code imports
 /// `crate::__oxidized_natives`, which only the host provides. This emits that module with one
-/// stand-in per declared native. Parameters are generic (any argument type is accepted), the
-/// return type follows the declaration, and calling a stand-in panics with a message naming
-/// the native, so a test that reaches host code fails loudly instead of seeing fake data.
+/// stub per declared native.
+///
+/// If a test provides a `mock fn native_name(...)` implementation, that becomes the stub
+/// (the mock is transpiled with the rest of the program and just called here).
+/// Otherwise, the stub panics with a message naming the native, so a test that reaches
+/// host code fails loudly instead of seeing fake data.
 fn native_test_stubs(program: &[Stmt]) -> String {
+    // Build a map from original native name to the mock's renamed function name
+    // Mocks have already been renamed to __oxmock_<name> by compile_tests_file
+    let mut mock_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for s in program {
+        let StmtKind::Fn(fd) = &s.kind else { continue };
+        if fd.is_mock {
+            // Extract the original native name from __oxmock_<name>
+            if let Some(original) = fd.name.strip_prefix("__oxmock_") {
+                mock_names.insert(original.to_string(), fd.name.clone());
+            }
+        }
+    }
+
     let mut fns = String::new();
     for s in program {
         let StmtKind::Fn(fd) = &s.kind else { continue };
         if !fd.is_native {
             continue;
         }
+
+        // If there's a mock for this native, the native stub just calls it
+        if let Some(mock_fn_name) = mock_names.get(&fd.name) {
+            let params_call: Vec<String> = (0..fd.params.len()).map(|i| format!("_a{i}")).collect();
+            fns.push_str(&format!(
+                "    pub fn {name}({params}) -> {ret} {{ {mock_fn_name}({params_call}) }}\n",
+                name = fd.name,
+                params = fd
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, t))| format!("_a{i}: {}", type_to_rust_type(t.as_ref())))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ret = type_to_rust_type(fd.return_type.as_ref()),
+                params_call = params_call.join(", ")
+            ));
+            continue;
+        }
+
+        // No mock: use panic stub
         let gens: Vec<String> = (0..fd.params.len()).map(|i| format!("T{i}")).collect();
         let params: Vec<String> = (0..fd.params.len()).map(|i| format!("_a{i}: T{i}")).collect();
-        let generics = if gens.is_empty() { String::new() } else { format!("<{}>", gens.join(", ")) };
-        let ret = match &fd.return_type {
-            None => "()",
-            Some(TypeAnn::Name(n)) => match n.as_str() {
-                "Int" | "i64" | "i32" | "u32" | "u64" | "usize" => "i64",
-                "Float" | "f64" | "f32" => "f64",
-                "Bool" | "bool" => "bool",
-                "String" | "str" => "String",
-                _ => "DynamicValue",
-            },
-            Some(_) => "DynamicValue",
+        let generics = if gens.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", gens.join(", "))
         };
+        let ret = type_to_rust_type(fd.return_type.as_ref());
         fns.push_str(&format!(
             "    pub fn {name}{generics}({params}) -> {ret} {{ panic!(\"native function `{name}` is implemented by the host engine and is not available under `oxidized test`\") }}\n",
             name = fd.name,
@@ -831,7 +881,25 @@ fn native_test_stubs(program: &[Stmt]) -> String {
     if fns.is_empty() {
         return String::new();
     }
-    format!("\n#[allow(dead_code, unused_variables)]\npub mod __oxidized_natives {{\n    use super::*;\n{fns}}}\n")
+    format!(
+        "\n#[allow(dead_code, unused_variables)]\npub mod __oxidized_natives {{\n    use super::*;\n{fns}}}\n"
+    )
+}
+
+/// Converts a TypeAnn to a Rust type string (for native stubs).
+fn type_to_rust_type(ty: Option<&TypeAnn>) -> String {
+    match ty {
+        None => "()".to_string(),
+        Some(TypeAnn::Name(n)) => match n.as_str() {
+            "Int" | "i64" | "i32" | "u32" | "u64" | "usize" => "i64",
+            "Float" | "f64" | "f32" => "f64",
+            "Bool" | "bool" => "bool",
+            "String" | "str" => "String",
+            _ => "DynamicValue",
+        }
+        .to_string(),
+        Some(_) => "DynamicValue".to_string(),
+    }
 }
 
 fn test_harness(tests: &[String]) -> String {

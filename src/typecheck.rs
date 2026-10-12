@@ -1039,7 +1039,7 @@ const BUILTIN_FNS: &[&str] = &[
     "bit_not",
     "shl",
     "shr",
-    "read_file", "write_file", "append_file", "file_exists", "list_dir", "remove_file", "make_dir",
+    "read_file", "write_file", "append_file", "file_exists", "list_dir", "remove_file", "make_dir", "read_bytes", "write_bytes", "hex_encode", "hex_decode", "base64_encode", "base64_decode",
     "env", "exit", "now_ms", "mono_ms", "sleep_ms", "json_parse", "json_stringify", "json_pretty",
     "split_lines", "pad_left", "pad_right", "repeat", "format_float", "trim_start", "trim_end",
     "http_get", "http_serve", "route_match", "query_parse",

@@ -742,13 +742,15 @@ pub fn __ox_http_get(url: DynamicValue) -> DynamicValue {
     }
 }
 // ------------------------------------------------------------ http_serve
-// Minimal single-threaded HTTP/1.1 server on 127.0.0.1. Each request is
+// HTTP/1.1 server on 127.0.0.1 with keep-alive support. Each request is
 // handed to the handler as a Map {method, path, query, headers, body}; the
 // handler returns a String (sent as 200 text/plain) or a Map
-// {status, body, headers}. Blocks while serving; returns Err only if binding fails.
+// {status, body, headers}. Connections loop requests until Connection: close,
+// HTTP/1.0, idle timeout (5s), or 100 requests per connection.
+// Blocks while serving; returns Err only if binding fails.
 // Err(status) is the HTTP status to answer with: 400 malformed, 408 stalled
 // or timed out, 413 body too large, 431 headers too large.
-fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Result<(String, String, Vec<(String, String)>, String), i64> {
+fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Result<(String, String, Vec<(String, String)>, String, bool), i64> {
     use std::io::Read;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -804,7 +806,21 @@ fn __ox_http_read_request(stream: &mut std::net::TcpStream) -> Result<(String, S
         }
     }
     body.truncate(clen);
-    Ok((method, target, headers, String::from_utf8_lossy(&body).to_string()))
+    
+    // Determine if we should keep the connection alive.
+    // Default: HTTP/1.1 keeps alive, HTTP/1.0 closes.
+    let http_version = request_line.split_whitespace().nth(2).unwrap_or("HTTP/1.1");
+    let mut keep_alive = http_version.contains("1.1");
+    
+    // Check Connection header: explicit "close" means no keep-alive.
+    if let Some((_, conn_val)) = headers.iter().find(|(k, _)| k == "connection") {
+        let conn_lower = conn_val.to_lowercase();
+        if conn_lower.contains("close") {
+            keep_alive = false;
+        }
+    }
+    
+    Ok((method, target, headers, String::from_utf8_lossy(&body).to_string(), keep_alive))
 }
 
 fn __ox_http_build_req(method: &str, target: &str, headers: &[(String, String)], body: &str) -> DynamicValue {
@@ -906,7 +922,7 @@ fn __ox_http_reply(v: DynamicValue) -> (i64, Vec<(String, String)>, String) {
     }
 }
 
-fn __ox_http_write_response(stream: &mut std::net::TcpStream, status: i64, headers: Vec<(String, String)>, body: &str) {
+fn __ox_http_write_response(stream: &mut std::net::TcpStream, status: i64, headers: Vec<(String, String)>, body: &str, keep_alive: bool) {
     use std::io::Write;
     let reason = match status {
         200 => "OK",
@@ -939,7 +955,13 @@ fn __ox_http_write_response(stream: &mut std::net::TcpStream, status: i64, heade
     if !has_ct {
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
     }
-    out.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    if keep_alive {
+        out.push_str("Connection: keep-alive\r\n");
+    } else {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
     out.push_str(body);
     let _ = stream.write_all(out.as_bytes());
     let _ = stream.flush();
@@ -981,25 +1003,51 @@ pub fn __ox_http_serve(port: DynamicValue, handler: DynamicValue) -> DynamicValu
                 Err(_) => continue,
             };
             if active.load(Ordering::SeqCst) >= 256 {
-                __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy");
+                __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy", false);
                 continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
             let tx = tx.clone();
             let active = active.clone();
             std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                match __ox_http_read_request(&mut stream) {
-                    Ok((method, target, headers, body)) => {
-                        let (rtx, rrx) = mpsc::channel::<__OxReply>();
-                        if tx.send((method, target, headers, body, rtx)).is_ok() {
-                            match rrx.recv() {
-                                Ok((status, hdrs, text)) => __ox_http_write_response(&mut stream, status, hdrs, &text),
-                                Err(_) => __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error"),
+                // Keep-alive loop: max 100 requests per connection, 5s idle timeout between requests.
+                let mut req_count = 0;
+                loop {
+                    // Set timeout for reading requests: 5s idle between requests.
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    match __ox_http_read_request(&mut stream) {
+                        Ok((method, target, headers, body, keep_alive_req)) => {
+                            req_count += 1;
+                            let (rtx, rrx) = mpsc::channel::<__OxReply>();
+                            if tx.send((method, target, headers, body, rtx)).is_ok() {
+                                match rrx.recv() {
+                                    Ok((status, hdrs, text)) => {
+                                        // Send response, respecting keep_alive flag and max requests.
+                                        let should_close = !keep_alive_req || req_count >= 100;
+                                        __ox_http_write_response(&mut stream, status, hdrs, &text, !should_close);
+                                        if should_close {
+                                            break;
+                                        }
+                                        // Continue loop to read next request (with 5s timeout).
+                                    }
+                                    Err(_) => {
+                                        __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error", false);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
                             }
                         }
+                        Err(code) => {
+                            // Read error: if it's a timeout (408) after a request, silently close.
+                            // If it's a real protocol error, send an error response.
+                            if code != 408 || req_count == 0 {
+                                __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected", false);
+                            }
+                            break;
+                        }
                     }
-                    Err(code) => __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected"),
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
             });
@@ -1308,25 +1356,46 @@ pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: 
             Err(_) => continue,
         };
         if active.load(Ordering::SeqCst) >= 256 {
-            __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy");
+            __ox_http_write_response(&mut stream, 503, Vec::new(), "server busy", false);
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
         let tx = tx.clone();
         let active = Arc::clone(&active);
         std::thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-            match __ox_http_read_request(&mut stream) {
-                Ok((method, target, headers, body)) => {
-                    let (rtx, rrx) = mpsc::channel::<__OxPoolReply>();
-                    if tx.send((method, target, headers, body, rtx)).is_ok() {
-                        match rrx.recv() {
-                            Ok((status, hdrs, text)) => __ox_http_write_response(&mut stream, status, hdrs, &text),
-                            Err(_) => __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error"),
+            // Keep-alive loop: max 100 requests per connection, 5s idle timeout between requests.
+            let mut req_count = 0;
+            loop {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                match __ox_http_read_request(&mut stream) {
+                    Ok((method, target, headers, body, keep_alive_req)) => {
+                        req_count += 1;
+                        let (rtx, rrx) = mpsc::channel::<__OxPoolReply>();
+                        if tx.send((method, target, headers, body, rtx)).is_ok() {
+                            match rrx.recv() {
+                                Ok((status, hdrs, text)) => {
+                                    let should_close = !keep_alive_req || req_count >= 100;
+                                    __ox_http_write_response(&mut stream, status, hdrs, &text, !should_close);
+                                    if should_close {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    __ox_http_write_response(&mut stream, 500, Vec::new(), "internal error", false);
+                                    break;
+                                }
+                            }
+                        } else {
+                            break;
                         }
                     }
+                    Err(code) => {
+                        if code != 408 || req_count == 0 {
+                            __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected", false);
+                        }
+                        break;
+                    }
                 }
-                Err(code) => __ox_http_write_response(&mut stream, code, Vec::new(), "request rejected"),
             }
             active.fetch_sub(1, Ordering::SeqCst);
         });
@@ -1813,5 +1882,163 @@ pub fn __ox_db_last_insert_id(db: DynamicValue) -> DynamicValue {
         Ok(n) => __ox_result_ok(DynamicValue::Int(n)),
         Err(e) => __ox_result_err(format!("db_last_insert_id: {}", e)),
     }
+}
+
+// ---------------------------------------------------------- binary I/O
+// read_bytes(path) -> Result<List<Int>> reads a file and returns its bytes as a list of integers.
+pub fn __ox_read_bytes(path: DynamicValue) -> DynamicValue {
+    let p = __ox_str_arg(&path, "read_bytes");
+    match std::fs::read(&p) {
+        Ok(data) => {
+            let bytes: Vec<DynamicValue> = data.iter().map(|&b| DynamicValue::Int(b as i64)).collect();
+            __ox_result_ok(DynamicValue::List(bytes.into()))
+        }
+        Err(e) => __ox_result_err(format!("read_bytes: cannot read '{}': {}", p, e)),
+    }
+}
+
+// write_bytes(path, bytes) -> Result<None> atomically writes bytes to a file.
+pub fn __ox_write_bytes(path: DynamicValue, bytes: DynamicValue) -> DynamicValue {
+    let p = __ox_str_arg(&path, "write_bytes");
+    let byte_list = match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut out = Vec::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
+                    _ => return __ox_result_err("write_bytes: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            out
+        }
+        _ => return __ox_result_err("write_bytes: bytes must be a List".to_string()),
+    };
+    
+    match __ox_write_atomic(&p, &byte_list) {
+        Ok(()) => __ox_result_ok(DynamicValue::None),
+        Err(e) => __ox_result_err(format!("write_bytes: cannot write '{}': {}", p, e)),
+    }
+}
+
+// hex_encode(bytes) -> String encodes a list of bytes as a hex string.
+pub fn __ox_hex_encode(bytes: DynamicValue) -> DynamicValue {
+    match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut hex = String::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => {
+                        hex.push_str(&format!("{:02x}", n));
+                    }
+                    _ => return DynamicValue::Str("hex_encode: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            DynamicValue::Str(hex)
+        }
+        _ => DynamicValue::Str("hex_encode: input must be a List".to_string()),
+    }
+}
+
+// hex_decode(hex) -> Result<List<Int>> decodes a hex string to a list of bytes.
+pub fn __ox_hex_decode(hex: DynamicValue) -> DynamicValue {
+    let h = __ox_str_arg(&hex, "hex_decode");
+    if h.len() % 2 != 0 {
+        return __ox_result_err("hex_decode: input length must be even".to_string());
+    }
+    let mut bytes = Vec::new();
+    for i in (0..h.len()).step_by(2) {
+        let hex_pair = &h[i..i+2];
+        match u8::from_str_radix(hex_pair, 16) {
+            Ok(b) => bytes.push(DynamicValue::Int(b as i64)),
+            Err(_) => return __ox_result_err(format!("hex_decode: invalid hex at position {}", i)),
+        }
+    }
+    __ox_result_ok(DynamicValue::List(bytes.into()))
+}
+
+// base64_encode(bytes) -> String encodes a list of bytes as base64.
+pub fn __ox_base64_encode(bytes: DynamicValue) -> DynamicValue {
+    match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut byte_vec = Vec::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => byte_vec.push(*n as u8),
+                    _ => return DynamicValue::Str("base64_encode: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut result = String::new();
+            for chunk in byte_vec.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = chunk.get(1).copied().unwrap_or(0);
+                let b2 = chunk.get(2).copied().unwrap_or(0);
+                let c0 = (b0 >> 2) as usize;
+                let c1 = (((b0 & 0x03) << 4) | (b1 >> 4)) as usize;
+                let c2 = (((b1 & 0x0f) << 2) | (b2 >> 6)) as usize;
+                let c3 = (b2 & 0x3f) as usize;
+                result.push(ALPHABET[c0] as char);
+                result.push(ALPHABET[c1] as char);
+                result.push(if chunk.len() > 1 { ALPHABET[c2] as char } else { '=' });
+                result.push(if chunk.len() > 2 { ALPHABET[c3] as char } else { '=' });
+            }
+            DynamicValue::Str(result)
+        }
+        _ => DynamicValue::Str("base64_encode: input must be a List".to_string()),
+    }
+}
+
+// base64_decode(s) -> Result<List<Int>> decodes a base64 string to a list of bytes.
+pub fn __ox_base64_decode(s: DynamicValue) -> DynamicValue {
+    let s_str = __ox_str_arg(&s, "base64_decode");
+    if s_str.len() % 4 != 0 {
+        return __ox_result_err("base64_decode: input length must be multiple of 4".to_string());
+    }
+    let mut result = Vec::new();
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in s_str.as_bytes().chunks(4) {
+        let decode_char = |c: u8| -> Result<u8, &'static str> {
+            match c {
+                b'=' => Ok(0),
+                _ => {
+                    if let Some(pos) = alphabet.find(c as char) {
+                        Ok(pos as u8)
+                    } else {
+                        Err("invalid base64 character")
+                    }
+                }
+            }
+        };
+        let c0 = match decode_char(chunk[0]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c1 = match decode_char(chunk[1]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c2 = match decode_char(chunk[2]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c3 = match decode_char(chunk[3]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let b0 = (c0 << 2) | (c1 >> 4);
+        result.push(DynamicValue::Int(b0 as i64));
+        if chunk[2] != b'=' {
+            let b1 = ((c1 & 0x0f) << 4) | (c2 >> 2);
+            result.push(DynamicValue::Int(b1 as i64));
+        }
+        if chunk[3] != b'=' {
+            let b2 = ((c2 & 0x03) << 6) | c3;
+            result.push(DynamicValue::Int(b2 as i64));
+        }
+    }
+    __ox_result_ok(DynamicValue::List(result.into()))
 }
 "##;
