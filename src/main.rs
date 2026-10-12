@@ -29,7 +29,7 @@ fn print_usage() {
     eprintln!("  oxidized <file.ox> [-o <output.rs>]        (implicit `build`)");
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
     eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
-    eprintln!("  oxidized check <file.ox>                    typecheck only");
+    eprintln!("  oxidized check <file.ox> [--json]           typecheck only (--json for JSON diagnostics)");
     eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
     eprintln!("  oxidized test <file.ox|dir>... [--filter s] [--nocapture]  run every `fn test_*()`");
     eprintln!();
@@ -190,21 +190,49 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_check(args: &[String]) {
-    if args.is_empty() {
+    let json = args.iter().any(|a| a == "--json");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    
+    if files.is_empty() {
         print_usage();
         process::exit(1);
     }
-    let input = &args[0];
-    let stdin_source = (input == "-").then(|| read_source(input));
+    let input = files[0];
+    let stdin_source = (input.as_str() == "-").then(|| read_source(input));
     let result = match &stdin_source {
         Some(src) => pipeline::check_only(src),
         None => pipeline::check_file(std::path::Path::new(input)),
     };
-    match result {
-        Ok(()) => println!(" oxidized: no errors"),
-        Err(e) => {
-            report_error(&e, input, stdin_source.as_deref());
+    
+    if json {
+        // Output JSON diagnostics.
+        let report = match result {
+            Ok(()) => oxidized::diagnostics::DiagnosticReport::new(),
+            Err(e) => oxidized::diagnostics::diagnostics_from_error(&e, input),
+        };
+        match report.to_json() {
+            Ok(json_str) => {
+                io::stdout()
+                    .write_all(json_str.as_bytes())
+                    .expect("writing JSON to stdout");
+                io::stdout().write_all(b"\n").ok();
+            }
+            Err(e) => {
+                eprintln!(" oxidized: JSON serialization failed: {}", e);
+                process::exit(1);
+            }
+        }
+        // Exit with 0 for empty diagnostics, 1 if there were errors.
+        if !report.diagnostics.is_empty() {
             process::exit(1);
+        }
+    } else {
+        match result {
+            Ok(()) => println!(" oxidized: no errors"),
+            Err(e) => {
+                report_error(&e, input, stdin_source.as_deref());
+                process::exit(1);
+            }
         }
     }
 }
