@@ -2,13 +2,13 @@
 
 pub const RUNTIME: &str = r##"
 // ================================================================ shared utilities
-fn __ox_hex_encode(data: &[u8]) -> String {
+fn __ox_hex_encode_internal(data: &[u8]) -> String {
     data.iter()
         .map(|b| format!("{:02x}", b))
         .collect::<String>()
 }
 
-fn __ox_hex_decode(s: &str) -> Option<Vec<u8>> {
+fn __ox_hex_decode_internal(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
@@ -87,29 +87,52 @@ fn __ox_sha256_bytes_pure(data: &[u8]) -> [u8; 32] {
     out
 }
 
+// HMAC-SHA256 helper: compute HMAC(key, message)
+fn __ox_hmac_sha256_internal(key: &[u8], message: &[u8]) -> [u8; 32] {
+    // If key is longer than 64 bytes, hash it first
+    let mut k = key.to_vec();
+    if k.len() > 64 {
+        k = __ox_sha256_bytes_pure(&k).to_vec();
+    }
+    // Pad key to 64 bytes
+    k.resize(64, 0);
+    
+    // XOR key with ipad (0x36) and opad (0x5c)
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    
+    // Inner: SHA256(ipad || message)
+    let mut inner_msg = ipad.to_vec();
+    inner_msg.extend_from_slice(message);
+    let inner_hash = __ox_sha256_bytes_pure(&inner_msg);
+    
+    // Outer: SHA256(opad || inner_hash)
+    let mut outer_msg = opad.to_vec();
+    outer_msg.extend_from_slice(&inner_hash);
+    __ox_sha256_bytes_pure(&outer_msg)
+}
+
 // PBKDF2-HMAC-SHA256 in pure Rust (for Unix or as Windows fallback)
 fn __ox_pbkdf2_hmac_sha256_pure(password: &[u8], salt: &[u8], iterations: u64, bytes: u32) -> Vec<u8> {
-    let mut kb = password.to_vec();
-    if kb.len() > 64 {
-        kb = __ox_sha256_bytes_pure(&kb).to_vec();
-    }
-    kb.resize(64, 0);
-    
     let mut out = Vec::with_capacity(bytes as usize);
     let mut i = 1u32;
+    
     while (out.len() as u32) < bytes {
-        let mut inner = kb.clone();
-        inner.extend_from_slice(salt);
-        inner.extend_from_slice(&i.to_be_bytes());
-        
-        let mut u = __ox_sha256_bytes_pure(&inner).to_vec();
+        // U_1 = HMAC-SHA256(password, salt || i)
+        let mut salt_with_counter = salt.to_vec();
+        salt_with_counter.extend_from_slice(&i.to_be_bytes());
+        let mut u = __ox_hmac_sha256_internal(password, &salt_with_counter).to_vec();
         let mut t = u.clone();
         
+        // U_j = HMAC-SHA256(password, U_(j-1)) for j = 2 to iterations
         for _ in 1..iterations {
-            let mut hmac_inner = kb.clone();
-            hmac_inner.extend_from_slice(&u);
-            u = __ox_sha256_bytes_pure(&hmac_inner).to_vec();
+            u = __ox_hmac_sha256_internal(password, &u).to_vec();
             
+            // XOR into accumulator
             for j in 0..u.len() {
                 t[j] ^= u[j];
             }
@@ -118,6 +141,7 @@ fn __ox_pbkdf2_hmac_sha256_pure(password: &[u8], salt: &[u8], iterations: u64, b
         out.extend_from_slice(&t);
         i = i.wrapping_add(1);
     }
+    
     out.truncate(bytes as usize);
     out
 }
@@ -231,12 +255,15 @@ fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
     if n == 0 {
         return Some(Vec::new());
     }
-    // Read from /dev/urandom (always available on Unix systems)
-    match std::fs::read("/dev/urandom") {
-        Ok(mut data) => {
-            data.truncate(n);
-            if data.len() == n { Some(data) } else { None }
-        }
+    // Read exactly n bytes from /dev/urandom using File::open + read_exact
+    use std::io::Read;
+    let mut file = match std::fs::File::open("/dev/urandom") {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let mut buf = vec![0u8; n];
+    match file.read_exact(&mut buf) {
+        Ok(_) => Some(buf),
         Err(_) => None,
     }
 }
@@ -246,10 +273,47 @@ fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
     if n == 0 {
         return Some(Vec::new());
     }
-    let api = __ox_bcrypt::get().ok()?;
-    let mut buf = vec![0u8; n];
-    let status = unsafe { (api.gen_random)(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) };
-    if status == 0 { Some(buf) } else { None }
+    
+    // Try bcrypt first
+    if let Some(api) = __ox_bcrypt::get().ok() {
+        let mut buf = vec![0u8; n];
+        let status = unsafe { (api.gen_random)(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) };
+        if status == 0 {
+            return Some(buf);
+        }
+    }
+    
+    // Fallback to SystemFunction036 (RtlGenRandom) from advapi32
+    unsafe {
+        use std::ffi::{c_char, c_void};
+        
+        extern "system" {
+            fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        
+        let advapi32_name = b"advapi32.dll\0";
+        let lib = LoadLibraryA(advapi32_name.as_ptr() as *const c_char);
+        if lib.is_null() {
+            return None;
+        }
+        
+        let fn_name = b"SystemFunction036\0";
+        let sys_fn = GetProcAddress(lib, fn_name.as_ptr() as *const c_char);
+        if sys_fn.is_null() {
+            return None;
+        }
+        
+        let mut buf = vec![0u8; n];
+        let system_fn: extern "system" fn(*mut u8, u32) -> u32 = std::mem::transmute(sys_fn);
+        let status = system_fn(buf.as_mut_ptr(), n as u32);
+        
+        if status != 0 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
 }
 
 // ================================================================ pbkdf2_sha256
@@ -307,7 +371,7 @@ pub fn __ox_pbkdf2_sha256(
                     let _ = (api.close)(alg_handle, 0);
 
                     if status == 0 {
-                        return __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&derived_key)));
+                        return __ox_result_ok(DynamicValue::Str(__ox_hex_encode_internal(&derived_key)));
                     }
                 }
             }
@@ -316,7 +380,7 @@ pub fn __ox_pbkdf2_sha256(
 
     // Pure Rust fallback (Unix or Windows DLL missing)
     let derived = __ox_pbkdf2_hmac_sha256_pure(password.as_bytes(), salt.as_bytes(), iterations, bytes);
-    __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&derived)))
+    __ox_result_ok(DynamicValue::Str(__ox_hex_encode_internal(&derived)))
 }
 
 // ================================================================ random_bytes_hex
@@ -327,7 +391,7 @@ pub fn __ox_random_bytes_hex(n: DynamicValue) -> DynamicValue {
     };
 
     if let Some(buf) = __ox_os_random_bytes(n) {
-        __ox_result_ok(DynamicValue::Str(__ox_hex_encode(&buf)))
+        __ox_result_ok(DynamicValue::Str(__ox_hex_encode_internal(&buf)))
     } else {
         __ox_result_err("random_bytes_hex: OS random generation failed".to_string())
     }
@@ -342,7 +406,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
         None => panic!("password_hash: operating system random bytes failed; refusing to return a fake hash"),
     };
 
-    let salt_hex = __ox_hex_encode(&salt_bytes);
+    let salt_hex = __ox_hex_encode_internal(&salt_bytes);
     let iterations = 120000u64;
     let bytes = 32u32;
 
@@ -380,7 +444,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
                     let _ = (api.close)(alg_handle, 0);
 
                     if status == 0 {
-                        let hash_hex = __ox_hex_encode(&derived_key);
+                        let hash_hex = __ox_hex_encode_internal(&derived_key);
                         return DynamicValue::Str(format!(
                             "pbkdf2-sha256${}${}${}",
                             iterations, salt_hex, hash_hex
@@ -393,7 +457,7 @@ pub fn __ox_password_hash(password: DynamicValue) -> DynamicValue {
 
     // Pure Rust fallback
     let derived = __ox_pbkdf2_hmac_sha256_pure(password.as_bytes(), &salt_bytes, iterations, bytes);
-    let hash_hex = __ox_hex_encode(&derived);
+    let hash_hex = __ox_hex_encode_internal(&derived);
     DynamicValue::Str(format!(
         "pbkdf2-sha256${}${}${}",
         iterations, salt_hex, hash_hex
@@ -418,12 +482,12 @@ pub fn __ox_password_verify(password: DynamicValue, stored: DynamicValue) -> Dyn
     let salt_hex = parts[2];
     let stored_hash_hex = parts[3];
 
-    let salt_bytes = match __ox_hex_decode(salt_hex) {
+    let salt_bytes = match __ox_hex_decode_internal(salt_hex) {
         Some(b) => b,
         None => return DynamicValue::Bool(false),
     };
 
-    let stored_hash = match __ox_hex_decode(stored_hash_hex) {
+    let stored_hash = match __ox_hex_decode_internal(stored_hash_hex) {
         Some(h) => h,
         None => return DynamicValue::Bool(false),
     };

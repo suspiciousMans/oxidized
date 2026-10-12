@@ -135,25 +135,49 @@ pub mod imp {
 pub mod imp {
     use std::process::Child;
 
-    /// On Unix, we create a new process group and rely on the parent to manage it.
-    /// Linux supports PR_SET_PDEATHSIG to kill children when parent dies.
-    /// macOS uses similar mechanisms via process groups.
-    pub struct JobObject;
+    // SIGKILL constant
+    const SIGKILL: i32 = 9;
+
+    // Declare kill syscall without libc dependency
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// On Unix, spawn child in its own process group and kill the group on drop.
+    pub struct JobObject {
+        pgid: i32,
+    }
 
     impl JobObject {
-        /// Creates a process group for the child so SIGKILL can kill the whole group.
-        /// This is a best-effort; we don't fail if it doesn't work.
-        pub fn create_and_assign(_child: &mut Child) -> Option<Self> {
-            // The child process should be spawned with a new process group.
-            // This is handled in main.rs by setting process::Command::new_setsid().
-            // We just return success here as a marker.
-            Some(JobObject)
+        /// Creates a process group for the child process.
+        /// The child should be spawned with CommandExt::process_group(0).
+        /// We extract its PID and use it as the process group ID.
+        pub fn create_and_assign(child: &mut Child) -> Option<Self> {
+            let pid = child.id();
+            // The child should have been spawned with process_group(0),
+            // which creates a new process group with the child's PID as pgid.
+            // Store the PID/pgid for later killing.
+            Some(JobObject {
+                pgid: pid as i32,
+            })
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            if self.pgid > 0 {
+                unsafe {
+                    // Kill the entire process group with SIGKILL
+                    // Use negative pgid to kill the group
+                    kill(-(self.pgid), SIGKILL);
+                }
+            }
         }
     }
 
     pub fn install_ctrl_handler() {
-        // On Unix, signal handling is more complex and would need proper setup.
-        // For now this is a no-op; signals are handled by the OS.
+        // On Unix, signal handling is managed by the OS.
+        // For now this is a no-op.
     }
 }
 
