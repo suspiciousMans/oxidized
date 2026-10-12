@@ -268,6 +268,11 @@ fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(not(any(windows, unix)))]
+fn __ox_os_random_bytes(_n: usize) -> Option<Vec<u8>> {
+    None // no OS randomness available (e.g. wasm)
+}
+
 #[cfg(windows)]
 fn __ox_os_random_bytes(n: usize) -> Option<Vec<u8>> {
     if n == 0 {
