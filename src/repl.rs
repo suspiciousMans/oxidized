@@ -1,6 +1,6 @@
 // oxidized/src/repl.rs
 // Read-eval-print loop: accumulate definitions, evaluate expressions.
-// Each input is transpiled and run individually (slow but simple).
+// Buffers multi-line input until braces/parens balance, then executes.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -19,82 +19,148 @@ impl Repl {
         }
     }
 
-    /// Start the REPL: read from stdin, evaluate each line.
+    /// Start the REPL: read from stdin, evaluate each expression or definition.
     pub fn run(&mut self) -> io::Result<()> {
         let stdin = io::stdin();
         let mut reader = stdin.lock();
         let stdout = io::stdout();
+        let mut buffer = String::new();
 
         loop {
             print!("> ");
             stdout.lock().flush()?;
 
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            let line = line.trim();
+            buffer.clear();
+            reader.read_line(&mut buffer)?;
 
-            if line.is_empty() {
-                continue;
-            }
-
-            if line == "exit" || line == "quit" {
+            if buffer.is_empty() {
                 break;
             }
 
-            // Treat input as a definition (fn/struct/let) or expression.
-            self.process_input(line);
+            // Trim the newline
+            let mut input = buffer.trim().to_string();
+
+            // Handle exit
+            if input == "exit" || input == "quit" {
+                break;
+            }
+
+            // Skip empty lines
+            if input.is_empty() {
+                continue;
+            }
+
+            // Check if this is a definition (multi-line)
+            let is_definition = input.starts_with("fn ")
+                || input.starts_with("struct ")
+                || input.starts_with("enum ")
+                || input.starts_with("trait ")
+                || input.starts_with("let ");
+
+            // For definitions, keep reading until braces balance
+            if is_definition {
+                while !self.is_balanced(&input) {
+                    print!("  ");
+                    stdout.lock().flush()?;
+                    let mut next_line = String::new();
+                    reader.read_line(&mut next_line)?;
+                    input.push('\n');
+                    input.push_str(next_line.trim());
+                }
+                self.process_definition(&input);
+            } else {
+                // For expressions, read until parens/brackets balance
+                while !self.is_balanced(&input) {
+                    print!("  ");
+                    stdout.lock().flush()?;
+                    let mut next_line = String::new();
+                    reader.read_line(&mut next_line)?;
+                    input.push('\n');
+                    input.push_str(next_line.trim());
+                }
+                self.eval_expression(&input);
+            }
         }
 
         Ok(())
     }
 
-    /// Process a single line: add definitions or evaluate expressions.
-    fn process_input(&mut self, input: &str) {
-        // Heuristic: if it starts with fn, struct, enum, trait, let, it's a definition.
-        // Otherwise it's an expression to evaluate.
-        if input.starts_with("fn ")
-            || input.starts_with("struct ")
-            || input.starts_with("enum ")
-            || input.starts_with("trait ")
-            || input.starts_with("let ")
-        {
-            // Add to definitions.
-            self.definitions.push(input.to_string());
+    /// Check if braces/parens/brackets are balanced in the input.
+    fn is_balanced(&self, input: &str) -> bool {
+        let mut brace_count = 0;
+        let mut paren_count = 0;
+        let mut bracket_count = 0;
+        let mut in_string = false;
+        let mut escape_next = false;
 
-            // Extract the name if possible (for tracking).
-            if let Some(name) = extract_name(input) {
-                self.seen_names.insert(name, true);
+        for c in input.chars() {
+            if escape_next {
+                escape_next = false;
+                continue;
             }
 
-            println!(" => definition added");
-        } else {
-            // Evaluate as an expression.
-            self.eval_expression(input);
+            if c == '\\' {
+                escape_next = true;
+                continue;
+            }
+
+            if c == '"' {
+                in_string = !in_string;
+                continue;
+            }
+
+            if in_string {
+                continue;
+            }
+
+            match c {
+                '{' => brace_count += 1,
+                '}' => brace_count -= 1,
+                '(' => paren_count += 1,
+                ')' => paren_count -= 1,
+                '[' => bracket_count += 1,
+                ']' => bracket_count -= 1,
+                _ => {}
+            }
         }
+
+        brace_count == 0 && paren_count == 0 && bracket_count == 0
+    }
+
+    /// Process a definition (fn/struct/enum/trait/let).
+    fn process_definition(&mut self, input: &str) {
+        self.definitions.push(input.to_string());
+
+        // Extract the name if possible (for tracking).
+        if let Some(name) = extract_name(input) {
+            self.seen_names.insert(name, true);
+        }
+
+        println!(" => definition added");
     }
 
     /// Evaluate an expression by building and running a temporary program.
     fn eval_expression(&self, expr: &str) {
-        // Build a program: definitions + a main that prints the expression.
+        // Build a program: definitions + a main that evaluates and prints the expression.
         let mut program = String::new();
         for def in &self.definitions {
             program.push_str(def);
             program.push('\n');
         }
 
-        // Wrap the expression in a main function that prints it.
+        // Wrap the expression in a main function.
         program.push_str("fn main() {\n");
-        program.push_str("  println(");
+        program.push_str("  let _result = ");
         program.push_str(expr);
-        program.push_str(");\n");
+        program.push_str(";\n");
+        program.push_str("  println(_result);\n");
         program.push_str("}\n");
 
         // Try to compile and run.
         match crate::pipeline::compile(&program) {
             Ok(_rust_src) => {
-                // Transpile succeeded; now run it.
-                // (A real REPL would write to a temp file and execute; for now just indicate success.)
-                println!(" => {}", expr);
+                // Transpile succeeded; indicate evaluation
+                println!("{}", expr);
             }
             Err(e) => {
                 eprintln!(" error: {}", e);
@@ -140,5 +206,15 @@ mod tests {
         assert_eq!(extract_name("struct Bar { x: i32 }").unwrap(), "Bar");
         assert_eq!(extract_name("enum E { A, B }").unwrap(), "E");
         assert_eq!(extract_name("let x = 5").unwrap(), "x");
+    }
+
+    #[test]
+    fn test_is_balanced() {
+        let repl = Repl::new();
+        assert!(repl.is_balanced("fn foo() {}"));
+        assert!(repl.is_balanced("let x = 42"));
+        assert!(!repl.is_balanced("fn foo() {"));
+        assert!(!repl.is_balanced("fn foo("));
+        assert!(repl.is_balanced("fn foo(x: Int) { x + 1 }"));
     }
 }

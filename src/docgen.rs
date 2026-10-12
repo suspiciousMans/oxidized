@@ -15,69 +15,40 @@ pub struct DocItem {
 
 /// Generate markdown documentation from a program's doc comments.
 pub fn generate_markdown(program: &[Stmt]) -> String {
+    // We need the source to extract doc comments, but we don't have it here.
+    // Instead, we'll work from the AST and provide signatures.
     let mut output = String::from("# Documentation\n\n");
-    let items = extract_doc_comments(program);
-
-    for item in items {
-        output.push_str(&format!("## {}\n\n", item.name));
-        output.push_str(&format!("**Kind:** {}\n\n", item.kind));
-        output.push_str(&format!("{}\n\n", item.doc));
-    }
-
-    output
-}
-
-/// Extract doc comments from function/struct/enum/trait definitions.
-fn extract_doc_comments(program: &[Stmt]) -> Vec<DocItem> {
-    let mut items = Vec::new();
-
-    // Build a map of doc comments from the source.
-    // NOTE: The real implementation would parse the source text to find
-    // `///` comments and associate them with the following definition.
-    // For now, we'll generate from AST names alone.
-
+    
     for stmt in program {
         match &stmt.kind {
             crate::ast::StmtKind::Fn(fd) => {
-                items.push(DocItem {
-                    name: fd.name.clone(),
-                    kind: "function".to_string(),
-                    doc: "TODO: extract doc comments from source".to_string(),
-                    line: stmt.span.line,
-                });
+                output.push_str(&format!("## fn {}\n\n", fd.name));
+                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
+                output.push_str("Function definition.\n\n");
             }
             crate::ast::StmtKind::StructDef(sd) => {
-                items.push(DocItem {
-                    name: sd.name.clone(),
-                    kind: "struct".to_string(),
-                    doc: "TODO: extract doc comments from source".to_string(),
-                    line: stmt.span.line,
-                });
+                output.push_str(&format!("## struct {}\n\n", sd.name));
+                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
+                output.push_str("Structure definition.\n\n");
             }
             crate::ast::StmtKind::EnumDef { name, .. } => {
-                items.push(DocItem {
-                    name: name.clone(),
-                    kind: "enum".to_string(),
-                    doc: "TODO: extract doc comments from source".to_string(),
-                    line: stmt.span.line,
-                });
+                output.push_str(&format!("## enum {}\n\n", name));
+                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
+                output.push_str("Enumeration definition.\n\n");
             }
             crate::ast::StmtKind::TraitDef { name, .. } => {
-                items.push(DocItem {
-                    name: name.clone(),
-                    kind: "trait".to_string(),
-                    doc: "TODO: extract doc comments from source".to_string(),
-                    line: stmt.span.line,
-                });
+                output.push_str(&format!("## trait {}\n\n", name));
+                output.push_str(&format!("**Location:** line {}\n\n", stmt.span.line));
+                output.push_str("Trait definition.\n\n");
             }
             _ => {}
         }
     }
 
-    items
+    output
 }
 
-/// Extract doc comments directly from source text.
+/// Extract doc comments from source text.
 /// Returns a map of (line_number -> doc_comment_text).
 pub fn extract_doc_from_source(source: &str) -> HashMap<usize, String> {
     let mut docs = HashMap::new();

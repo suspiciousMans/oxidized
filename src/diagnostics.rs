@@ -1,10 +1,11 @@
 // oxidized/src/diagnostics.rs
 // Machine-readable JSON diagnostic output: file, line, col, end col, severity, message.
 
-use serde::{Deserialize, Serialize};
+use crate::json::JsonValue;
+use std::collections::BTreeMap;
 
 /// A single diagnostic (error, warning, or note).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Diagnostic {
     /// The file path (or empty string for stdin/unknown).
     pub file: String,
@@ -13,7 +14,6 @@ pub struct Diagnostic {
     /// 1-based column number.
     pub col: usize,
     /// End column (1-based); 0 if unknown.
-    #[serde(skip_serializing_if = "is_zero")]
     pub end_col: usize,
     /// "error", "warning", "note".
     pub severity: String,
@@ -21,12 +21,8 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
 /// A collection of diagnostics from a single check pass.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DiagnosticReport {
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -42,8 +38,25 @@ impl DiagnosticReport {
         self.diagnostics.push(diag);
     }
 
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
+    pub fn to_json(&self) -> Result<String, String> {
+        let mut diags_array = Vec::new();
+        for d in &self.diagnostics {
+            let mut diag_obj = BTreeMap::new();
+            diag_obj.insert("file".to_string(), JsonValue::String(d.file.clone()));
+            diag_obj.insert("line".to_string(), JsonValue::Number(d.line as f64));
+            diag_obj.insert("col".to_string(), JsonValue::Number(d.col as f64));
+            if d.end_col > 0 {
+                diag_obj.insert("end_col".to_string(), JsonValue::Number(d.end_col as f64));
+            }
+            diag_obj.insert("severity".to_string(), JsonValue::String(d.severity.clone()));
+            diag_obj.insert("message".to_string(), JsonValue::String(d.message.clone()));
+            diags_array.push(JsonValue::Object(diag_obj));
+        }
+
+        let mut report_obj = BTreeMap::new();
+        report_obj.insert("diagnostics".to_string(), JsonValue::Array(diags_array));
+        let report_val = JsonValue::Object(report_obj);
+        Ok(report_val.pretty_print(2))
     }
 }
 

@@ -8,6 +8,7 @@ pub mod ext_time;
 pub mod ext_crypto;
 pub mod fmt;
 pub mod jobobject;
+pub mod json;
 pub mod lexer;
 pub mod lsp;
 pub mod manifest;
@@ -20,3 +21,4 @@ pub mod stdlib_ext;
 pub mod traits;
 pub mod transpiler;
 pub mod typecheck;
+
