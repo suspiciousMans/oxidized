@@ -361,30 +361,41 @@ fn identity<T>(x: T) -> T {
     return x
 }
 
-struct Box<T> {
-    value: T
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+enum Tree<T> {
+    Leaf,
+    Node(T, Box<Tree<T>>),
 }
 
 fn main() {
     print(identity(5))       # 5
     print(identity("hi"))    # hi
-    let b = Box(value: 42)
-    print(b.value)           # 42
+    let p: Pair<Int, String> = Pair(first: 1, second: "hello")
+    print(p.first)           # 1
+    let t = Tree::Node(42, Box(Tree::Leaf()))
 }
 ```
 
-A type parameter (`<T, ...>` after a `fn`/`struct` name) is leniency purely
+A type parameter (`<T, ...>` after a `fn`/`struct`/`enum` name) is leniency purely
 at the checker level, not a real static Rust generic: `T` is just an
 ordinary type annotation that happens to name a type parameter instead of a
 primitive or a struct, and the transpiler already treats any such
 unrecognized name as fully dynamic — same as a struct type — so a generic
-function or struct compiles to exactly the same `DynamicValue`-based code
+function, struct, or enum compiles to exactly the same `DynamicValue`-based code
 it would without the `<T>`. What the checker *does* enforce is
-consistency: within one call or one struct construction, every argument
+consistency: within one call or one struct/enum construction, every field or argument
 position sharing the same type parameter must resolve to the same type
-(`pair_first<T>(a: T, b: T)` called as `pair_first(1, "two")` is a
+(`pair<A>(a: A, b: A)` called as `pair(1, "two")` is a
 checker error), but there's no unification across separate calls — this
 is deliberately lightweight, not a full generics/inference system.
+
+Generic type instantiation is specified with `Type<Arg1, Arg2, ...>` syntax
+in type annotations. For example, `Pair<Int, String>` is a pair of an
+integer and a string.
 
 ### Functions as values
 

@@ -257,14 +257,31 @@ impl<'a> Parser<'a> {
             return Ok(TypeAnn::Tuple(items));
         }
         let name = self.parse_qualified_name(what)?;
-        // `Box` is only ever a type constructor, never a type of its own —
-        // `<`/`>` can't start anything else in a type position, so one token
-        // of lookahead is unambiguous here.
-        if name == "Box" {
-            self.expect(Token::Lt)?;
+        // `Box` is special — it's a standalone generic type constructor that maps to `Boxed`
+        // instead of `Generic`
+        if name == "Box" && self.peek() == Some(&Token::Lt) {
+            self.bump();
             let inner = self.parse_type_ann("a type name inside `Box<...>`")?;
             self.expect(Token::Gt)?;
             return Ok(TypeAnn::Boxed(Box::new(inner)));
+        }
+        // Check for generic type parameters: `Name<Type1, Type2, ...>`
+        if self.peek() == Some(&Token::Lt) {
+            self.bump();
+            let mut args = Vec::new();
+            loop {
+                args.push(self.parse_type_ann("a type inside generic parameters")?);
+                if self.peek() == Some(&Token::Comma) {
+                    self.bump();
+                    if self.peek() == Some(&Token::Gt) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.expect(Token::Gt)?;
+            return Ok(TypeAnn::Generic { name, args });
         }
         Ok(TypeAnn::Name(name))
     }
@@ -662,6 +679,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => name.clone(),
             other => return Err(format!("expected enum name after `enum`, found {:?}{}", other, self.loc_at(err_idx))),
         };
+        let (type_params, bounds) = self.parse_optional_type_params()?;
         self.expect(Token::LBrace)?;
         let mut variants = Vec::new();
         let mut variant_fields: Vec<(String, Vec<String>)> = Vec::new();
@@ -709,11 +727,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RBrace)?;
-        Ok(StmtKind::EnumDef { name, variants, variant_fields })
+        Ok(StmtKind::EnumDef { name, type_params, bounds, variants, variant_fields })
     }
 
     fn parse_impl_block(&mut self) -> Result<StmtKind, String> {
         self.bump(); // consume `impl`
+        // Parse optional impl-level generics: `impl<T> Struct<T>`
+        let (impl_type_params, impl_bounds) = self.parse_optional_type_params()?;
         let first_name = self.parse_qualified_name("struct or trait name after `impl`")?;
         // One token of lookahead separates `impl Trait for Struct { ... }`
         // from a plain inherent `impl Struct { ... }`; `for` can't start
@@ -721,17 +741,21 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(&Token::For) {
             self.bump(); // consume `for`
             let struct_name = self.parse_qualified_name("struct name after `for`")?;
-            let generics = self.parse_optional_type_params()?;
+            let method_generics = self.parse_optional_type_params()?;
             let mut methods = self.parse_method_block()?;
-            merge_impl_generics(&mut methods, generics);
+            // Merge impl-level and method-level generics
+            merge_impl_generics(&mut methods, (impl_type_params, impl_bounds));
+            merge_impl_generics(&mut methods, method_generics);
             Ok(StmtKind::ImplTraitFor { trait_name: first_name, struct_name, methods })
         } else {
-            // `impl Wrapper<T> { ... }`: the impl's type parameters are in
+            // `impl Wrapper<T> { ... }` or `impl<T> Wrapper<T> { ... }`: the impl's type parameters are in
             // scope in every method, so they are folded into each method's
             // own `type_params`/`bounds` (no separate AST slot needed).
-            let generics = self.parse_optional_type_params()?;
+            let method_generics = self.parse_optional_type_params()?;
             let mut methods = self.parse_method_block()?;
-            merge_impl_generics(&mut methods, generics);
+            // Merge impl-level and method-level generics
+            merge_impl_generics(&mut methods, (impl_type_params, impl_bounds));
+            merge_impl_generics(&mut methods, method_generics);
             Ok(StmtKind::ImplBlock { struct_name: first_name, methods })
         }
     }

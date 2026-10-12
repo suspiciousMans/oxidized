@@ -47,7 +47,7 @@ pub fn resolve(program: &mut [Stmt]) -> Vec<String> {
 fn collect_decls(stmts: &[Stmt], env: &mut Env) {
     for s in stmts {
         match &s.kind {
-            StmtKind::EnumDef { name, variants, variant_fields } => {
+            StmtKind::EnumDef { name, variants, variant_fields, .. } => {
                 env.enums.insert(name.clone(), (variants.clone(), variant_fields.clone()));
             }
             StmtKind::StructDef(sd) => {

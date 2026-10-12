@@ -1534,6 +1534,16 @@ fn check_type_ann(
         TypeAnn::Tuple(items) => items
             .iter()
             .for_each(|t| check_type_ann(t, type_params, what, scope, errors, span)),
+        TypeAnn::Generic { name, args } => {
+            // Check the base name is known
+            if !type_name_is_known(name, scope) {
+                push_diag(errors, span, format!("{what} uses unknown type `{name}`"));
+            }
+            // Check each type argument
+            for arg in args {
+                check_type_ann(arg, type_params, what, scope, errors, span);
+            }
+        }
     }
 }
 
