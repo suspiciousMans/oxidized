@@ -258,12 +258,16 @@ impl<'a> Parser<'a> {
         }
         let name = self.parse_qualified_name(what)?;
         // `Box` is special — it's a standalone generic type constructor that maps to `Boxed`
-        // instead of `Generic`
-        if name == "Box" && self.peek() == Some(&Token::Lt) {
-            self.bump();
-            let inner = self.parse_type_ann("a type name inside `Box<...>`")?;
-            self.expect(Token::Gt)?;
-            return Ok(TypeAnn::Boxed(Box::new(inner)));
+        // instead of `Generic`, and it REQUIRES a type argument
+        if name == "Box" {
+            if self.peek() == Some(&Token::Lt) {
+                self.bump();
+                let inner = self.parse_type_ann("a type name inside `Box<...>`")?;
+                self.expect(Token::Gt)?;
+                return Ok(TypeAnn::Boxed(Box::new(inner)));
+            } else {
+                return Err(format!("Box type requires a type argument: Box<T>{}", self.loc()));
+            }
         }
         // Check for generic type parameters: `Name<Type1, Type2, ...>`
         if self.peek() == Some(&Token::Lt) {
