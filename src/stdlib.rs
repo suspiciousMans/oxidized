@@ -1883,4 +1883,162 @@ pub fn __ox_db_last_insert_id(db: DynamicValue) -> DynamicValue {
         Err(e) => __ox_result_err(format!("db_last_insert_id: {}", e)),
     }
 }
+
+// ---------------------------------------------------------- binary I/O
+// read_bytes(path) -> Result<List<Int>> reads a file and returns its bytes as a list of integers.
+pub fn __ox_read_bytes(path: DynamicValue) -> DynamicValue {
+    let p = __ox_str_arg(&path, "read_bytes");
+    match std::fs::read(&p) {
+        Ok(data) => {
+            let bytes: Vec<DynamicValue> = data.iter().map(|&b| DynamicValue::Int(b as i64)).collect();
+            __ox_result_ok(DynamicValue::List(bytes.into()))
+        }
+        Err(e) => __ox_result_err(format!("read_bytes: cannot read '{}': {}", p, e)),
+    }
+}
+
+// write_bytes(path, bytes) -> Result<None> atomically writes bytes to a file.
+pub fn __ox_write_bytes(path: DynamicValue, bytes: DynamicValue) -> DynamicValue {
+    let p = __ox_str_arg(&path, "write_bytes");
+    let byte_list = match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut out = Vec::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
+                    _ => return __ox_result_err("write_bytes: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            out
+        }
+        _ => return __ox_result_err("write_bytes: bytes must be a List".to_string()),
+    };
+    
+    match __ox_write_atomic(&p, &byte_list) {
+        Ok(()) => __ox_result_ok(DynamicValue::None),
+        Err(e) => __ox_result_err(format!("write_bytes: cannot write '{}': {}", p, e)),
+    }
+}
+
+// hex_encode(bytes) -> String encodes a list of bytes as a hex string.
+pub fn __ox_hex_encode(bytes: DynamicValue) -> DynamicValue {
+    match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut hex = String::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => {
+                        hex.push_str(&format!("{:02x}", n));
+                    }
+                    _ => return DynamicValue::Str("hex_encode: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            DynamicValue::Str(hex)
+        }
+        _ => DynamicValue::Str("hex_encode: input must be a List".to_string()),
+    }
+}
+
+// hex_decode(hex) -> Result<List<Int>> decodes a hex string to a list of bytes.
+pub fn __ox_hex_decode(hex: DynamicValue) -> DynamicValue {
+    let h = __ox_str_arg(&hex, "hex_decode");
+    if h.len() % 2 != 0 {
+        return __ox_result_err("hex_decode: input length must be even".to_string());
+    }
+    let mut bytes = Vec::new();
+    for i in (0..h.len()).step_by(2) {
+        let hex_pair = &h[i..i+2];
+        match u8::from_str_radix(hex_pair, 16) {
+            Ok(b) => bytes.push(DynamicValue::Int(b as i64)),
+            Err(_) => return __ox_result_err(format!("hex_decode: invalid hex at position {}", i)),
+        }
+    }
+    __ox_result_ok(DynamicValue::List(bytes.into()))
+}
+
+// base64_encode(bytes) -> String encodes a list of bytes as base64.
+pub fn __ox_base64_encode(bytes: DynamicValue) -> DynamicValue {
+    match bytes {
+        DynamicValue::List(items) => {
+            let vec_ref = &items.0;
+            let mut byte_vec = Vec::new();
+            for item in vec_ref.iter() {
+                match item {
+                    DynamicValue::Int(n) if (0..=255).contains(n) => byte_vec.push(*n as u8),
+                    _ => return DynamicValue::Str("base64_encode: list must contain integers in 0..=255".to_string()),
+                }
+            }
+            const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut result = String::new();
+            for chunk in byte_vec.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = chunk.get(1).copied().unwrap_or(0);
+                let b2 = chunk.get(2).copied().unwrap_or(0);
+                let c0 = (b0 >> 2) as usize;
+                let c1 = (((b0 & 0x03) << 4) | (b1 >> 4)) as usize;
+                let c2 = (((b1 & 0x0f) << 2) | (b2 >> 6)) as usize;
+                let c3 = (b2 & 0x3f) as usize;
+                result.push(ALPHABET[c0] as char);
+                result.push(ALPHABET[c1] as char);
+                result.push(if chunk.len() > 1 { ALPHABET[c2] as char } else { '=' });
+                result.push(if chunk.len() > 2 { ALPHABET[c3] as char } else { '=' });
+            }
+            DynamicValue::Str(result)
+        }
+        _ => DynamicValue::Str("base64_encode: input must be a List".to_string()),
+    }
+}
+
+// base64_decode(s) -> Result<List<Int>> decodes a base64 string to a list of bytes.
+pub fn __ox_base64_decode(s: DynamicValue) -> DynamicValue {
+    let s_str = __ox_str_arg(&s, "base64_decode");
+    if s_str.len() % 4 != 0 {
+        return __ox_result_err("base64_decode: input length must be multiple of 4".to_string());
+    }
+    let mut result = Vec::new();
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in s_str.as_bytes().chunks(4) {
+        let decode_char = |c: u8| -> Result<u8, &'static str> {
+            match c {
+                b'=' => Ok(0),
+                _ => {
+                    if let Some(pos) = alphabet.find(c as char) {
+                        Ok(pos as u8)
+                    } else {
+                        Err("invalid base64 character")
+                    }
+                }
+            }
+        };
+        let c0 = match decode_char(chunk[0]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c1 = match decode_char(chunk[1]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c2 = match decode_char(chunk[2]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let c3 = match decode_char(chunk[3]) {
+            Ok(v) => v,
+            Err(_) => return __ox_result_err("base64_decode: invalid character".to_string()),
+        };
+        let b0 = (c0 << 2) | (c1 >> 4);
+        result.push(DynamicValue::Int(b0 as i64));
+        if chunk[2] != b'=' {
+            let b1 = ((c1 & 0x0f) << 4) | (c2 >> 2);
+            result.push(DynamicValue::Int(b1 as i64));
+        }
+        if chunk[3] != b'=' {
+            let b2 = ((c2 & 0x03) << 6) | c3;
+            result.push(DynamicValue::Int(b2 as i64));
+        }
+    }
+    __ox_result_ok(DynamicValue::List(result.into()))
+}
 "##;
