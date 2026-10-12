@@ -12,6 +12,7 @@ pub fn runtime() -> String {
     s.push_str(crate::ext_sort::RUNTIME);
     s.push_str(crate::ext_time::RUNTIME);
     s.push_str(crate::ext_crypto::RUNTIME);
+    s.push_str(crate::ext_shared::RUNTIME);
     s.push('\n');
     s
 }

@@ -1291,17 +1291,20 @@ pub fn __ox_random_hex(n: DynamicValue) -> DynamicValue {
 }
 // ----------------------------------------------------------- http_serve_pool
 // http_serve_pool(port, workers, handler): like http_serve, but N worker
-// threads run the handler in parallel. Share-nothing: `handler` is a plain
-// `fn(DynamicValue) -> DynamicValue` pointer (the transpiler passes the bare
-// name of a top-level function; closures are rejected by the checker), so every
-// worker builds and drops its own Rc-based values and no DynamicValue ever
-// crosses a thread. Only Strings and Vecs travel between threads.
+// threads run the handler in parallel. `handler` is any function value (a
+// named fn or a closure); the same function is shared by every worker, so
+// values it captures are shared too (read-only captures are free; for
+// mutable state use shared_get/shared_set/shared_update or with_lock).
 type __OxPoolReply = (i64, Vec<(String, String)>, String);
 type __OxPoolJob = (String, String, Vec<(String, String)>, String, std::sync::mpsc::Sender<__OxPoolReply>);
 
-pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: fn(DynamicValue) -> DynamicValue) -> DynamicValue {
+pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: DynamicValue) -> DynamicValue {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
+    let handler = match handler {
+        DynamicValue::Function(f) => f,
+        other => return __ox_result_err(format!("http_serve_pool: the handler must be a function, got {:?}", other)),
+    };
     if cfg!(target_family = "wasm") {
         return __ox_result_err("http_serve_pool is not supported under wasm (no sockets)".to_string());
     }
@@ -1322,6 +1325,7 @@ pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: 
     let rx = Arc::new(Mutex::new(rx));
     for id in 0..n_workers {
         let rx = Arc::clone(&rx);
+        let handler = handler.clone();
         let spawned = std::thread::Builder::new().stack_size(1 << 30).spawn(move || {
             __ox_set_stack_base();
             loop {
@@ -1336,7 +1340,7 @@ pub fn __ox_http_serve_pool(port: DynamicValue, workers: DynamicValue, handler: 
                 };
                 let t0 = std::time::Instant::now();
                 let req = __ox_http_build_req(&method, &target, &headers, &body);
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(req)));
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.call(vec![req])));
                 let reply = match out {
                     Ok(v) => __ox_http_reply(v),
                     Err(_) => (500, Vec::new(), "internal server error".to_string()),

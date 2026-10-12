@@ -180,17 +180,36 @@ pub fn __ox_stack_check() {
     }
 }
 
+// Compile-time proof that values can cross threads: if a non-thread-safe field is
+// ever added to DynamicValue, every generated program stops compiling here.
+#[allow(dead_code)]
+const _: fn() = || { fn assert_send_sync<T: Send + Sync>() {} assert_send_sync::<DynamicValue>(); };
+
+// A shared, lockable cell for variables a closure captures and mutates. It keeps
+// the `borrow()` / `borrow_mut()` spelling the generated code already uses, but is
+// an `Arc<Mutex<T>>` so closures (and the values holding them) are Send + Sync.
+// A panic in one thread must not poison the cell for the others.
+pub struct OxCell<T>(std::sync::Arc<std::sync::Mutex<T>>);
+impl<T> Clone for OxCell<T> {
+    fn clone(&self) -> Self { OxCell(self.0.clone()) }
+}
+impl<T> OxCell<T> {
+    pub fn new(v: T) -> Self { OxCell(std::sync::Arc::new(std::sync::Mutex::new(v))) }
+    pub fn borrow(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
 // A first-class function value: Rc gives cheap Clone regardless of the
 // underlying closure's own Cloneness (dyn Fn can't derive it), and the
 // manual Debug/PartialEq/PartialOrd impls below let DynamicValue keep
 // deriving all three despite wrapping a trait object that implements none
 // of them itself.
 #[derive(Clone)]
-pub struct OxFn(std::rc::Rc<dyn Fn(Vec<DynamicValue>) -> DynamicValue>);
+pub struct OxFn(std::sync::Arc<dyn Fn(Vec<DynamicValue>) -> DynamicValue + Send + Sync>);
 
 impl OxFn {
-    pub fn new(f: impl Fn(Vec<DynamicValue>) -> DynamicValue + 'static) -> Self {
-        OxFn(std::rc::Rc::new(f))
+    pub fn new(f: impl Fn(Vec<DynamicValue>) -> DynamicValue + Send + Sync + 'static) -> Self {
+        OxFn(std::sync::Arc::new(f))
     }
     pub fn call(&self, args: Vec<DynamicValue>) -> DynamicValue {
         (self.0)(args)
@@ -219,10 +238,10 @@ impl PartialOrd for OxFn {
 // by-value use of a variable, argument or struct field does) is O(1), and the
 // first mutation of a shared list copies it. Derefs to `Vec<DynamicValue>`.
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
-pub struct OxList(std::rc::Rc<Vec<DynamicValue>>);
+pub struct OxList(std::sync::Arc<Vec<DynamicValue>>);
 impl OxList {
     pub fn into_vec(self) -> Vec<DynamicValue> {
-        match std::rc::Rc::try_unwrap(self.0) {
+        match std::sync::Arc::try_unwrap(self.0) {
             Ok(v) => v,
             Err(shared) => (*shared).clone(),
         }
@@ -230,12 +249,12 @@ impl OxList {
 }
 impl std::iter::FromIterator<DynamicValue> for OxList {
     fn from_iter<I: IntoIterator<Item = DynamicValue>>(iter: I) -> Self {
-        OxList(std::rc::Rc::new(iter.into_iter().collect()))
+        OxList(std::sync::Arc::new(iter.into_iter().collect()))
     }
 }
 impl From<Vec<DynamicValue>> for OxList {
     fn from(v: Vec<DynamicValue>) -> Self {
-        OxList(std::rc::Rc::new(v))
+        OxList(std::sync::Arc::new(v))
     }
 }
 impl std::ops::Deref for OxList {
@@ -246,7 +265,7 @@ impl std::ops::Deref for OxList {
 }
 impl std::ops::DerefMut for OxList {
     fn deref_mut(&mut self) -> &mut Vec<DynamicValue> {
-        std::rc::Rc::make_mut(&mut self.0)
+        std::sync::Arc::make_mut(&mut self.0)
     }
 }
 
@@ -257,7 +276,7 @@ impl std::ops::DerefMut for OxList {
 // an open-addressing index (linear probing, 0 = empty, n = entry n-1) keyed
 // by a hash of the *canonical* key form, see `__ox_hash_into`/`__ox_key_eq`.
 #[derive(Clone, Debug)]
-pub struct OxMap(std::rc::Rc<OxMapData>);
+pub struct OxMap(std::sync::Arc<OxMapData>);
 #[derive(Clone, Debug, Default)]
 pub struct OxMapData {
     entries: Vec<Option<(u64, DynamicValue, DynamicValue)>>,
@@ -391,7 +410,7 @@ impl OxMapData {
 }
 impl OxMap {
     pub fn new() -> OxMap {
-        OxMap(std::rc::Rc::new(OxMapData::default()))
+        OxMap(std::sync::Arc::new(OxMapData::default()))
     }
     pub fn len(&self) -> usize {
         self.0.live
@@ -409,7 +428,7 @@ impl OxMap {
     /// The value slot for `key`, inserting `None` first when it is missing.
     pub fn entry_mut(&mut self, key: DynamicValue) -> &mut DynamicValue {
         let h = __ox_hash_key(&key);
-        let data = std::rc::Rc::make_mut(&mut self.0);
+        let data = std::sync::Arc::make_mut(&mut self.0);
         let idx = match data.find(h, &key) {
             Some(i) => i,
             None => data.push_new(h, key, DynamicValue::None),
@@ -421,7 +440,7 @@ impl OxMap {
         if self.0.find(h, key).is_none() {
             return;
         }
-        let data = std::rc::Rc::make_mut(&mut self.0);
+        let data = std::sync::Arc::make_mut(&mut self.0);
         if let Some(i) = data.find(h, key) {
             data.entries[i] = None;
             data.live -= 1;
@@ -435,7 +454,7 @@ impl OxMap {
         self.0.entries.iter().filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v)))
     }
     pub fn into_pairs(self) -> Vec<(DynamicValue, DynamicValue)> {
-        let data = match std::rc::Rc::try_unwrap(self.0) {
+        let data = match std::sync::Arc::try_unwrap(self.0) {
             Ok(d) => d,
             Err(shared) => (*shared).clone(),
         };
@@ -3492,7 +3511,7 @@ pub(crate) const STDLIB_BUILTINS: &[(&str, usize)] = &[
     ("route_match", 2), ("query_parse", 1),
     ("cookie_parse", 1), ("sort_by_key", 2), ("time_parts", 1), ("time_format", 2), ("time_parse_iso", 1), ("sha256", 1), ("hmac_sha256", 2), ("const_time_eq", 2), ("random_hex", 1),
     ("pbkdf2_sha256", 4), ("random_bytes_hex", 1), ("password_hash", 1), ("password_verify", 2),
-    ("http_serve_pool", 3), ("with_lock", 2),
+    ("http_serve_pool", 3), ("with_lock", 2), ("shared_get", 1), ("shared_set", 2), ("shared_update", 2),
     ("assert_eq", 2), ("assert_ne", 2),
     ("db_open", 1), ("db_close", 1), ("db_exec", 3), ("db_query", 3), ("db_last_insert_id", 1),
 ];
@@ -3802,25 +3821,6 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     "\"assert\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
-            } else if callee_str == "http_serve_pool"
-                && !ctx.funcs.contains_key("http_serve_pool")
-                && args.len() == 3
-                && matches!(&args[2], Expr::Ident(n) if ctx.funcs.contains_key(n))
-            {
-                // The handler is passed as a bare `fn` pointer (not the Rc closure wrapper a
-                // function value normally becomes) so each worker thread can call it with
-                // values it creates itself. The typechecker guarantees the shape.
-                let fname = match &args[2] {
-                    Expr::Ident(n) => n.clone(),
-                    _ => unreachable!(),
-                };
-                let a0 = emit_arg(&args[0], ctx, Some("DynamicValue".into()));
-                let a1 = emit_arg(&args[1], ctx, Some("DynamicValue".into()));
-                let ident = user_fn_ident(&fname, ctx);
-                let call = format!(
-                    "__ox_http_serve_pool({a0}, {a1}, (|a: DynamicValue| {ident}(a)) as fn(DynamicValue) -> DynamicValue)"
-                );
-                convert_call_result(&call, "DynamicValue", expected.as_deref())
             } else if is_cli_builtin(&callee_str) && !ctx.funcs.contains_key(&callee_str) && !callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
                 // `args`, `read_line`, `int`, `float`, `str`, `bool`: a user
                 // function (or local variable) of the same name wins. Argument
@@ -4064,7 +4064,7 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     for name in &free {
         if newly_mutated.contains(name) && !ctx.mutable_captures.contains(name) {
             prelude.push_str(&format!(
-                "let {name} = std::rc::Rc::new(std::cell::RefCell::new({name}.clone()));\n    "
+                "let {name} = OxCell::new({name}.clone());\n    "
             ));
         } else {
             prelude.push_str(&format!("let mut {name} = {name}.clone();\n    "));

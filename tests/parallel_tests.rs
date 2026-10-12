@@ -146,15 +146,19 @@ fn bad_worker_counts_and_ports_are_errs() {
 }
 
 #[test]
-fn closures_and_wrong_shapes_are_rejected_at_check_time() {
-    for bad in [
+fn wrong_arity_handler_is_rejected_and_closures_are_accepted() {
+    let two = "fn two(a, b) {\n    return \"x\"\n}\nfn main() {\n    unwrap(http_serve_pool(0, 2, two))\n}\n";
+    let (ok, _, err) = oxidized("check", two);
+    assert!(!ok, "a two-parameter handler should be rejected");
+    assert!(err.contains("http_serve_pool") && err.contains("exactly one parameter"), "{err}");
+    // Closures used to be rejected (each worker needed its own copy); values are
+    // thread-safe now, so a closure is a legal handler.
+    for good in [
         "fn main() {\n    unwrap(http_serve_pool(0, 2, fn(r) { return \"x\" }))\n}\n",
         "fn main() {\n    let h = fn(r) { return \"x\" }\n    unwrap(http_serve_pool(0, 2, h))\n}\n",
-        "fn two(a, b) {\n    return \"x\"\n}\nfn main() {\n    unwrap(http_serve_pool(0, 2, two))\n}\n",
     ] {
-        let (ok, _, err) = oxidized("check", bad);
-        assert!(!ok, "should be rejected: {bad}");
-        assert!(err.contains("http_serve_pool") && err.contains("top-level fn"), "{err}");
+        let (ok, _, err) = oxidized("check", good);
+        assert!(ok, "closure handler should be accepted: {good}\n{err}");
     }
 }
 

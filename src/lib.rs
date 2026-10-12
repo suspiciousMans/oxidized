@@ -3,6 +3,7 @@ pub mod ast;
 pub mod consteval;
 pub mod diagnostics;
 pub mod docgen;
+pub mod ext_shared;
 pub mod ext_sort;
 pub mod ext_time;
 pub mod ext_crypto;

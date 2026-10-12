@@ -1053,7 +1053,7 @@ const BUILTIN_FNS: &[&str] = &[
     "http_get", "http_serve", "route_match", "query_parse",
     "cookie_parse", "sha256", "hmac_sha256", "const_time_eq", "random_hex",
     "pbkdf2_sha256", "random_bytes_hex", "password_hash", "password_verify",
-    "http_serve_pool", "with_lock",
+    "http_serve_pool", "with_lock", "shared_get", "shared_set", "shared_update",
     "assert_eq", "assert_ne",
     "db_open", "db_close", "db_exec", "db_query", "db_last_insert_id",
     "time_parts", "time_format", "time_parse_iso",
@@ -1982,11 +1982,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         ));
                     }
                     if name == "http_serve_pool" && args.len() == 3 {
-                        let ok = matches!(&args[2], Expr::Ident(n)
-                            if scope.funcs.get(n).is_some_and(|(ps, _)| ps.len() == 1));
-                        if !ok {
-                            push_diag(errors, span,
-                                "http_serve_pool: the handler must be the name of a top-level fn with exactly one parameter (closures are not allowed: each worker thread needs its own copy of the handler)".to_string());
+                        if let Expr::Ident(n) = &args[2] {
+                            if scope.funcs.get(n).is_some_and(|(ps, _)| ps.len() != 1) {
+                                push_diag(errors, span,
+                                    "http_serve_pool: the handler must take exactly one parameter (the request)".to_string());
+                            }
                         }
                     }
                     return;
