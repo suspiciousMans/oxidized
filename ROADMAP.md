@@ -472,9 +472,11 @@ Every item below was verified by running the real binary, not from agent reports
 | Cross-platform crypto | DONE on Windows | pure-Rust PBKDF2 fallback checked against Python hashlib; Unix paths (`/dev/urandom`, process-group kill) COMPILE-CHECKED ONLY, never run (no Linux here) |
 | Cross-platform SQLite loader | NOT DONE | still LoadLibrary-only in stdlib.rs |
 | `oxidized check --json`, `lsp`, `repl`, `doc`, `init` + `ox.toml` packages | DONE | tests/tooling_real_tests.rs (real LSP session), manifest verified by hand; no hover/completion yet |
-| Generics checking, typed Result/Option, inference | NOT DONE | see below |
+| Generics checking, typed Result/Option, inference | DONE (v1) | src/types.rs, tests/types_tests.rs (25). See limits below |
 | Rc to Arc (shared-memory concurrency) | NOT STARTED | blocked on the type work |
 
-### Why the type system item is not done
+### Type system (v1) - what it does and does not do
 
-typecheck.rs works on coarse categories (`Ty`), and `TypeAnn` has only `Name`, `Tuple`, `Boxed`. Parsing `Pair<Int, String>` is easy; CHECKING it needs a real structural `Type` (with type variables, substitution and unification) that replaces the category enum. That is a rewrite of the checker core, not a feature. Two delegated attempts produced parsing only. Do it as one design-first, single-owner project: define `Type`, port the existing 226 checker tests onto it, then add generics, then `Result<T, E>`, then inference.
+src/types.rs is a second pass that runs after the category checker accepts a program. It tracks structural types (generic structs/enums/methods/functions with substitution, typed Result/Option incl. `?`, builtin signatures for parse_int/parse_float/unwrap/unwrap_or, inference through let, list literals, match bindings). Anything it cannot prove becomes Any, so it never rejects dynamic code. Verified: 125 existing .ox programs still check clean.
+
+Known limits: unannotated function return types are not inferred (calls to them yield Any); no inference across function boundaries; trait-bounded type parameters are not unified; closures/lambdas are walked but typed Any; errors point at the enclosing statement, not the sub-expression; only a handful of builtins have signatures.
