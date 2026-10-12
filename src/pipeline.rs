@@ -54,7 +54,10 @@ fn check_program(program: &mut [Stmt]) -> Result<(), String> {
     if !pattern_errors.is_empty() {
         return Err(pattern_errors.iter().map(|e| format!("type error: {e}")).collect::<Vec<_>>().join("\n"));
     }
-    let errors = typecheck::check(program);
+    let mut errors = typecheck::check(program);
+    if errors.is_empty() {
+        errors = crate::types::check(program);
+    }
     if !errors.is_empty() {
         return Err(errors
             .iter()
