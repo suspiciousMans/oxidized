@@ -332,22 +332,42 @@ fn run_with_dll(src: &str, dll: &str) -> (bool, String, String) {
 }
 
 #[test]
-fn missing_library_gives_err_false_and_working_random_hex() {
-    let src = "fn main() {\n    print(is_err(pbkdf2_sha256(\"p\", \"s\", 1, 32)))\n    print(is_err(random_bytes_hex(8)))\n    print(password_verify(\"p\", \"pbkdf2-sha256$1000$aabb$ccdd\"))\n    print(len(random_hex(16)))\n}\n";
+fn missing_library_falls_back_to_correct_pure_pbkdf2_and_working_random() {
+    // Vectors computed with Python hashlib.pbkdf2_hmac('sha256', ...).
+    let src = "fn main() {
+    print(unwrap(pbkdf2_sha256(\"password\", \"salt\", 1, 32)))
+    print(unwrap(pbkdf2_sha256(\"password\", \"salt\", 4096, 32)))
+    print(unwrap(pbkdf2_sha256(\"passwordPASSWORDpassword\", \"saltSALTsaltSALTsaltSALTsaltSALTsalt\", 4096, 40)))
+    print(len(unwrap(random_bytes_hex(8))))
+    print(password_verify(\"p\", \"pbkdf2-sha256$1000$aabb$ccdd\"))
+}
+";
     let (ok, stdout, stderr) = run_with_dll(src, "C:/definitely/not/here/bcrypt.dll");
     assert!(ok, "stderr: {stderr}");
-    assert_eq!(stdout, "true\ntrue\nfalse\n32");
+    assert_eq!(
+        stdout,
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
+348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9
+16
+false"
+    );
 }
 
 #[test]
-fn password_hash_without_the_library_fails_loudly_never_returns_a_fake_hash() {
-    let (ok, stdout, stderr) = run_with_dll(
-        "fn main() {\n    print(password_hash(\"hunter2hunter2\"))\n}\n",
-        "C:/definitely/not/here/bcrypt.dll",
-    );
-    assert!(!ok, "must fail, but printed: {stdout}");
-    assert!(!stdout.contains("pbkdf2-sha256$"), "a bogus hash was returned: {stdout}");
-    assert!(stderr.contains("password_hash"), "the error should name password_hash: {stderr}");
+fn password_hash_works_without_the_library_and_verifies() {
+    let src = "fn main() {
+    let h = password_hash(\"hunter2hunter2\")
+    print(h)
+    print(password_verify(\"hunter2hunter2\", h))
+    print(password_verify(\"wrong\", h))
+}
+";
+    let (ok, stdout, stderr) = run_with_dll(src, "C:/definitely/not/here/bcrypt.dll");
+    assert!(ok, "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines[0].starts_with("pbkdf2-sha256$"), "{stdout}");
+    assert_eq!(&lines[1..], ["true", "false"]);
 }
 
 #[test]

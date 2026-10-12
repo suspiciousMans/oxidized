@@ -139,7 +139,7 @@ pub mod imp {
     const SIGKILL: i32 = 9;
 
     // Declare kill syscall without libc dependency
-    extern "C" {
+    unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
