@@ -456,3 +456,25 @@ Each Opus item is independent; pick based on what matters most (recursive struct
 - `oxidized-language` skill — syntax reference and patterns
 - `oxidized` skill — CLI usage
 - `oxidized-debug` skill — error diagnosis
+
+---
+
+## Phase 4: Toward a full language (October 2026, round 3)
+
+Every item below was verified by running the real binary, not from agent reports.
+
+| Item | Status | Notes |
+|------|--------|-------|
+| Native mocking (`mock fn` under `oxidized test`) | DONE | tests/mock_tests.rs (22). Known gaps: signature mismatch surfaces at rustc time, `__oxmock_` prefix can collide (docs/MOCK_AND_BINARY_FRAGILITY.md) |
+| HTTP keep-alive | DONE | tests/keepalive_tests.rs; test hangs on the old server |
+| Binary I/O (`read_bytes`, `write_bytes`, hex/base64) | DONE | tests/binary_io_tests.rs (26) |
+| TLS | NOT BUILT | no crates policy; reverse proxy per docs/TLS.md |
+| Cross-platform crypto | DONE on Windows | pure-Rust PBKDF2 fallback checked against Python hashlib; Unix paths (`/dev/urandom`, process-group kill) COMPILE-CHECKED ONLY, never run (no Linux here) |
+| Cross-platform SQLite loader | NOT DONE | still LoadLibrary-only in stdlib.rs |
+| `oxidized check --json`, `lsp`, `repl`, `doc`, `init` + `ox.toml` packages | DONE | tests/tooling_real_tests.rs (real LSP session), manifest verified by hand; no hover/completion yet |
+| Generics checking, typed Result/Option, inference | NOT DONE | see below |
+| Rc to Arc (shared-memory concurrency) | NOT STARTED | blocked on the type work |
+
+### Why the type system item is not done
+
+typecheck.rs works on coarse categories (`Ty`), and `TypeAnn` has only `Name`, `Tuple`, `Boxed`. Parsing `Pair<Int, String>` is easy; CHECKING it needs a real structural `Type` (with type variables, substitution and unification) that replaces the category enum. That is a rewrite of the checker core, not a feature. Two delegated attempts produced parsing only. Do it as one design-first, single-owner project: define `Type`, port the existing 226 checker tests onto it, then add generics, then `Result<T, E>`, then inference.
