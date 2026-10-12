@@ -2836,7 +2836,7 @@ mod tests {
     #[test]
     fn parse_bare_box_is_rejected() {
         let err = parse("struct Node { next: Box }").unwrap_err();
-        assert!(err.contains("expected Lt"), "error was: {err}");
+        assert!(err.contains("Box type requires a type argument"), "error was: {err}");
     }
 
 }
