@@ -19,6 +19,10 @@ fn main() {
         "check" => cmd_check(&args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
         "test" => cmd_test(&args[2..]),
+        "lsp" => cmd_lsp(),
+        "repl" => cmd_repl(),
+        "doc" => cmd_doc(&args[2..]),
+        "init" => cmd_init(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
         _ => cmd_build(&args[1..]),
     }
@@ -29,7 +33,7 @@ fn print_usage() {
     eprintln!("  oxidized <file.ox> [-o <output.rs>]        (implicit `build`)");
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
     eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
-    eprintln!("  oxidized check <file.ox>                    typecheck only");
+    eprintln!("  oxidized check <file.ox> [--json]           typecheck only (--json for JSON diagnostics)");
     eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
     eprintln!("  oxidized test <file.ox|dir>... [--filter s] [--nocapture]  run every `fn test_*()`");
     eprintln!();
@@ -190,21 +194,49 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_check(args: &[String]) {
-    if args.is_empty() {
+    let json = args.iter().any(|a| a == "--json");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    
+    if files.is_empty() {
         print_usage();
         process::exit(1);
     }
-    let input = &args[0];
-    let stdin_source = (input == "-").then(|| read_source(input));
+    let input = files[0];
+    let stdin_source = (input.as_str() == "-").then(|| read_source(input));
     let result = match &stdin_source {
         Some(src) => pipeline::check_only(src),
         None => pipeline::check_file(std::path::Path::new(input)),
     };
-    match result {
-        Ok(()) => println!(" oxidized: no errors"),
-        Err(e) => {
-            report_error(&e, input, stdin_source.as_deref());
+    
+    if json {
+        // Output JSON diagnostics.
+        let report = match result {
+            Ok(()) => oxidized::diagnostics::DiagnosticReport::new(),
+            Err(e) => oxidized::diagnostics::diagnostics_from_error(&e, input),
+        };
+        match report.to_json() {
+            Ok(json_str) => {
+                io::stdout()
+                    .write_all(json_str.as_bytes())
+                    .expect("writing JSON to stdout");
+                io::stdout().write_all(b"\n").ok();
+            }
+            Err(e) => {
+                eprintln!(" oxidized: JSON serialization failed: {}", e);
+                process::exit(1);
+            }
+        }
+        // Exit with 0 for empty diagnostics, 1 if there were errors.
+        if !report.diagnostics.is_empty() {
             process::exit(1);
+        }
+    } else {
+        match result {
+            Ok(()) => println!(" oxidized: no errors"),
+            Err(e) => {
+                report_error(&e, input, stdin_source.as_deref());
+                process::exit(1);
+            }
         }
     }
 }
@@ -342,4 +374,96 @@ fn cmd_test(args: &[String]) {
     if failed > 0 {
         process::exit(1);
     }
+}
+
+/// `oxidized lsp`: start the Language Server Protocol server.
+fn cmd_lsp() {
+    let mut server = oxidized::lsp::LanguageServer::new();
+    if let Err(e) = server.run() {
+        eprintln!(" oxidized LSP: {}", e);
+        process::exit(1);
+    }
+}
+
+/// `oxidized repl`: start the read-eval-print loop.
+fn cmd_repl() {
+    let mut repl = oxidized::repl::Repl::new();
+    if let Err(e) = repl.run() {
+        eprintln!(" oxidized REPL: {}", e);
+        process::exit(1);
+    }
+}
+
+/// `oxidized doc <file.ox>`: extract and render `///` doc comments as markdown.
+fn cmd_doc(args: &[String]) {
+    if args.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let input = &args[0];
+    let source = read_source(input);
+
+    // Try to parse and extract documentation.
+    match oxidized::pipeline::parse_and_check_for_lsp(&source) {
+        Ok(program) => {
+            let markdown = oxidized::docgen::generate_markdown(&program);
+            io::stdout()
+                .write_all(markdown.as_bytes())
+                .expect("writing markdown to stdout");
+        }
+        Err(e) => {
+            report_error(&e, input, Some(&source));
+            process::exit(1);
+        }
+    }
+}
+
+/// `oxidized init [--name <pkg>]`: scaffold a new project with ox.toml and src/ directory.
+fn cmd_init(args: &[String]) {
+    let mut pkg_name = String::from("myproject");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                if let Some(name) = args.get(i) {
+                    pkg_name = name.clone();
+                } else {
+                    eprintln!(" oxidized: --name requires a value");
+                    process::exit(1);
+                }
+            }
+            _ => {
+                eprintln!(" oxidized: unknown argument: {}", args[i]);
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    // Create src/ directory.
+    if let Err(e) = fs::create_dir("src") {
+        eprintln!(" oxidized: cannot create src/: {}", e);
+        process::exit(1);
+    }
+
+    // Create src/lib.ox (empty library file).
+    let lib_ox = "// Library for ".to_string() + &pkg_name + "\n";
+    if let Err(e) = fs::write("src/lib.ox", &lib_ox) {
+        eprintln!(" oxidized: cannot create src/lib.ox: {}", e);
+        process::exit(1);
+    }
+
+    // Create ox.toml.
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+        pkg_name
+    );
+    if let Err(e) = fs::write("ox.toml", &manifest) {
+        eprintln!(" oxidized: cannot create ox.toml: {}", e);
+        process::exit(1);
+    }
+
+    println!(" oxidized: created package '{}' with ox.toml and src/lib.ox", pkg_name);
 }

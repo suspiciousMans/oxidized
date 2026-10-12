@@ -6,6 +6,7 @@
 use crate::ast::{Expr, FunctionDef, Stmt, StmtKind, TypeAnn};
 use crate::jobobject::JobObject;
 use crate::lexer::tokenize_with_spans;
+use crate::manifest::Manifest;
 use crate::parser::Parser;
 use crate::transpiler::transpile;
 use crate::typecheck;
@@ -158,6 +159,43 @@ thread_local! {
     static IMPORT_STACK: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
 }
 
+/// Resolve a package import path: "pkg:name/file.ox" -> actual file path.
+/// Looks for ox.toml in parent directories and uses the manifest to locate the dependency.
+fn resolve_package_import(import_path: &str, from_dir: &Path) -> Result<PathBuf, String> {
+    if !import_path.starts_with("pkg:") {
+        return Ok(from_dir.join(import_path));
+    }
+
+    let pkg_spec = &import_path[4..]; // Remove "pkg:" prefix
+    let parts: Vec<&str> = pkg_spec.split('/').collect();
+    if parts.len() < 2 {
+        return Err(format!("invalid package import: {}", import_path));
+    }
+
+    let pkg_name = parts[0];
+    let file_path = parts[1..].join("/");
+
+    // Look for ox.toml in the current directory and parent directories.
+    let mut current_dir = from_dir.to_path_buf();
+    loop {
+        if let Ok(manifest) = Manifest::load(&current_dir) {
+            if let Some(dep) = manifest.dependencies.get(pkg_name) {
+                let target = dep.path.join(&file_path);
+                return Ok(target);
+            }
+        }
+
+        if !current_dir.pop() {
+            break;
+        }
+    }
+
+    Err(format!(
+        "package '{}' not found in dependencies (looked in ox.toml)",
+        pkg_name
+    ))
+}
+
 struct ImportStackGuard;
 
 impl Drop for ImportStackGuard {
@@ -190,7 +228,7 @@ fn parse_file_with_imports(
     let mut resolved = Vec::new();
     for stmt in program {
         if let StmtKind::Import { path: import_path, alias } = &stmt.kind {
-            let target = dir.join(import_path);
+            let target = resolve_package_import(import_path, &dir)?;
             let canonical = target.canonicalize().map_err(|e| {
                 format!(
                     "cannot resolve import {:?} (line {}) from {}: {e}",
@@ -1031,6 +1069,14 @@ pub fn run_tests_file(path: &Path, filter: Option<&str>) -> Result<Vec<TestOutco
         None => "killed by a signal".to_string(),
     };
     Ok(parse_test_stdout(&String::from_utf8_lossy(&out.stdout), &tests, filter, &note))
+}
+
+/// Parse and check a source without file imports (used by LSP).
+/// Returns the parsed AST if successful, or an error string.
+pub fn parse_and_check_for_lsp(source: &str) -> Result<Vec<crate::ast::Stmt>, String> {
+    let mut program = parse_source(source)?;
+    check_program(&mut program)?;
+    Ok(program)
 }
 
 #[cfg(test)]
