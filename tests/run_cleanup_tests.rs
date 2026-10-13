@@ -37,6 +37,7 @@ fn http_get(port: u16, path: &str) -> String {
 }
 
 #[test]
+#[cfg(windows)] // needs the Windows-only sqlite DLL loader / taskkill
 fn killing_the_wrapper_also_stops_the_server_it_started() {
     let port = free_port();
     let src = format!(

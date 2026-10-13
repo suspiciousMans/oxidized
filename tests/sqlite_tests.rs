@@ -245,6 +245,7 @@ fn separate_in_memory_databases_are_isolated() {
 }
 
 #[test]
+#[cfg(windows)] // needs the Windows-only sqlite DLL loader / taskkill
 fn a_missing_library_is_a_clean_err_that_says_how_to_fix_it() {
     // Does not need SQLite installed: the override points at a file that does not exist.
     let (success, out, err) = run_with(

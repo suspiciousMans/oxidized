@@ -3880,8 +3880,9 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     None | Some("DynamicValue") => call,
                     Some(et) => unwrap_from_dynamic(&call, et),
                 }
-            } else if matches!(callee.as_ref(), Expr::Lambda { .. }) {
-                // `(fn(x) { ... })(5)` — call a lambda literal directly.
+            } else if matches!(callee.as_ref(), Expr::Lambda { .. } | Expr::Index { .. }) {
+                // `(fn(x) { ... })(5)` — call a lambda literal directly; `ops[i](x)` —
+                // call a function value read out of a list or map.
                 let args_str: Vec<String> = args
                     .iter()
                     .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
