@@ -480,3 +480,9 @@ Every item below was verified by running the real binary, not from agent reports
 src/types.rs is a second pass that runs after the category checker accepts a program. It tracks structural types (generic structs/enums/methods/functions with substitution, typed Result/Option incl. `?`, builtin signatures for parse_int/parse_float/unwrap/unwrap_or, inference through let, list literals, match bindings). Anything it cannot prove becomes Any, so it never rejects dynamic code. Verified: 125 existing .ox programs still check clean.
 
 Known limits: unannotated function return types are not inferred (calls to them yield Any); no inference across function boundaries; trait-bounded type parameters are not unified; closures/lambdas are walked but typed Any; errors point at the enclosing statement, not the sub-expression; only a handful of builtins have signatures.
+
+### Bug hunt (October 2026)
+
+Found by probing the real binary, each with a regression test in tests/bughunt_tests.rs: native stack overflow on deep nesting (now: 1 GiB compiler thread, clean error past 5000 nesting levels); exponential type-pass time on nested calls; quadratic lexer (fmt of 56k lines 14s -> 0.1s); quadratic typecheck scope cloning (check of 56k lines 90s -> 0.27s, 224k lines under 1s); local variables now shadow same-named functions; unwrap/unwrap_or/unwrap_or_else accept Option; is_some/is_none; `Option::None()` parses. `OXIDIZED_TIMING=1` prints per-phase check timings.
+
+Known limit: a single expression with many thousands of terms (a + b + c + ...) is still quadratic in the category checker (`category_of` recomputes subtrees): 1,000 terms 0.07s, 8,000 terms 3s. Irrelevant for human-written code.
