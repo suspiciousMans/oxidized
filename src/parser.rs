@@ -31,11 +31,18 @@ pub struct Parser<'a> {
     /// Where `?` is being parsed: 0 = top level, 1 = a function body,
     /// 2 = a closure body — see `try_postfix`.
     fn_ctx: u8,
+    /// Current expression/statement nesting, bounded by `MAX_NESTING` so absurdly
+    /// nested source is a readable error and never a native stack overflow.
+    depth: usize,
 }
+
+/// Deepest nesting of expressions/blocks the parser accepts. Far beyond any
+/// human-written program, and safe on the compiler thread's 1 GiB stack.
+const MAX_NESTING: usize = 5000;
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: None, pending: Vec::new(), tuple_temps: 0, fn_ctx: 0 };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: None, pending: Vec::new(), tuple_temps: 0, fn_ctx: 0, depth: 0 };
         p.advance();
         p
     }
@@ -43,7 +50,7 @@ impl<'a> Parser<'a> {
     /// Like `new`, but threads per-token source locations (from
     /// `lexer::tokenize_with_spans`) into parse-error messages.
     pub fn new_with_positions(tokens: &'a [Token], positions: &'a [(usize, usize)]) -> Self {
-        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions), pending: Vec::new(), tuple_temps: 0, fn_ctx: 0 };
+        let mut p = Parser { tokens, pos: 0, current: None, positions: Some(positions), pending: Vec::new(), tuple_temps: 0, fn_ctx: 0, depth: 0 };
         p.advance();
         p
     }
@@ -291,6 +298,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            self.depth -= 1;
+            return Err(format!("blocks are nested too deeply (more than {MAX_NESTING} levels){}", self.loc()));
+        }
+        let r = self.parse_stmt_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         // Semicolons are optional statement separators — skip them before
         // recording the statement's start span.
         while self.peek() == Some(&Token::Semicolon) {
@@ -950,7 +968,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            self.depth -= 1;
+            return Err(format!("expression is nested too deeply (more than {MAX_NESTING} levels){}", self.loc()));
+        }
+        let r = self.parse_or();
+        self.depth -= 1;
+        r
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -1340,6 +1365,7 @@ impl<'a> Parser<'a> {
                     let err_idx = self.pos.saturating_sub(1);
                     variant = match self.bump() {
                         Token::Ident(v) => v.clone(),
+                        Token::None => "None".to_string(),
                         other => return Err(format!("expected variant name after `::` in pattern, found {:?}{}", other, self.loc_at(err_idx))),
                     };
                     enum_name = Some(name.clone());
@@ -1715,6 +1741,8 @@ impl<'a> Parser<'a> {
                     let err_idx = self.pos.saturating_sub(1);
                     let member = match self.bump() {
                         Token::Ident(v) => v.clone(),
+                        // `Option::None()`: `None` is a keyword token but is also a variant name.
+                        Token::None => "None".to_string(),
                         other => return Err(format!("expected a name after `::`, found {:?}{}", other, self.loc_at(err_idx))),
                     };
                     if self.peek() != Some(&Token::LParen) {

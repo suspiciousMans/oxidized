@@ -100,9 +100,23 @@ pub fn tokenize_with_spans(source: &str) -> Result<Vec<(Token, usize, usize)>, S
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut pos = 0;
+    // (line, col) of `cursor`, advanced incrementally so the whole pass is linear
+    // (rescanning from the start for every token made lexing quadratic).
+    let mut cursor = 0usize;
+    let (mut cur_line, mut cur_col) = (1usize, 1usize);
     loop {
         skip_whitespace_and_comments(&chars, &mut pos)?;
-        let (line, col) = line_col_at(&chars, pos);
+        while cursor < pos.min(chars.len()) {
+            if chars[cursor] == '\n' {
+                cur_line += 1;
+                cur_col = 1;
+            } else {
+                cur_col += 1;
+            }
+            cursor += 1;
+        }
+        let (line, col) = (cur_line, cur_col);
+        debug_assert_eq!((line, col), line_col_at(&chars, pos));
         if pos >= chars.len() {
             tokens.push((Token::Eof, line, col));
             return Ok(tokens);

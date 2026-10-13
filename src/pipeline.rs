@@ -48,15 +48,24 @@ fn check_program(program: &mut [Stmt]) -> Result<(), String> {
     // Trait default methods are copied into the impls that inherit them
     // here — after imports are spliced in, so a trait and its impls may live
     // in different files — and before the checker or transpiler see them.
+    let timing = std::env::var_os("OXIDIZED_TIMING").is_some();
+    let t0 = std::time::Instant::now();
     crate::traits::expand_defaults(program);
+    if timing { eprintln!("[timing] traits::expand_defaults {:?}", t0.elapsed()); }
     // Field-named enum variants and struct patterns become positional.
+    let t1 = std::time::Instant::now();
     let pattern_errors = crate::patterns::resolve(program);
+    if timing { eprintln!("[timing] patterns::resolve {:?}", t1.elapsed()); }
     if !pattern_errors.is_empty() {
         return Err(pattern_errors.iter().map(|e| format!("type error: {e}")).collect::<Vec<_>>().join("\n"));
     }
+    let t2 = std::time::Instant::now();
     let mut errors = typecheck::check(program);
+    if timing { eprintln!("[timing] typecheck::check {:?}", t2.elapsed()); }
     if errors.is_empty() {
+        let t3 = std::time::Instant::now();
         errors = crate::types::check(program);
+        if timing { eprintln!("[timing] types::check {:?}", t3.elapsed()); }
     }
     if !errors.is_empty() {
         return Err(errors

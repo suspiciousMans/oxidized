@@ -245,7 +245,10 @@ impl Env {
 
     // ---------------------------------------------------------------- exprs
 
-    fn check(&mut self, e: &Expr, expected: &Ty, ctx: &str) {
+    /// Checks `e` against `expected` and returns the type it has (so callers never
+    /// need a second `synth` of the same expression: that doubled the work per nesting
+    /// level, which made `f(f(f(...)))` exponential).
+    fn check(&mut self, e: &Expr, expected: &Ty, ctx: &str) -> Ty {
         match (e, expected) {
             (Expr::EnumInit { enum_name, variant, args }, Ty::Named(en, eargs)) if enum_name == en => {
                 if let Some((params, variants)) = self.enums.get(en).cloned() {
@@ -259,7 +262,7 @@ impl Env {
                                 let c = format!("`{enum_name}::{variant}` payload {}", i + 1);
                                 self.check(a, &want, &c);
                             }
-                            return;
+                            return expected.clone();
                         }
                     }
                 }
@@ -277,7 +280,7 @@ impl Env {
                                 self.check(fexpr, &want, &c);
                             }
                         }
-                        return;
+                        return expected.clone();
                     }
                 }
             }
@@ -285,13 +288,13 @@ impl Env {
                 for it in items {
                     self.check(it, el, "list element");
                 }
-                return;
+                return expected.clone();
             }
             (Expr::Tuple(items), Ty::Tuple(ts)) if items.len() == ts.len() => {
                 for (i, (it, t)) in items.iter().zip(ts).enumerate() {
                     self.check(it, t, &format!("tuple element {i}"));
                 }
-                return;
+                return expected.clone();
             }
             _ => {}
         }
@@ -311,6 +314,7 @@ impl Env {
             }
             self.err(msg);
         }
+        actual
     }
 
     fn builtin_ret(&self, name: &str, args: &[Ty]) -> Option<Ty> {
@@ -435,8 +439,7 @@ impl Env {
                     };
                     let want = subst(&fty, &binds, true);
                     let c = format!("field `{name}.{fname}`");
-                    self.check(fexpr, &want, &c);
-                    let actual = self.synth(fexpr);
+                    let actual = self.check(fexpr, &want, &c);
                     match_ty(&fty, &actual, &mut binds);
                 }
                 Ty::Named(
@@ -506,8 +509,7 @@ impl Env {
                             let pty = self.ann_in(&params, pann);
                             let want = subst(&pty, &binds, true);
                             let c = format!("`{enum_name}::{variant}` payload {}", i + 1);
-                            self.check(a, &want, &c);
-                            let actual = self.synth(a);
+                            let actual = self.check(a, &want, &c);
                             match_ty(&pty, &actual, &mut binds);
                         }
                     }
@@ -589,8 +591,7 @@ impl Env {
             let pty = self.ann_in(all_params, pann);
             let want = subst(&pty, binds, true);
             let c = format!("argument {} of {who}", i + 1);
-            self.check(a, &want, &c);
-            let actual = self.synth(a);
+            let actual = self.check(a, &want, &c);
             match_ty(&pty, &actual, binds);
             binds.retain(|k, _| !bounded.contains(k));
         }
@@ -598,6 +599,14 @@ impl Env {
 
     fn synth_call(&mut self, callee: &Expr, args: &[Expr]) -> Ty {
         if let Expr::Ident(name) = callee {
+            // A local variable or parameter shadows a top-level function of the
+            // same name: the call goes through the variable, whose type is unknown.
+            if self.lookup(name).is_some() {
+                for a in args {
+                    self.synth(a);
+                }
+                return Ty::Any;
+            }
             if let Some(fd) = self.funcs.get(name).cloned() {
                 let ptys: Vec<&(String, Option<TypeAnn>)> = fd.params.iter().collect();
                 let mut binds = HashMap::new();
@@ -773,7 +782,9 @@ impl Env {
             StmtKind::Assign { name, value } => {
                 let known = self.lookup(name).cloned();
                 match known {
-                    Some(v) if v.annotated => self.check(value, &v.ty, ""),
+                    Some(v) if v.annotated => {
+                        self.check(value, &v.ty, "");
+                    }
                     Some(v) => {
                         let t = self.synth(value);
                         if t != v.ty {

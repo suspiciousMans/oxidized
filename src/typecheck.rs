@@ -86,32 +86,32 @@ struct Scope {
     var_enum_types: HashMap<String, String>,
     /// name -> (param Rust types, return Rust type), mirroring
     /// `transpiler::Ctx::funcs`.
-    funcs: HashMap<String, (Vec<String>, String)>,
+    funcs: std::rc::Rc<HashMap<String, (Vec<String>, String)>>,
     /// struct name -> its declared field names, in declaration order.
-    structs: HashMap<String, Vec<String>>,
+    structs: std::rc::Rc<HashMap<String, Vec<String>>>,
     /// struct name -> method name -> (param Rust types including `self`,
     /// return Rust type).
-    methods: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    methods: std::rc::Rc<HashMap<String, HashMap<String, (Vec<String>, String)>>>,
     /// struct name -> method name -> the struct type that method returns,
     /// for the methods whose declared return type names one. `methods`
     /// can't answer this: `rust_type_for` collapses every struct name to
     /// `"DynamicValue"`. This is what lets `struct_type_of` see through a
     /// method call or an overloaded operator (`a + b + c`) to the struct
     /// the result holds.
-    method_return_structs: HashMap<String, HashMap<String, String>>,
+    method_return_structs: std::rc::Rc<HashMap<String, HashMap<String, String>>>,
     /// struct name -> method name -> the raw base name of the operand
     /// param's annotation (params[1]) for two-param methods, for operator
     /// overloads. `methods` can't answer this: `rust_type_for` collapses
     /// a struct-typed param to `"DynamicValue"`, hiding a mismatch like
     /// `a + 1` against `__add__(self, other: V)` from `check_arg_types`.
-    method_operand_types: HashMap<String, HashMap<String, Option<String>>>,
+    method_operand_types: std::rc::Rc<HashMap<String, HashMap<String, Option<String>>>>,
     /// struct name -> methods that assign to their receiver (`self.f = ...`),
     /// so a call through an unknown-typed receiver can be checked to have a
     /// variable to write the change back to.
-    mutating_methods: HashMap<String, std::collections::HashSet<String>>,
+    mutating_methods: std::rc::Rc<HashMap<String, std::collections::HashSet<String>>>,
     /// enum name -> its declared variants (name, payload types), in
     /// declaration order.
-    enums: HashMap<String, Vec<(String, Vec<TypeAnn>)>>,
+    enums: std::rc::Rc<HashMap<String, Vec<(String, Vec<TypeAnn>)>>>,
     /// function name -> (its type params, each param's raw declared type
     /// name or `None` if untyped) — only entries for a function whose
     /// `type_params` isn't empty; see `check_generic_consistency`. Kept
@@ -120,7 +120,7 @@ struct Scope {
     /// both become `"DynamicValue"` there) since the raw annotation text
     /// is exactly what's needed to tell two `T`-typed params apart from an
     /// incidental pair of same-struct-typed ones.
-    generic_funcs: HashMap<String, GenericFn>,
+    generic_funcs: std::rc::Rc<HashMap<String, GenericFn>>,
     /// variable name -> the traits its type parameter is bounded by, for the
     /// parameters of the function being checked (`fn f<T: Shape>(x: T)`). A
     /// nested scope that doesn't copy it simply checks less.
@@ -128,17 +128,17 @@ struct Scope {
     /// struct name -> (its type params, each field's name and raw declared
     /// type name or `None`) — mirrors `generic_funcs`, only entries for a
     /// struct whose `type_params` isn't empty.
-    generic_structs: HashMap<String, (Vec<String>, Vec<(String, Option<String>)>)>,
+    generic_structs: std::rc::Rc<HashMap<String, (Vec<String>, Vec<(String, Option<String>)>)>>,
     /// trait name -> its declared method signatures, in declaration order
     /// (a `Vec` rather than a `HashMap` so a diagnostic listing several of
     /// them reads in source order). A trait method is always a bodyless
     /// signature — see `StmtKind::TraitDef`.
-    traits: HashMap<String, Vec<MethodSig>>,
+    traits: std::rc::Rc<HashMap<String, Vec<MethodSig>>>,
     /// struct name -> the traits it implements, in declaration order — see
     /// `Expr::MethodCall`'s arm, which uses it to tell "no such method
     /// anywhere" apart from "declared by a trait this struct doesn't
     /// implement".
-    trait_impls: HashMap<String, Vec<String>>,
+    trait_impls: std::rc::Rc<HashMap<String, Vec<String>>>,
     loop_depth: usize,
 }
 
@@ -194,19 +194,19 @@ impl Scope {
             inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
             var_enum_types: HashMap::new(),
-            funcs: HashMap::new(),
-            structs,
-            methods: HashMap::new(),
-            method_return_structs: HashMap::new(),
-            method_operand_types: HashMap::new(),
-            mutating_methods: HashMap::new(),
+            funcs: std::rc::Rc::new(HashMap::new()),
+            structs: std::rc::Rc::new(structs),
+            methods: std::rc::Rc::new(HashMap::new()),
+            method_return_structs: std::rc::Rc::new(HashMap::new()),
+            method_operand_types: std::rc::Rc::new(HashMap::new()),
+            mutating_methods: std::rc::Rc::new(HashMap::new()),
             ret_category: Ty::Unknown,
-            enums,
-            generic_funcs: HashMap::new(),
+            enums: std::rc::Rc::new(enums),
+            generic_funcs: std::rc::Rc::new(HashMap::new()),
             type_bounds: HashMap::new(),
-            generic_structs: HashMap::new(),
-            traits: HashMap::new(),
-            trait_impls: HashMap::new(),
+            generic_structs: std::rc::Rc::new(HashMap::new()),
+            traits: std::rc::Rc::new(HashMap::new()),
+            trait_impls: std::rc::Rc::new(HashMap::new()),
             loop_depth: 0,
         }
     }
@@ -339,23 +339,22 @@ fn push_diag(errors: &mut Vec<Diagnostic>, span: Span, message: String) {
 pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
     let mut scope = Scope::new();
-    register_fn_signatures(program, &mut scope.funcs);
-    register_struct_defs(program, &mut scope.structs);
-    register_methods(program, &mut scope.methods, &mut scope.method_return_structs, &mut scope.method_operand_types);
+    register_fn_signatures(program, std::rc::Rc::make_mut(&mut scope.funcs));
+    register_struct_defs(program, std::rc::Rc::make_mut(&mut scope.structs));
+    register_methods(program, std::rc::Rc::make_mut(&mut scope.methods), std::rc::Rc::make_mut(&mut scope.method_return_structs), std::rc::Rc::make_mut(&mut scope.method_operand_types));
     for stmt in program {
         if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
-            scope
-                .mutating_methods
+            std::rc::Rc::make_mut(&mut scope.mutating_methods)
                 .entry(struct_name.clone())
                 .or_default()
                 .extend(crate::transpiler::mutating_methods_of(methods));
         }
     }
-    register_enum_defs(program, &mut scope.enums);
-    register_generic_funcs(program, &mut scope.generic_funcs);
-    register_generic_structs(program, &mut scope.generic_structs);
-    register_trait_defs(program, &mut scope.traits);
-    register_trait_impls(program, &mut scope.trait_impls);
+    register_enum_defs(program, std::rc::Rc::make_mut(&mut scope.enums));
+    register_generic_funcs(program, std::rc::Rc::make_mut(&mut scope.generic_funcs));
+    register_generic_structs(program, std::rc::Rc::make_mut(&mut scope.generic_structs));
+    register_trait_defs(program, std::rc::Rc::make_mut(&mut scope.traits));
+    register_trait_impls(program, std::rc::Rc::make_mut(&mut scope.trait_impls));
     check_duplicate_defs(program, &mut errors);
     check_struct_types(program, &scope, &mut errors);
     check_const_fns(program, &mut errors);
@@ -1019,6 +1018,8 @@ const BUILTIN_FNS: &[&str] = &[
     "map_try_get",
     "is_ok",
     "is_err",
+    "is_some",
+    "is_none",
     "unwrap",
     "unwrap_or",
     "unwrap_err",
@@ -1068,7 +1069,7 @@ const BUILTIN_ARITY: &[(&str, usize)] = &[
     ("abs", 1), ("min", 2), ("max", 2), ("sqrt", 1), ("pow", 2), ("floor", 1), ("ceil", 1),
     ("round", 1), ("upper", 1), ("lower", 1), ("trim", 1), ("split", 2), ("join", 2),
     ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("replace", 3), ("parse_int", 1),
-    ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1),
+    ("parse_float", 1), ("checked_div", 2), ("map_try_get", 2), ("is_ok", 1), ("is_err", 1), ("is_some", 1), ("is_none", 1),
     ("unwrap", 1), ("unwrap_or", 2), ("unwrap_err", 1), ("try_index", 2), ("try_slice", 3), ("try_ord", 1),
     ("try_chr", 1), ("checked_add", 2), ("checked_sub", 2), ("checked_mul", 2), ("map_err", 2),
     ("ok_or", 2), ("unwrap_or_else", 2), ("sort", 1), ("sort_by", 2), ("reverse", 1), ("sum", 1),
@@ -1079,6 +1080,22 @@ const BUILTIN_ARITY: &[(&str, usize)] = &[
 /// The collection builtins that generalize to a user struct's own
 /// same-named method — see `Expr::Call`'s arm.
 const COLLECTION_FNS: &[&str] = &["push", "slice", "len"];
+
+/// Whether `stmts` (a function body) directly declares any fn/struct/enum/trait/impl,
+/// i.e. whether the `register_*` functions would add anything to the scope tables.
+fn declares_items(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Fn(_)
+                | StmtKind::StructDef(_)
+                | StmtKind::EnumDef { .. }
+                | StmtKind::TraitDef { .. }
+                | StmtKind::ImplBlock { .. }
+                | StmtKind::ImplTraitFor { .. }
+        )
+    })
+}
 
 /// Runs `f` for a nested block: names first bound inside it stop existing
 /// when it ends (the generated Rust scopes them the same way), so using one
@@ -1233,14 +1250,18 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.generic_structs = scope.generic_structs.clone();
             inner.traits = scope.traits.clone();
             inner.trait_impls = scope.trait_impls.clone();
-            register_fn_signatures(&fd.body, &mut inner.funcs);
-            register_struct_defs(&fd.body, &mut inner.structs);
-            register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
-            register_enum_defs(&fd.body, &mut inner.enums);
-            register_generic_funcs(&fd.body, &mut inner.generic_funcs);
-            register_generic_structs(&fd.body, &mut inner.generic_structs);
-            register_trait_defs(&fd.body, &mut inner.traits);
-            register_trait_impls(&fd.body, &mut inner.trait_impls);
+            // Only a body that declares nested items needs its own copy of the (shared) global
+            // tables; copying them for every function made checking quadratic in program size.
+            if declares_items(&fd.body) {
+                register_fn_signatures(&fd.body, std::rc::Rc::make_mut(&mut inner.funcs));
+                register_struct_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.structs));
+                register_methods(&fd.body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
+                register_enum_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.enums));
+                register_generic_funcs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_funcs));
+                register_generic_structs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_structs));
+                register_trait_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.traits));
+                register_trait_impls(&fd.body, std::rc::Rc::make_mut(&mut inner.trait_impls));
+            }
             for (pname, pty) in &fd.params {
                 inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
                 if let Some(t) = pty {
@@ -1484,14 +1505,14 @@ fn check_impl_methods(
         inner.generic_structs = scope.generic_structs.clone();
         inner.traits = scope.traits.clone();
         inner.trait_impls = scope.trait_impls.clone();
-        register_fn_signatures(&fd.body, &mut inner.funcs);
-        register_struct_defs(&fd.body, &mut inner.structs);
-        register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
-        register_enum_defs(&fd.body, &mut inner.enums);
-        register_generic_funcs(&fd.body, &mut inner.generic_funcs);
-        register_generic_structs(&fd.body, &mut inner.generic_structs);
-        register_trait_defs(&fd.body, &mut inner.traits);
-        register_trait_impls(&fd.body, &mut inner.trait_impls);
+        register_fn_signatures(&fd.body, std::rc::Rc::make_mut(&mut inner.funcs));
+        register_struct_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.structs));
+        register_methods(&fd.body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
+        register_enum_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.enums));
+        register_generic_funcs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_funcs));
+        register_generic_structs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_structs));
+        register_trait_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.traits));
+        register_trait_impls(&fd.body, std::rc::Rc::make_mut(&mut inner.trait_impls));
         for (pname, pty) in &fd.params {
             inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
             if pname == "self" {
@@ -1641,14 +1662,14 @@ fn check_default_method(
     inner.generic_structs = scope.generic_structs.clone();
     inner.traits = scope.traits.clone();
     inner.trait_impls = scope.trait_impls.clone();
-    register_fn_signatures(&fd.body, &mut inner.funcs);
-    register_struct_defs(&fd.body, &mut inner.structs);
-    register_methods(&fd.body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
-    register_enum_defs(&fd.body, &mut inner.enums);
-    register_generic_funcs(&fd.body, &mut inner.generic_funcs);
-    register_generic_structs(&fd.body, &mut inner.generic_structs);
-    register_trait_defs(&fd.body, &mut inner.traits);
-    register_trait_impls(&fd.body, &mut inner.trait_impls);
+    register_fn_signatures(&fd.body, std::rc::Rc::make_mut(&mut inner.funcs));
+    register_struct_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.structs));
+    register_methods(&fd.body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
+    register_enum_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.enums));
+    register_generic_funcs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_funcs));
+    register_generic_structs(&fd.body, std::rc::Rc::make_mut(&mut inner.generic_structs));
+    register_trait_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.traits));
+    register_trait_impls(&fd.body, std::rc::Rc::make_mut(&mut inner.trait_impls));
     for (pname, pty) in &fd.params {
         inner.vars.insert(pname.clone(), pty.as_ref().map(rust_type_for));
         if pname == "self" {
@@ -2231,14 +2252,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.vars = scope.vars.clone();
             inner.var_struct_types = scope.var_struct_types.clone();
             inner.var_enum_types = scope.var_enum_types.clone();
-            register_fn_signatures(body, &mut inner.funcs);
-            register_struct_defs(body, &mut inner.structs);
-            register_methods(body, &mut inner.methods, &mut inner.method_return_structs, &mut inner.method_operand_types);
-            register_enum_defs(body, &mut inner.enums);
-            register_generic_funcs(body, &mut inner.generic_funcs);
-            register_generic_structs(body, &mut inner.generic_structs);
-            register_trait_defs(body, &mut inner.traits);
-            register_trait_impls(body, &mut inner.trait_impls);
+            register_fn_signatures(body, std::rc::Rc::make_mut(&mut inner.funcs));
+            register_struct_defs(body, std::rc::Rc::make_mut(&mut inner.structs));
+            register_methods(body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
+            register_enum_defs(body, std::rc::Rc::make_mut(&mut inner.enums));
+            register_generic_funcs(body, std::rc::Rc::make_mut(&mut inner.generic_funcs));
+            register_generic_structs(body, std::rc::Rc::make_mut(&mut inner.generic_structs));
+            register_trait_defs(body, std::rc::Rc::make_mut(&mut inner.traits));
+            register_trait_impls(body, std::rc::Rc::make_mut(&mut inner.trait_impls));
             for p in params {
                 // A param always shadows any same-named outer binding —
                 // dynamically typed, per the parser's ban on lambda type

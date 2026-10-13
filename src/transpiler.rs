@@ -1452,6 +1452,29 @@ fn __ox_main_result(v: DynamicValue) -> i32 {
     }
 }
 
+fn __ox_expect_wrapped(r: &DynamicValue, caller: &str) {
+    let ok = matches!(r, DynamicValue::None)
+        || matches!(r, DynamicValue::Enum(name, ..) if name == "Result" || name == "Option");
+    if !ok {
+        panic!("type error: {caller}() expects a Result or Option, got {:?}", r);
+    }
+}
+
+/// True for `Ok(..)` / `Some(..)`; false for `Err(..)`, `Option::None()` and the `None` literal.
+fn __ox_is_present(r: &DynamicValue) -> bool {
+    matches!(r, DynamicValue::Enum(_, v, _) if v == "Ok" || v == "Some")
+}
+
+pub fn is_some(r: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "is_some");
+    DynamicValue::Bool(__ox_is_present(&r))
+}
+
+pub fn is_none(r: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "is_none");
+    DynamicValue::Bool(!__ox_is_present(&r))
+}
+
 fn __ox_expect_result(r: &DynamicValue, caller: &str) {
     if !matches!(r, DynamicValue::Enum(name, ..) if name == "Result") {
         panic!("type error: {caller}() expects a Result, got {:?}", r);
@@ -1475,22 +1498,21 @@ pub fn is_err(r: DynamicValue) -> DynamicValue {
 }
 
 pub fn unwrap(r: DynamicValue) -> DynamicValue {
-    __ox_expect_result(&r, "unwrap");
+    __ox_expect_wrapped(&r, "unwrap");
     match r {
-        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" => payload.remove(0),
-        DynamicValue::Enum(_, _, payload) => {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" || variant == "Some" => payload.remove(0),
+        DynamicValue::Enum(n, _, payload) if n == "Result" => {
             panic!("called unwrap() on an Err: {}", payload[0].to_string())
         }
-        _ => unreachable!(),
+        _ => panic!("called unwrap() on a None"),
     }
 }
 
 pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
-    __ox_expect_result(&r, "unwrap_or");
+    __ox_expect_wrapped(&r, "unwrap_or");
     match r {
-        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" => payload.remove(0),
-        DynamicValue::Enum(..) => default,
-        _ => unreachable!(),
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" || variant == "Some" => payload.remove(0),
+        _ => default,
     }
 }
 
@@ -1530,10 +1552,13 @@ pub fn ok_or(v: DynamicValue, msg: DynamicValue) -> DynamicValue {
 
 /// `unwrap_or_else(r, f)`: the `Ok` payload, or `f(message)` for an `Err`.
 pub fn unwrap_or_else(r: DynamicValue, f: DynamicValue) -> DynamicValue {
-    __ox_expect_result(&r, "unwrap_or_else");
+    __ox_expect_wrapped(&r, "unwrap_or_else");
     match (r, f) {
-        (DynamicValue::Enum(_, v, mut payload), _) if v == "Ok" => payload.remove(0),
-        (DynamicValue::Enum(_, _, payload), DynamicValue::Function(f)) => f.call(vec![payload[0].clone()]),
+        (DynamicValue::Enum(_, v, mut payload), _) if v == "Ok" || v == "Some" => payload.remove(0),
+        (DynamicValue::Enum(_, _, payload), DynamicValue::Function(f)) => {
+            f.call(vec![payload.first().cloned().unwrap_or(DynamicValue::None)])
+        }
+        (DynamicValue::None, DynamicValue::Function(f)) => f.call(vec![DynamicValue::None]),
         (_, other) => panic!("type error: unwrap_or_else() expects a function, got {:?}", other),
     }
 }
@@ -3839,7 +3864,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 // These return a `DynamicValue`; unwrap it for a typed context
                 // such as `let n: Int = int("7")`.
                 convert_call_result(&call, "DynamicValue", expected.as_deref())
-            } else if callee_name.is_some_and(|n| ctx.vars.contains_key(n) && !ctx.funcs.contains_key(n)) {
+            } else if callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
                 // `callee` names a local variable holding a function value
                 // (not a declared function) — dispatch through
                 // DynamicValue::call_fn instead of a direct Rust call.

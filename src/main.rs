@@ -7,6 +7,22 @@ use std::process;
 use oxidized::pipeline;
 
 fn main() {
+    // Deeply nested source (a long `a + b + c ...` chain, thousands of nested
+    // parentheses) recurses through the parser, checkers and transpiler. The OS
+    // main-thread stack is about 1 MB, which is a native crash (not an error
+    // message) well inside realistic input, so run the whole CLI on a thread
+    // with a large reserved stack. The memory is only committed if it is used.
+    let worker = std::thread::Builder::new()
+        .name("oxidized".into())
+        .stack_size(1 << 30)
+        .spawn(real_main)
+        .expect("failed to start the compiler thread");
+    if worker.join().is_err() {
+        process::exit(101);
+    }
+}
+
+fn real_main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
