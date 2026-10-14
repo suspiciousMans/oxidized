@@ -1132,14 +1132,20 @@ pub fn reverse(val: DynamicValue) -> DynamicValue {
     }
 }
 
-/// The sum of a list of Ints, or of Floats; `0` for an empty list.
+/// The sum of a list of numbers; `0` for an empty list. Ints and Floats may
+/// be mixed (the total becomes a Float, as with `min`/`max`); anything else
+/// is added with `+`, so overloaded `__add__` structs work too.
 pub fn sum(list: DynamicValue) -> DynamicValue {
     match list {
         DynamicValue::List(items) => {
             let mut it = items.into_vec().into_iter();
             match it.next() {
                 None => DynamicValue::Int(0),
-                Some(first) => it.fold(first, |acc, x| acc + x),
+                Some(first) => it.fold(first, |acc, x| match (acc, x) {
+                    (DynamicValue::Int(a), DynamicValue::Float(b)) => DynamicValue::Float(a as f64 + b),
+                    (DynamicValue::Float(a), DynamicValue::Int(b)) => DynamicValue::Float(a + b as f64),
+                    (acc, x) => acc + x,
+                }),
             }
         }
         other => panic!("type error: sum() expects a List, got {:?}", other),

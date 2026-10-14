@@ -370,6 +370,9 @@ fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {
     assert_eq!(chars[*pos], '"');
     *pos += 1;
     let mut s = String::new();
+    // Set once a `{` has opened an interpolation: if the string then never
+    // closes, the likely cause is a brace meant literally (`"{\"a\": 1}"`).
+    let mut saw_interpolation = false;
     while *pos < chars.len() && chars[*pos] != '"' {
         if chars[*pos] == '\\' {
             *pos += 1;
@@ -389,9 +392,17 @@ fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {
             // An interpolation `{expr}`: copy it through verbatim — nested
             // string literals (`"{m["k"]}"`) and their escapes included — for
             // the parser to lex as an expression. Braces nest.
+            saw_interpolation = true;
             let mut depth = 0usize;
             while *pos < chars.len() {
                 let c = chars[*pos];
+                if c == '\\' {
+                    // No expression contains a backslash, so this `{` was
+                    // meant as a literal brace — typically JSON text.
+                    return Err("`\\` inside a `{...}` interpolation: `{` in a string starts an interpolation; \
+                                write `{{` and `}}` for literal braces"
+                        .into());
+                }
                 s.push(c);
                 *pos += 1;
                 match c {
@@ -433,6 +444,9 @@ fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {
         }
     }
     if *pos >= chars.len() {
+        if saw_interpolation {
+            return Err("unterminated string (a `{` in it started an interpolation; write `{{` for a literal brace)".into());
+        }
         return Err("unterminated string".into());
     }
     // pos is at closing '"'
