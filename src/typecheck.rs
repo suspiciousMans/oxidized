@@ -1815,7 +1815,10 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     "builtin `{name}` cannot be used as a value — call it directly, or wrap it in a function of your own"
                 ));
             }
-            if let Some((param_types, ret_ty)) = scope.funcs.get(name) {
+            // A local variable shadows a same-named function, so the name
+            // here refers to the variable and the function's signature
+            // does not apply.
+            if let Some((param_types, ret_ty)) = scope.funcs.get(name).filter(|_| !scope.vars.contains_key(name)) {
                 let all_dynamic =
                     (ret_ty == "DynamicValue" || ret_ty == "()") && param_types.iter().all(|t| t == "DynamicValue");
                 if !all_dynamic {

@@ -1162,8 +1162,9 @@ impl<'a> Parser<'a> {
                         field,
                     };
                 }
-            } else if self.peek() == Some(&Token::LParen) && matches!(expr, Expr::Index { .. }) {
-                // `ops[i](x)` — calling a function stored in a list or map.
+            } else if self.peek() == Some(&Token::LParen) && matches!(expr, Expr::Index { .. } | Expr::Call { .. }) {
+                // `ops[i](x)` — calling a function stored in a list or map;
+                // `make(10)(1)` — calling the function a call returned.
                 self.bump();
                 let args = self.parse_call_args()?;
                 expr = Expr::Call { callee: Box::new(expr), args };
