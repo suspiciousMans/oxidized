@@ -455,6 +455,13 @@ Trying to use a *statically typed* function this way (e.g. one with
 uniform calling convention that a concretely-typed Rust function doesn't
 have.
 
+Any expression that yields a function value can be called directly:
+`ops[i](x)`, `make(10)(1)`, `s.adder()(2)`, `(f)(3)`, `t.0(4)`. Calling
+something the checker knows is not a function (an `Int` result, `print(..)`)
+is a compile error. Because statements need no separator, the `(` of such a
+call must be on the same line as what it calls: a line that starts with `(`
+starts a new statement.
+
 ### Closures
 
 ```
@@ -724,7 +731,8 @@ print("{{literal}} braces")      # {{ and }} are literal braces
 ```
 
 An empty `{}` is left exactly as written, so placeholder-style text keeps
-working. The expression may contain string literals of its own
+working. A `{` meant literally must be doubled — JSON text is written
+`"{{\"a\": 1}}"` — and a `\` inside `{...}` is reported as such. The expression may contain string literals of its own
 (`"{map_get(m, "k")}"`). An unclosed `{` or an expression that doesn't parse is a compile
 error. Interpolation is pure sugar — `"a{x}b"` is `"a" + (x as String) + "b"`.
 
@@ -1127,7 +1135,7 @@ matching element of a `List` or substring of a `String`, or `-1`).
 Lists: `sort(xs)` returns a new list in ascending order (Ints and Floats
 together, Strings, or Bools — mixed kinds panic), `sort_by(xs, cmp)` orders by
 `cmp(a, b)` returning a negative, zero or positive `Int`, `reverse(x)` works on
-a `List` or `String`, and `sum(xs)` adds up a list of numbers (`0` when empty).
+a `List` or `String`, and `sum(xs)` adds up a list of numbers (`0` when empty; mixing Ints and Floats gives a Float).
 None of them modify their argument.
 
 Bits: `bit_and(a, b)`, `bit_or(a, b)`, `bit_xor(a, b)`, `bit_not(a)`,
@@ -1393,6 +1401,10 @@ Beyond the suite, two tools hunt for compiler bugs:
 - `python3 tools/soak.py 300` — mutates the examples and reports every program
   the compiler *accepts* but `rustc` then rejects (a checker gap). Run it after
   changing the checker or the transpiler; a clean run prints no problems.
+- `python3 tools/probes/run.py` — runs ~160 hand-written adversarial programs
+  (call forms, closures, patterns, maps, overflow, stdlib, ...) against
+  `target/release/oxidized`, each with its expected output or error. Add a
+  probe set as a new `.py` file beside it.
 
 Unit tests live alongside each module (`src/*.rs`); `tests/integration.rs`
 and `tests/cli.rs` are true end-to-end tests that go all the way through

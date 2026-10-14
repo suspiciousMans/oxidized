@@ -1393,6 +1393,8 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     "cannot loop over a {:?} — `for` needs a List (use `range(a, b)` for a count)",
                     scope.category_of(iterable)
                 ));
+            } else if scope.category_of(iterable) == Ty::Str {
+                push_diag(errors, span, "cannot loop over a String — `for` needs a List (use `chars(s)` for its characters)".to_string());
             }
             check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
@@ -1815,7 +1817,10 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     "builtin `{name}` cannot be used as a value — call it directly, or wrap it in a function of your own"
                 ));
             }
-            if let Some((param_types, ret_ty)) = scope.funcs.get(name) {
+            // A local variable shadows a same-named function, so the name
+            // here refers to the variable and the function's signature
+            // does not apply.
+            if let Some((param_types, ret_ty)) = scope.funcs.get(name).filter(|_| !scope.vars.contains_key(name)) {
                 let all_dynamic =
                     (ret_ty == "DynamicValue" || ret_ty == "()") && param_types.iter().all(|t| t == "DynamicValue");
                 if !all_dynamic {
@@ -1951,6 +1956,16 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             }
             if matches!(callee.as_ref(), Expr::Literal(_) | Expr::Tuple(_) | Expr::List(_) | Expr::Binary { .. } | Expr::Unary { .. } | Expr::Cast { .. }) {
                 push_diag(errors, span, "this expression is not a function and can't be called".to_string());
+            } else if !matches!(callee.as_ref(), Expr::Ident(_)) {
+                // `ops[i](x)`, `make(1)(2)`, `s.mk()(3)`: the callee is itself
+                // an expression to check, and one of known non-function type
+                // (`mk(1)` where `mk` returns `Int`) can't be called.
+                check_expr(callee, scope, errors, span);
+                forbid_unit_value(callee, scope, errors, span);
+                let ty = scope.category_of(callee);
+                if ty != Ty::Unknown {
+                    push_diag(errors, span, format!("this expression is a {ty:?}, not a function, and can't be called"));
+                }
             }
             if let Expr::Ident(name) = callee.as_ref() {
                 // `push`/`slice`/`len` called as plain functions (rather
