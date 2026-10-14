@@ -455,6 +455,13 @@ Trying to use a *statically typed* function this way (e.g. one with
 uniform calling convention that a concretely-typed Rust function doesn't
 have.
 
+Any expression that yields a function value can be called directly:
+`ops[i](x)`, `make(10)(1)`, `s.adder()(2)`, `(f)(3)`, `t.0(4)`. Calling
+something the checker knows is not a function (an `Int` result, `print(..)`)
+is a compile error. Because statements need no separator, the `(` of such a
+call must be on the same line as what it calls: a line that starts with `(`
+starts a new statement.
+
 ### Closures
 
 ```
