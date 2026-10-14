@@ -79,7 +79,10 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     tokenize_with_spans(source).map(|spanned| spanned.into_iter().map(|(t, ..)| t).collect())
 }
 
-/// 1-based (line, column) of `pos` within `chars`.
+/// 1-based (line, column) of `pos` within `chars`, by rescanning from the
+/// start: the reference the incremental tracking in `tokenize_with_spans` is
+/// tested against (calling it per token made debug builds quadratic).
+#[cfg(test)]
 fn line_col_at(chars: &[char], pos: usize) -> (usize, usize) {
     let mut line = 1;
     let mut col = 1;
@@ -116,7 +119,6 @@ pub fn tokenize_with_spans(source: &str) -> Result<Vec<(Token, usize, usize)>, S
             cursor += 1;
         }
         let (line, col) = (cur_line, cur_col);
-        debug_assert_eq!((line, col), line_col_at(&chars, pos));
         if pos >= chars.len() {
             tokens.push((Token::Eof, line, col));
             return Ok(tokens);
@@ -457,6 +459,22 @@ fn read_string(chars: &[char], pos: &mut usize) -> Result<Token, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_positions_match_a_rescan_from_the_start() {
+        let src = "fn main() {\n    let s = \"a\\nb\" # note\n\n    print(s, 1.5)\n}\n// end\n";
+        let chars: Vec<char> = src.chars().collect();
+        let spans = tokenize_with_spans(src).unwrap();
+        // Recover each token's start offset by re-lexing token by token.
+        let mut pos = 0;
+        for (tok, line, col) in &spans {
+            skip_whitespace_and_comments(&chars, &mut pos).unwrap();
+            assert_eq!((*line, *col), line_col_at(&chars, pos), "position of {tok:?}");
+            if *tok != Token::Eof {
+                next_token(&chars, &mut pos).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn test_keywords_and_punctuation() {
