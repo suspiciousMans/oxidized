@@ -75,7 +75,7 @@ fn main() {
 fn check_success(src: &str, name: &str) {
     let temp_file = format!("{}/{}.ox", std::env::temp_dir().display(), name);
     std::fs::write(&temp_file, src).expect("write temp");
-    let output = std::process::Command::new("oxidized")
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oxidized"))
         .arg("check")
         .arg(&temp_file)
         .output()
