@@ -73,6 +73,20 @@ impl<'a> Parser<'a> {
         self.loc_at(self.pos.saturating_sub(1))
     }
 
+    /// Whether the current token sits on a later line than the one before it.
+    /// Statements need no separator, so `f(x)` followed by a line starting
+    /// with `(` must not read as calling `f(x)`'s result. False without
+    /// position info.
+    fn current_on_new_line(&self) -> bool {
+        let (Some(positions), Some(cur)) = (self.positions, self.pos.checked_sub(1)) else {
+            return false;
+        };
+        match (cur.checked_sub(1).and_then(|prev| positions.get(prev)), positions.get(cur)) {
+            (Some(&(prev_line, _)), Some(&(cur_line, _))) => cur_line > prev_line,
+            _ => false,
+        }
+    }
+
     /// The `Span` of the token at `idx`, or `Span::default()` (unknown) when
     /// no position info is available — see `loc_at`.
     fn span_at(&self, idx: usize) -> Span {
@@ -1162,9 +1176,14 @@ impl<'a> Parser<'a> {
                         field,
                     };
                 }
-            } else if self.peek() == Some(&Token::LParen) && matches!(expr, Expr::Index { .. } | Expr::Call { .. }) {
+            } else if self.peek() == Some(&Token::LParen)
+                && matches!(expr, Expr::Index { .. } | Expr::Call { .. } | Expr::MethodCall { .. })
+                && !self.current_on_new_line()
+            {
                 // `ops[i](x)` — calling a function stored in a list or map;
-                // `make(10)(1)` — calling the function a call returned.
+                // `make(10)(1)` / `s.mk()(1)` — calling the function a call returned.
+                // A `(` that starts a new line starts a new statement instead:
+                // `print(x)` then `(fn() { ... })()` on the next line.
                 self.bump();
                 let args = self.parse_call_args()?;
                 expr = Expr::Call { callee: Box::new(expr), args };
@@ -1827,8 +1846,10 @@ impl<'a> Parser<'a> {
                 let first = self.parse_expr()?;
                 if self.peek() != Some(&Token::Comma) {
                     self.expect(Token::RParen)?;
-                    // `(fn(x) { ... })(5)` — an immediately-invoked lambda.
-                    if matches!(first, Expr::Lambda { .. }) && self.peek() == Some(&Token::LParen) {
+                    // `(fn(x) { ... })(5)` — an immediately-invoked lambda;
+                    // `(f)(5)` — any parenthesized callee. The checker rejects
+                    // one that can't be a function (`(a + b)(1)`).
+                    if self.peek() == Some(&Token::LParen) && !self.current_on_new_line() {
                         self.bump();
                         let args = self.parse_call_args()?;
                         return Ok(Expr::Call { callee: Box::new(first), args });

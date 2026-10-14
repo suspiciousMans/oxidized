@@ -3390,7 +3390,7 @@ pub(crate) fn body_has_try(stmts: &[Stmt]) -> bool {
 }
 
 fn body_has_value_return(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match &s.kind {
+    let direct = stmts.iter().any(|s| match &s.kind {
         StmtKind::Return(Some(_)) => true,
         StmtKind::If { then_block, else_block, .. } => {
             body_has_value_return(then_block)
@@ -3398,7 +3398,16 @@ fn body_has_value_return(stmts: &[Stmt]) -> bool {
         }
         StmtKind::While { body, .. } | StmtKind::For { body, .. } => body_has_value_return(body),
         _ => false,
-    })
+    });
+    // A `return` can also sit in a `match` arm's `{ ... }` block, which is an
+    // expression; `visit_exprs` reaches those (but not closures or nested fns).
+    let mut in_arm_block = false;
+    visit_exprs(stmts, &mut |e| {
+        if let Expr::Block(inner) = e {
+            in_arm_block |= body_has_value_return(inner);
+        }
+    });
+    direct || in_arm_block
 }
 
 /// The Rust return type to declare for `fd`: always `()` for `main`
@@ -3880,9 +3889,10 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     None | Some("DynamicValue") => call,
                     Some(et) => unwrap_from_dynamic(&call, et),
                 }
-            } else if matches!(callee.as_ref(), Expr::Lambda { .. } | Expr::Index { .. } | Expr::Call { .. }) {
-                // `(fn(x) { ... })(5)` — call a lambda literal directly; `ops[i](x)` —
-                // call a function value read out of a list or map.
+            } else if !matches!(callee.as_ref(), Expr::Ident(_)) {
+                // Any callee that isn't a plain name is a function value:
+                // `(fn(x) { ... })(5)`, `ops[i](x)`, `make(1)(2)`, `s.mk()(3)`,
+                // `(o.f)(4)`, `t.0(5)`.
                 let args_str: Vec<String> = args
                     .iter()
                     .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
