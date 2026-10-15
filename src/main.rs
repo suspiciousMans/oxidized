@@ -40,6 +40,13 @@ fn real_main() {
         "doc" => cmd_doc(&args[2..]),
         "init" => cmd_init(&args[2..]),
         // No subcommand: today's default behavior, kept working unchanged.
+        // A first word that is neither a command nor an existing file, with
+        // more arguments after it, is a mistyped command (`oxidized chek a.ox`).
+        word if args.len() > 2 && !word.starts_with('-') && !word.ends_with(".ox") && !std::path::Path::new(word).exists() => {
+            eprintln!("oxidized: unknown command `{word}`");
+            print_usage();
+            process::exit(1);
+        }
         _ => cmd_build(&args[1..]),
     }
 }
