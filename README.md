@@ -63,12 +63,15 @@ parameters. A directory is searched recursively for `test_*.ox` and `*_test.ox`.
 fn add(a, b) { return a + b }
 fn test_add() { assert_eq(add(2, 3), 5) }
 fn test_add_negative() { assert_eq(add(-1, 1), 0) }
+fn test_add_wrong() { assert_eq(add(1, 1), 3) }
 ```
 
 ```
   PASS test_add
-  FAIL test_add_negative
-       assert_eq failed: left=0, right=1
+  PASS test_add_negative
+  FAIL test_add_wrong
+       assert_eq failed: left=2, right=3
+
 2 passed, 1 failed
 ```
 
