@@ -637,13 +637,12 @@ impl PartialOrd for DynamicValue {
     }
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         type V = DynamicValue;
-        // Values of different kinds order by kind, in declaration order.
-        fn rank(v: &DynamicValue) -> u8 {
-            match v {
-                V::Int(_) => 0, V::Float(_) => 1, V::Str(_) => 2, V::Bool(_) => 3, V::List(_) => 4,
-                V::Tuple(_) => 5, V::Struct(..) => 6, V::Enum(..) => 7, V::Map(_) => 8,
-                V::Function(_) => 9, V::None => 10,
-            }
+        // Values of different kinds (other than Int with Float), different
+        // structs or different enums have no order: `1 < "x"` used to be
+        // `true` by an internal ranking of kinds, while `sort([1, "a"])`
+        // panicked. Both are a type error now, as `+` on them is.
+        fn unordered(a: &DynamicValue, b: &DynamicValue) -> ! {
+            panic!("type error: cannot order {} and {} with < > <= >=", a.kind_name(), b.kind_name())
         }
         match (self, other) {
             (V::Int(a), V::Int(b)) => a.partial_cmp(b),
@@ -668,13 +667,21 @@ impl PartialOrd for DynamicValue {
                         return Some(if greater { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
                     }
                 }
-                (an, af).partial_cmp(&(bn, bf))
+                if an != bn {
+                    unordered(self, other);
+                }
+                af.partial_cmp(bf)
             }
-            (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => (an, av, ap).partial_cmp(&(bn, bv, bp)),
+            (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => {
+                if an != bn {
+                    unordered(self, other);
+                }
+                (av, ap).partial_cmp(&(bv, bp))
+            }
             (V::Map(a), V::Map(b)) => a.partial_cmp(b),
             (V::Function(a), V::Function(b)) => a.partial_cmp(b),
             (V::None, V::None) => Some(std::cmp::Ordering::Equal),
-            _ => rank(self).partial_cmp(&rank(other)),
+            _ => unordered(self, other),
         }
     }
 }
@@ -975,10 +982,18 @@ pub fn len(val: DynamicValue) -> DynamicValue {
 
 // WASI/CLI builtins: expose std::env::args and stdin::read_line as first-class
 // functions so oxidized programs can access them.
+/// The program's command line. Under `oxidized run` the first element is the
+/// `.ox` file that was run (passed in `OXIDIZED_PROGRAM`), not the temporary
+/// binary in the build cache; a built binary run directly reports its own path.
 pub fn __ox_args() -> DynamicValue {
-    let args: Vec<DynamicValue> = std::env::args()
+    let mut args: Vec<DynamicValue> = std::env::args()
         .map(DynamicValue::Str)
         .collect();
+    if let Ok(name) = std::env::var("OXIDIZED_PROGRAM") {
+        if !name.is_empty() && !args.is_empty() {
+            args[0] = DynamicValue::Str(name);
+        }
+    }
     DynamicValue::list(args)
 }
 
@@ -1098,6 +1113,10 @@ fn __ox_cmp(a: &DynamicValue, b: &DynamicValue) -> std::cmp::Ordering {
         | (DynamicValue::Int(_), DynamicValue::Float(_)) => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Equal),
         // Structs of one type order by their `__lt__` (or field by field without one).
         (DynamicValue::Struct(x, _), DynamicValue::Struct(y, _)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
+        // Lists and tuples order element by element, as `<` does.
+        (DynamicValue::List(_), DynamicValue::List(_)) | (DynamicValue::Tuple(_), DynamicValue::Tuple(_)) => {
+            a.partial_cmp(b).unwrap_or(Equal)
+        }
         _ => panic!("sort(): can't order {:?} against {:?}", a, b),
     }
 }

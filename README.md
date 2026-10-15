@@ -50,9 +50,10 @@ The generated Rust compiles warning-free for every program in `examples/`
 (a test enforces it), so any `rustc` output you do see points at a real problem.
 
 Everything after the file on `oxidized run` is passed to the program: inside
-it, `args()` is a `List` whose first element is the program's own path
-(`args()[1]` is the first argument you gave). Under `--wasm` the same arguments
-reach the module through WASI.
+it, `args()` is a `List` whose first element is the `.ox` file as you named it
+(`args()[1]` is the first argument you gave). A program built with
+`oxidized build` and run directly gets its own executable path there instead.
+Under `--wasm` the same arguments reach the module through WASI.
 
 ### Testing
 
@@ -884,6 +885,12 @@ They apply wherever values are compared, including `sort(xs)`, `contains` and
 so they work whether or not the struct type is known statically. `Int` and `Float`
 operands order by value (`1 < 0.5` is `false`; it was `true`).
 
+Only values of the same kind have an order (`Int` and `Float` count as one):
+`1 < "x"`, `None < 1`, or two different structs or enums can't be compared with
+`< > <= >=`. That is a compile error where the checker can see both kinds and a
+runtime type error otherwise; lists and tuples compare element by element under
+the same rule. `==` and `!=` work across kinds (`1 == "1"` is `false`).
+
 ### Const functions
 
 `const fn` marks a function the compiler may evaluate at compile time:
@@ -1136,7 +1143,7 @@ Unicode code point, and back), `index_of(x, needle)` (position of the first
 matching element of a `List` or substring of a `String`, or `-1`).
 
 Lists: `sort(xs)` returns a new list in ascending order (Ints and Floats
-together, Strings, or Bools — mixed kinds panic), `sort_by(xs, cmp)` orders by
+together, Strings, Bools, structs of one type, or lists/tuples element by element — mixed kinds panic), `sort_by(xs, cmp)` orders by
 `cmp(a, b)` returning a negative, zero or positive `Int`, `reverse(x)` works on
 a `List` or `String`, and `sum(xs)` adds up a list of numbers (`0` when empty; mixing Ints and Floats gives a Float).
 None of them modify their argument.
