@@ -769,9 +769,10 @@ impl DynamicValue {
     pub fn enum_variant_name(&self) -> &str {
         match self {
             DynamicValue::Enum(_, variant, _) => variant.as_str(),
-            // `None` (end of a chain, a missing lookup) matches no variant,
-            // so it falls through to a `_` arm instead of panicking.
-            DynamicValue::None => "",
+            // `None` (end of a chain, a missing lookup, `Option::None()`)
+            // matches a `None()` pattern and no other variant, so it falls
+            // through to a `_` arm instead of panicking.
+            DynamicValue::None => "None",
             other => panic!("type error: expected an enum value, got {:?}", other),
         }
     }
@@ -853,7 +854,11 @@ impl DynamicValue {
     }
 
     pub fn has_payload_len(&self, n: usize) -> bool {
-        matches!(self, DynamicValue::Enum(_, _, payload) if payload.len() == n)
+        match self {
+            DynamicValue::Enum(_, _, payload) => payload.len() == n,
+            DynamicValue::None => n == 0,
+            _ => false,
+        }
     }
 
     pub fn is_tuple_of(&self, n: usize) -> bool {
@@ -3487,7 +3492,7 @@ fn emit_fn(
         })
         .collect();
     out.push_str(&format!(
-        "{indent}#[allow(non_snake_case, unused_variables, unused_mut, unreachable_code, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
+        "{indent}#[allow(non_snake_case, unused_variables, unused_mut, unused_assignments, unreachable_code, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
         name = user_fn_ident(&fd.name, parent),
         params = params.join(", "),
     ));
@@ -4011,6 +4016,11 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     let call = format!("{}({})", rust_ident(&qualified), args_str.join(", "));
                     return convert_call_result(&call, &ret_ty, expected.as_deref());
                 }
+            }
+            // `Option::None()` is the same value as the `None` literal (one
+            // absent value: equal, the same map key, `None()` matches both).
+            if enum_name == "Option" && variant == "None" && args.is_empty() {
+                return "DynamicValue::None".to_string();
             }
             let args_str: Vec<String> = args
                 .iter()

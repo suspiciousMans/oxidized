@@ -1153,7 +1153,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if let Some(t) = &ann_ty {
                 let expected = category_from_type_name(t);
                 let actual = scope.category_of(value);
-                if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual {
+                // An Int widens to a Float, as in assignments, arguments and returns.
+                let widens = expected == Ty::Float && actual == Ty::Int;
+                if expected != Ty::Unknown && actual != Ty::Unknown && expected != actual && !widens {
                     let found = match actual {
                         Ty::Int => "Int",
                         Ty::Float => "Float",
@@ -1294,6 +1296,11 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
             if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool) {
                 push_diag(errors, span, format!("cannot index into a {:?}", scope.category_of(target)));
+            } else if scope.category_of(target) == Ty::Str
+                // an annotated String gets `check_place`'s annotation message instead
+                && !crate::transpiler::place_root(target).is_some_and(|r| matches!(scope.vars.get(r), Some(Some(_))))
+            {
+                push_diag(errors, span, "a String can't be assigned into by index — build a new one (`slice`, `+`, `replace`)".to_string());
             }
             check_place(target, "an element", scope, errors, span);
         }
@@ -1771,6 +1778,9 @@ fn check_place(target: &Expr, what: &str, scope: &Scope, errors: &mut Vec<Diagno
                 push_diag(errors, span, format!("cannot assign to {what}: `{root}` is a List, which has no fields"));
             }
         }
+        Some(Some(t)) if t == "String" && !root_step_is_field(target) => {
+            push_diag(errors, span, "a String can't be assigned into by index — build a new one (`slice`, `+`, `replace`)".to_string());
+        }
         Some(Some(t)) if t != "DynamicValue" => {
             let t = t.as_str();
             push_diag(errors, span, format!(
@@ -1849,6 +1859,15 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             check_expr(rhs, scope, errors, span);
 
             use crate::ast::BinOp::*;
+            // `%` is never overloaded, so a struct on either side can only
+            // fail at run time.
+            if *op == Mod {
+                if let Some(s) = struct_type_of(lhs, scope).or_else(|| struct_type_of(rhs, scope)) {
+                    push_diag(errors, span, format!(
+                        "`%` can't be applied to struct `{s}`: it isn't overloadable (only `+ - * /` and unary `-` are)"
+                    ));
+                }
+            }
             // A struct on the left of an arithmetic operator dispatches to
             // the struct's own operator method.
             if let Some(method) = op.operator_method() {
