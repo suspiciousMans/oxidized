@@ -63,7 +63,9 @@ fn start(src: &str, port: u16) -> Server {
         .unwrap();
     let s = Server { port, child };
     for _ in 0..240 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if TcpStream::connect(("127.0.0.1", port))
+            // a connect to a free local port can reach itself (TCP self-connect)
+            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
             return s;
         }
         std::thread::sleep(Duration::from_millis(500));

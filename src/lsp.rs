@@ -108,16 +108,12 @@ impl LanguageServer {
                 stdout.write_all(header.as_bytes())?;
                 stdout.write_all(resp_bytes)?;
                 stdout.flush()?;
-
-                // Check for shutdown.
-                if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-                    if method == "shutdown" {
-                        break;
-                    }
-                }
+                // `shutdown` only asks the server to stop doing work; the
+                // client then sends `exit`, which ends the process. Leaving
+                // the loop at `shutdown` made the client's `exit` write hit a
+                // closed pipe (a flaky EPIPE in tests and editors).
             }
         }
-        Ok(())
     }
 
     /// Dispatch a message to the appropriate handler.
