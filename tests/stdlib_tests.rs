@@ -665,7 +665,9 @@ fn http_serve_survives_stalled_clients_and_handler_panics() {
     // Wait for the server (the first run includes a rustc compile).
     let mut up = false;
     for _ in 0..120 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if std::net::TcpStream::connect(("127.0.0.1", port))
+            // a connect to a free local port can reach itself (TCP self-connect)
+            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
             up = true;
             break;
         }

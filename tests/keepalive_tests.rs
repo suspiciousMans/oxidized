@@ -46,7 +46,9 @@ fn http_keep_alive_loops_requests() {
     // Wait for the server to start.
     let mut up = false;
     for _ in 0..120 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if std::net::TcpStream::connect(("127.0.0.1", port))
+            // a connect to a free local port can reach itself (TCP self-connect)
+            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
             up = true;
             break;
         }
@@ -127,7 +129,9 @@ fn http_connection_close_ends_keepalive() {
     // Wait for the server to start.
     let mut up = false;
     for _ in 0..120 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if std::net::TcpStream::connect(("127.0.0.1", port))
+            // a connect to a free local port can reach itself (TCP self-connect)
+            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
             up = true;
             break;
         }
