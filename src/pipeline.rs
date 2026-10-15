@@ -590,7 +590,7 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
         .unwrap_or_else(|| Path::new("."))
         .join("wasi_runner.mjs");
     std::fs::write(&runner_path, WASI_RUNNER)?;
-    Command::new("node")
+    with_program_name(&mut Command::new("node"))
         .env("NODE_NO_WARNINGS", "1")
         .arg(&runner_path)
         .arg(wasm_path)
@@ -607,7 +607,7 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
 /// silently to normal behavior.
 pub fn run_streaming(bin_path: &Path) -> io::Result<ExitStatus> {
     crate::jobobject::install_ctrl_handler();
-    let mut child = Command::new(bin_path).args(program_args()).spawn()?;
+    let mut child = with_program_name(&mut Command::new(bin_path)).args(program_args()).spawn()?;
     
     // Attempt to place the child in a job object on Windows.
     // If it fails (e.g., wrapper is already in a non-nested job), continue anyway.
@@ -618,6 +618,25 @@ pub fn run_streaming(bin_path: &Path) -> io::Result<ExitStatus> {
 }
 
 static PROGRAM_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static PROGRAM_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The environment variable that carries the program's own name (the `.ox`
+/// path given to `oxidized run`) to the compiled program, whose `args()[0]`
+/// would otherwise be the temporary binary in the build cache.
+pub const PROGRAM_NAME_ENV: &str = "OXIDIZED_PROGRAM";
+
+/// Sets what `args()[0]` is for the program `oxidized run` executes. Call
+/// once, before running; later calls are ignored.
+pub fn set_program_name(name: String) {
+    let _ = PROGRAM_NAME.set(name);
+}
+
+fn with_program_name(cmd: &mut Command) -> &mut Command {
+    if let Some(name) = PROGRAM_NAME.get() {
+        cmd.env(PROGRAM_NAME_ENV, name);
+    }
+    cmd
+}
 
 /// Sets the command-line arguments handed to the program `oxidized run`
 /// executes (what `args()` returns after the program name). Call once,

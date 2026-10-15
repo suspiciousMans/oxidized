@@ -199,6 +199,7 @@ fn cmd_run(args: &[String]) {
     // Everything after the file (optionally after a `--`) goes to the program.
     let rest = &args[1..];
     pipeline::set_program_args(rest.strip_prefix(&["--".to_string()]).unwrap_or(rest).to_vec());
+    pipeline::set_program_name(input.clone());
     let work_dir = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
     let stdin_source = (input == "-").then(|| read_source(input));
     let result = match (input.as_str(), wasm) {

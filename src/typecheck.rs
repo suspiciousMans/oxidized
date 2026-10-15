@@ -27,6 +27,18 @@ enum Ty {
     Unknown,
 }
 
+/// A category as prose for diagnostics: `an Int`, `a String`, ...
+fn a_ty(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "an Int",
+        Ty::Float => "a Float",
+        Ty::Str => "a String",
+        Ty::Bool => "a Bool",
+        Ty::List => "a List",
+        Ty::Unknown => "a value",
+    }
+}
+
 /// The category of a written type annotation (`Bool` is spelled both ways).
 fn ann_category(ann: &TypeAnn) -> Ty {
     match ann {
@@ -84,6 +96,10 @@ struct Scope {
     /// name -> enum name, mirroring `var_struct_types` — lets `Expr::Match`
     /// resolve a scrutinee's enum type for exhaustiveness checking.
     var_enum_types: HashMap<String, String>,
+    /// Variables statically known to hold a tuple (a tuple literal or a tuple
+    /// annotation), so assigning into one by index is reported at compile
+    /// time. Like `inferred`, only the flow scope maintains it.
+    tuple_vars: std::collections::HashSet<String>,
     /// name -> (param Rust types, return Rust type), mirroring
     /// `transpiler::Ctx::funcs`.
     funcs: std::rc::Rc<HashMap<String, (Vec<String>, String)>>,
@@ -193,6 +209,7 @@ impl Scope {
             vars: HashMap::new(),
             inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
+            tuple_vars: std::collections::HashSet::new(),
             var_enum_types: HashMap::new(),
             funcs: std::rc::Rc::new(HashMap::new()),
             structs: std::rc::Rc::new(structs),
@@ -1110,6 +1127,7 @@ fn in_block_scope(scope: &mut Scope, f: impl FnOnce(&mut Scope)) {
     scope.inferred.retain(|k, _| vars.contains(k));
     scope.var_struct_types.retain(|k, _| structs.contains(k));
     scope.var_enum_types.retain(|k, _| enums.contains(k));
+    scope.tuple_vars.retain(|k| vars.contains(k));
 }
 
 fn check_stmts(stmts: &[Stmt], scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
@@ -1169,6 +1187,11 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     ));
                 }
             }
+            if matches!(value, Expr::Tuple(_)) || matches!(ty, Some(crate::ast::TypeAnn::Tuple(_))) {
+                scope.tuple_vars.insert(name.clone());
+            } else {
+                scope.tuple_vars.remove(name);
+            }
             if let Expr::StructInit { name: sname, .. } = value {
                 scope.var_struct_types.insert(name.clone(), sname.clone());
             } else if let Expr::EnumInit { enum_name, .. } = value {
@@ -1194,6 +1217,11 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
+            if matches!(value, Expr::Tuple(_)) {
+                scope.tuple_vars.insert(name.clone());
+            } else {
+                scope.tuple_vars.remove(name);
+            }
             if matches!(scope.vars.get(name), Some(None)) {
                 let cat = scope.category_of(value);
                 let prior = scope.inferred.get(name).copied().unwrap_or(Ty::Unknown);
@@ -1296,6 +1324,10 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
             if matches!(scope.category_of(target), Ty::Int | Ty::Float | Ty::Bool) {
                 push_diag(errors, span, format!("cannot index into a {:?}", scope.category_of(target)));
+            } else if matches!(target.as_ref(), Expr::Tuple(_))
+                || matches!(target.as_ref(), Expr::Ident(n) if scope.tuple_vars.contains(n))
+            {
+                push_diag(errors, span, "a tuple can't be assigned into by index — build a new one: `t = (v, t.1)`".to_string());
             } else if scope.category_of(target) == Ty::Str
                 // an annotated String gets `check_place`'s annotation message instead
                 && !crate::transpiler::place_root(target).is_some_and(|r| matches!(scope.vars.get(r), Some(Some(_))))
@@ -1893,12 +1925,28 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                     return;
                 }
             }
-            // Ordering a list against a non-list can never be meaningful
-            // (`a < 1..3` parses as `a < range(1, 3)`).
+            // Values of different kinds have no order (only Int with Float
+            // does); the runtime panics, so report what the checker can see.
             if matches!(op, Lt | Gt | Le | Ge) {
                 let (l, r) = (scope.category_of(lhs), scope.category_of(rhs));
-                if (l == Ty::List) != (r == Ty::List) && l != Ty::Unknown && r != Ty::Unknown {
-                    push_diag(errors, span, format!("cannot order a {l:?} against a {r:?} with `{}`", op.symbol()));
+                let numeric = |t: &Ty| matches!(t, Ty::Int | Ty::Float);
+                if l != r && l != Ty::Unknown && r != Ty::Unknown && !(numeric(&l) && numeric(&r)) {
+                    push_diag(errors, span, format!("cannot order {} against {} with `{}`", a_ty(l), a_ty(r), op.symbol()));
+                } else if matches!(lhs.as_ref(), Expr::Literal(Literal::None)) || matches!(rhs.as_ref(), Expr::Literal(Literal::None)) {
+                    push_diag(errors, span, format!("`None` has no order and can't be compared with `{}`", op.symbol()));
+                } else {
+                    match (struct_type_of(lhs, scope), struct_type_of(rhs, scope)) {
+                        (Some(s), None) if r != Ty::Unknown => push_diag(errors, span, format!(
+                            "cannot order struct `{s}` against {} with `{}`", a_ty(r), op.symbol()
+                        )),
+                        (None, Some(s)) if l != Ty::Unknown => push_diag(errors, span, format!(
+                            "cannot order {} against struct `{s}` with `{}`", a_ty(l), op.symbol()
+                        )),
+                        (Some(a), Some(b)) if a != b => push_diag(errors, span, format!(
+                            "cannot order struct `{a}` against struct `{b}` with `{}`", op.symbol()
+                        )),
+                        _ => {}
+                    }
                 }
             }
             if matches!(op, Add | Sub | Mul | Div | Mod)
