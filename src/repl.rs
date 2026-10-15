@@ -148,20 +148,35 @@ impl Repl {
     }
 
     /// Evaluate an expression by compiling and running a temporary program.
+    /// Input that isn't a value (`print(x)`, `x = 5`, a `for` loop) runs as
+    /// a statement instead; an assignment is kept and replayed like a `let`,
+    /// so `x = 5` changes `x` for later inputs.
     fn eval_expression(&mut self, expr: &str) {
         let tail = format!("let __repl_result = {}
 print(__repl_result)
 ", expr);
-        let program = self.program(&tail);
-        if let Err(e) = crate::pipeline::check_only(&program) {
-            eprintln!(" error: {}", e);
-            return;
+        let mut program = self.program(&tail);
+        let mut keep = false;
+        if crate::pipeline::check_only(&program).is_err() {
+            // Report the input as written, not the `__repl_result` wrapper.
+            let as_stmt = self.program(&format!("{expr}\n"));
+            if let Err(e) = crate::pipeline::check_only(&as_stmt) {
+                eprintln!(" error: {}", e);
+                return;
+            }
+            keep = is_assignment(expr);
+            program = as_stmt;
         }
         self.counter += 1;
         let dir = std::env::temp_dir().join(format!("ox_repl_{}", std::process::id()));
         let name = format!("repl_{}", self.counter);
         match crate::pipeline::compile_and_run_source(&program, &dir, &name) {
-            Ok(status) if status.success() => {}
+            // Only an assignment that ran cleanly is replayed later.
+            Ok(status) if status.success() => {
+                if keep {
+                    self.lets.push(expr.to_string());
+                }
+            }
             Ok(_) => eprintln!(" error: evaluation failed"),
             Err(e) => eprintln!(" error: {}", e),
         }
@@ -210,6 +225,34 @@ print(__repl_result)
     }
 }
 
+/// Whether `input` is an assignment statement (`x = 1`, `x += 1`,
+/// `xs[0] = 2`, `p.x -= 1`) rather than an expression or a comparison.
+fn is_assignment(input: &str) -> bool {
+    let Ok(tokens) = crate::lexer::tokenize(input) else {
+        return false;
+    };
+    use crate::lexer::Token;
+    let mut depth = 0i32;
+    for t in &tokens {
+        match t {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Assign
+            | Token::PlusAssign
+            | Token::MinusAssign
+            | Token::StarAssign
+            | Token::SlashAssign
+            | Token::PercentAssign
+                if depth == 0 =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Try to extract the name from a definition (fn name, struct name, etc).
 fn extract_name(def: &str) -> Option<String> {
     let trimmed = def.trim();
@@ -247,6 +290,16 @@ mod tests {
         assert_eq!(extract_name("struct Bar { x: i32 }").unwrap(), "Bar");
         assert_eq!(extract_name("enum E { A, B }").unwrap(), "E");
         assert_eq!(extract_name("let x = 5").unwrap(), "x");
+    }
+
+    #[test]
+    fn test_is_assignment() {
+        assert!(is_assignment("x = 5"));
+        assert!(is_assignment("xs[0] += 1"));
+        assert!(is_assignment("p.x -= 2"));
+        assert!(!is_assignment("x == 5"));
+        assert!(!is_assignment("print(x)"));
+        assert!(!is_assignment("f(fn() { y = 1 })"));
     }
 
     #[test]

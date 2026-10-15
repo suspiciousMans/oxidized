@@ -57,7 +57,11 @@ impl LanguageServer {
             let mut headers = String::new();
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line)?;
+                // End of input: the client is gone. Without this the loop
+                // spun at 100% CPU forever after the editor closed the pipe.
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
                 if line == "\r\n" {
                     break; // End of headers
                 }
