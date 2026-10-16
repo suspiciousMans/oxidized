@@ -1107,6 +1107,11 @@ keeps its position, and removing then re-adding a key moves it to the end.
 `m = map_set(m, k, v)` and `m = map_remove(m, k)` update in place, so a build
 loop is linear.
 
+Two maps are `==` when they bind the same keys to equal values, whatever order
+the keys were inserted in: `{"x": 1, "y": 2} == {"y": 2, "x": 1}` is `true`
+(so a struct holding such a map compares the same way). Printing and iteration
+still show insertion order.
+
 Keys are compared by a canonical form, not by `==`:
 
 - Int, String, Bool, `None`, lists, tuples, structs (type name + every field)

@@ -239,3 +239,11 @@ fn an_aliased_import_exposes_its_enums_in_expressions_and_patterns() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n102\n1\n");
 }
+
+#[test]
+fn map_equality_ignores_insertion_order() {
+    runs_with(
+        "struct H { m: Map }\nfn main() {\n    let a = {\"x\": 1, \"y\": 2}\n    let b = {\"y\": 2, \"x\": 1}\n    print(a == b)\n    print(a != b)\n    print(a == {\"x\": 1, \"y\": 3})\n    print(a == {\"x\": 1})\n    print(H(m: a) == H(m: b))\n    print(b)\n}\n",
+        "true\nfalse\nfalse\nfalse\ntrue\n{y: 2, x: 1}\n",
+    );
+}

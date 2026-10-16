@@ -463,7 +463,10 @@ impl OxMap {
 }
 impl PartialEq for OxMap {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+        // Maps are equal when they bind the same keys to equal values, whatever
+        // order the keys were inserted in (printing and iteration keep it).
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|ov| ov == v)))
     }
 }
 impl PartialOrd for OxMap {
