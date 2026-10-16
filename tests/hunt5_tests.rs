@@ -158,3 +158,84 @@ fn concurrent_runs_of_same_named_files_do_not_clobber_each_other() {
     assert_eq!(String::from_utf8_lossy(&oa.stdout), "alpha 3000000\n");
     assert_eq!(String::from_utf8_lossy(&ob.stdout), "beta 3000000\n");
 }
+
+// ---- hunt5 round 2: checker gaps found by stream D -------------------------
+
+fn rejects(src: &str, fragment: &str) {
+    rejected_with(src, fragment);
+}
+
+#[test]
+fn a_primitive_passed_for_a_trait_typed_parameter_is_rejected() {
+    rejects("trait Sh { fn area(self) -> Int }\nfn f(s: Sh) -> Int { return 1 }\nfn main() { print(f(5)) }\n", "trait");
+}
+
+#[test]
+fn an_operator_given_the_wrong_kind_of_operand_is_rejected() {
+    let v = "struct V { x: Int }\nimpl V { fn __mul__(self, k: Int) -> V { return V(x: self.x * k) }\n fn __add__(self, o: V) -> V { return V(x: self.x + o.x) } }\n";
+    rejects(&format!("{v}fn main() {{ let a = V(x: 2)\n print(a * a) }}\n"), "operator `*`");
+    rejects(&format!("{v}fn main() {{ let a = V(x: 2)\n a *= a\n print(a) }}\n"), "operator `*`");
+    // The left operand's struct type is known through a call and through a field.
+    rejects(&format!("{v}fn mk() -> V {{ return V(x: 1) }}\nfn main() {{ print(mk() + 1) }}\n"), "operator `+`");
+    rejects(&format!("{v}struct W {{ p: V }}\nfn main() {{ let w = W(p: V(x: 1))\n print(w.p + 1) }}\n"), "operator `+`");
+}
+
+#[test]
+fn a_generic_result_keeps_the_kind_of_the_argument_that_fixed_it() {
+    rejects("fn id<T>(x: T) -> T { return x }\nfn main() { print(id(3) + 1.5) }\n", "mismatch");
+    rejects("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id(3)\n print(a + 1.5) }\n", "mismatch");
+    rejects("fn first<T>(xs: List<T>) -> T { return xs[0] }\nfn main() { let n: String = first([1, 2])\n print(n) }\n", "mismatch");
+    runs_with("fn id<T>(x: T) -> T { return x }\nfn main() { print(id(3) + 1)\n print(id(1.5) + 1.5) }\n", "4\n3.0\n");
+}
+
+#[test]
+fn match_exhaustiveness_covers_tuples_calls_and_fields() {
+    rejects("enum C { R, G }\nfn main() {\n    let a = C::R()\n    let b = C::G()\n    print(match (a, b) { (C::R(), C::R()) => \"rr\", (C::G(), _) => \"g_\" })\n}\n", "not exhaustive");
+    rejects("fn main() {\n    let a = true\n    let b = false\n    print(match (a, b) { (true, true) => 1, (false, _) => 3 })\n}\n", "not exhaustive");
+    rejects("enum E { A(Int), B }\nfn mk() -> E { return E::B() }\nfn main() { print(match mk() { E::A(x) => x }) }\n", "not exhaustive");
+    rejects("enum E { A(Int), B }\nfn mk() -> E { return E::B() }\nfn main() { let e = mk()\n print(match e { E::A(x) => x }) }\n", "not exhaustive");
+    rejects("enum E { A(Int), B }\nstruct H { e: E }\nfn main() { let h = H(e: E::B())\n print(match h.e { E::A(x) => x }) }\n", "not exhaustive");
+    // Exhaustive ones still run.
+    runs_with("enum C { R, G }\nfn main() {\n    let a = C::R()\n    let b = C::G()\n    print(match (a, b) { (C::R(), _) => 1, (C::G(), C::R()) => 2, (C::G(), C::G()) => 3 })\n}\n", "1\n");
+}
+
+#[test]
+fn a_pattern_naming_another_enum_is_rejected() {
+    rejects("enum E { A(Int), B }\nenum F { A(Int), C }\nfn f(e: E) { return match e { F::A(x) => x, _ => 0 } }\nfn main() { print(f(E::A(5))) }\n", "F");
+}
+
+#[test]
+fn duplicate_variants_and_type_parameters_are_rejected() {
+    rejects("enum E { A(Int), A }\nfn main() { print(1) }\n", "duplicate");
+    rejects("fn f<T, T>(t: T) -> Int { return 1 }\nfn main() { print(f(1)) }\n", "duplicate");
+}
+
+#[test]
+fn an_annotated_list_or_tuple_of_floats_widens_its_ints() {
+    runs_with(
+        "fn main() {\n    let xs: List<Float> = [1, 2]\n    let t: (Float, Int) = (3, 4)\n    let n: List<List<Float>> = [[1], [2, 3]]\n    print(xs[0] * 1.5)\n    print(t.0 * 1.5, t.1 + 1)\n    print(n[1][1] * 0.5)\n}\n",
+        "1.5\n4.5 5\n1.5\n",
+    );
+}
+
+#[test]
+fn question_mark_on_a_non_result_says_so() {
+    let (ok, _, err) = ox("run", "fn f(xs) { let v = xs?\n return Ok(v) }\nfn main() { print(f(None)) }\n");
+    assert!(!ok);
+    assert!(err.contains("`?` needs a Result"), "stderr: {}", err.chars().take(500).collect::<String>());
+}
+
+#[test]
+fn an_aliased_import_exposes_its_enums_in_expressions_and_patterns() {
+    let dir = std::env::temp_dir().join(format!("ox_hunt5_alias_enum_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.ox"), "enum Sh { Circle(Int), Sq(Int) }\nfn area_of(s: Sh) -> Int { return match s { Sh::Circle(r) => r * 3, Sh::Sq(a) => a * a } }\n").unwrap();
+    fs::write(
+        dir.join("main.ox"),
+        "import \"lib.ox\" as g\nenum Sh { Other(Int) }\nfn main() {\n    let s = g::Sh::Circle(2)\n    print(g::area_of(s))\n    print(match s { g::Sh::Circle(r) => r + 100, g::Sh::Sq(a) => a })\n    print(match Sh::Other(1) { Sh::Other(z) => z })\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidized")).arg("run").arg(dir.join("main.ox")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n102\n1\n");
+}

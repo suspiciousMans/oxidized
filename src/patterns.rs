@@ -207,7 +207,7 @@ fn is_simple_sub(p: &Pattern) -> bool {
 
 /// Canonicalizes `Variant` with only name/`_` payloads back to the flat form
 /// the checker has always understood.
-fn make_variant(variant: String, subs: Vec<Pattern>) -> Pattern {
+fn make_variant(variant: String, subs: Vec<Pattern>, enum_name: Option<String>) -> Pattern {
     if subs.iter().all(is_simple_sub) {
         let bindings = subs
             .iter()
@@ -216,9 +216,9 @@ fn make_variant(variant: String, subs: Vec<Pattern>) -> Pattern {
                 _ => "_".to_string(),
             })
             .collect();
-        Pattern::EnumVariant { variant, bindings }
+        Pattern::EnumVariant { variant, bindings, enum_name }
     } else {
-        Pattern::Variant { variant, subs }
+        Pattern::Variant { variant, subs, enum_name }
     }
 }
 
@@ -248,11 +248,11 @@ fn resolve_pattern(pat: &mut Pattern, env: &Env, errs: &mut Vec<String>) {
 /// `Name(p, q)` with `Name` a struct (and no enum variant of that name).
 fn positional_to_struct(pat: &mut Pattern, env: &Env, errs: &mut Vec<String>) {
     let (name, subs): (String, Vec<Pattern>) = match pat {
-        Pattern::EnumVariant { variant, bindings } => (
+        Pattern::EnumVariant { variant, bindings, .. } => (
             variant.clone(),
             bindings.iter().map(|b| if b == "_" { Pattern::Wildcard } else { Pattern::Binding(b.clone()) }).collect(),
         ),
-        Pattern::Variant { variant, subs } => (variant.clone(), subs.clone()),
+        Pattern::Variant { variant, subs, .. } => (variant.clone(), subs.clone()),
         _ => return,
     };
     if env.is_variant(&name) {
@@ -330,7 +330,7 @@ fn resolve_fields(
         }
     }
     Some(if is_variant {
-        make_variant(name.to_string(), subs.into_iter().map(|(_, p)| p).collect())
+        make_variant(name.to_string(), subs.into_iter().map(|(_, p)| p).collect(), enum_name.map(str::to_string))
     } else {
         Pattern::Struct { name: name.to_string(), fields: subs }
     })
@@ -361,8 +361,8 @@ enum P {
 fn abstract_pat(p: &Pattern) -> Option<P> {
     Some(match p {
         Pattern::Wildcard | Pattern::Binding(_) => P::Wild,
-        Pattern::EnumVariant { variant, bindings } => P::Ctor(Ctor::Variant(variant.clone()), vec![P::Wild; bindings.len()]),
-        Pattern::Variant { variant, subs } => {
+        Pattern::EnumVariant { variant, bindings, .. } => P::Ctor(Ctor::Variant(variant.clone()), vec![P::Wild; bindings.len()]),
+        Pattern::Variant { variant, subs, .. } => {
             P::Ctor(Ctor::Variant(variant.clone()), subs.iter().map(abstract_pat).collect::<Option<_>>()?)
         }
         Pattern::Tuple(items) => P::Ctor(Ctor::Tuple(items.len()), items.iter().map(abstract_pat).collect::<Option<_>>()?),
@@ -506,6 +506,17 @@ fn uncovered(rows: &[Vec<P>], tys: &[Option<TypeAnn>], enums: &EnumMap, limit: u
 pub fn uncovered_cases(enums: &EnumMap, enum_name: &str, arms: &[&Pattern]) -> Vec<String> {
     let rows = rows_of(arms);
     uncovered(&rows, &[Some(TypeAnn::Name(enum_name.to_string()))], enums, 8)
+        .into_iter()
+        .map(|mut w| w.remove(0))
+        .collect()
+}
+
+/// Witnesses for a tuple scrutinee whose columns have the given types
+/// (enum names or `Bool`): the combinations `arms` leave uncovered, as
+/// pattern texts. Empty when the match is exhaustive.
+pub fn uncovered_tuple_cases(enums: &EnumMap, column_types: Vec<TypeAnn>, arms: &[&Pattern]) -> Vec<String> {
+    let rows = rows_of(arms);
+    uncovered(&rows, &[Some(TypeAnn::Tuple(column_types))], enums, 8)
         .into_iter()
         .map(|mut w| w.remove(0))
         .collect()

@@ -920,6 +920,51 @@ impl DynamicValue {
         }
     }
 
+    /// Widens the Ints inside a value to Floats where `spec` says a Float is
+    /// declared: `F` a Float, `-` leave alone, `L<spec>` every list element,
+    /// `T(<spec>,<spec>..)` each tuple position. Used for annotated `let`s
+    /// (`let xs: List<Float> = [1, 2]`).
+    pub fn widen_by(self, spec: &str) -> DynamicValue {
+        fn end_of(b: &[u8], i: usize) -> usize {
+            match b[i] {
+                b'L' => end_of(b, i + 1),
+                b'T' => {
+                    let mut j = i + 2;
+                    loop {
+                        j = end_of(b, j);
+                        if b[j] == b')' {
+                            return j + 1;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => i + 1,
+            }
+        }
+        fn go(v: DynamicValue, b: &[u8], i: usize) -> DynamicValue {
+            match (b[i], v) {
+                (b'F', DynamicValue::Int(n)) => DynamicValue::Float(n as f64),
+                (b'L', DynamicValue::List(items)) => {
+                    DynamicValue::list(items.iter().map(|x| go(x.clone(), b, i + 1)).collect())
+                }
+                (b'T', DynamicValue::Tuple(items)) => {
+                    let mut j = i + 2;
+                    let mut out = Vec::with_capacity(items.len());
+                    for x in items.iter() {
+                        out.push(go(x.clone(), b, j));
+                        j = end_of(b, j);
+                        if b[j] == b',' {
+                            j += 1;
+                        }
+                    }
+                    DynamicValue::tuple(out)
+                }
+                (_, other) => other,
+            }
+        }
+        go(self, spec.as_bytes(), 0)
+    }
+
     pub fn set_field(&mut self, name: &str, value: DynamicValue) {
         match self {
             DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
@@ -2044,6 +2089,33 @@ fn in_place_push_item<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a 
         && !(name == "self_val" && ctx.self_is_ref)
         && struct_type_of(&args[0], ctx).is_none();
     (dynamic && plain).then_some(&args[1])
+}
+
+/// Where an annotation declares Floats inside a list or tuple type, the
+/// compact spec `DynamicValue::widen_by` takes (`F` Float, `-` other,
+/// `L<spec>` list of, `T(<spec>,..)` tuple); `None` when it declares none.
+/// A bare `Float` is not handled here (the typechecked paths widen it).
+fn float_spec(t: &TypeAnn) -> Option<String> {
+    fn inner(t: &TypeAnn) -> Option<String> {
+        match t {
+            TypeAnn::Name(n) if n == "Float" || n == "f64" => Some("F".into()),
+            TypeAnn::Boxed(i) => inner(i),
+            TypeAnn::Generic { name, args } if name == "List" && args.len() == 1 => {
+                inner(&args[0]).map(|s| format!("L{s}"))
+            }
+            TypeAnn::Tuple(ts) => {
+                let parts: Vec<Option<String>> = ts.iter().map(inner).collect();
+                parts.iter().any(Option::is_some).then(|| {
+                    format!("T({})", parts.into_iter().map(|p| p.unwrap_or_else(|| "-".into())).collect::<Vec<_>>().join(","))
+                })
+            }
+            _ => None,
+        }
+    }
+    match t {
+        TypeAnn::Name(_) => None,
+        _ => inner(t),
+    }
 }
 
 /// For `name = name + rhs` (and so `name += rhs`) on a plain dynamically-typed
@@ -3370,7 +3442,11 @@ fn emit_stmt(
                 .as_ref()
                 .map(|t| rust_type_for(t))
                 .or_else(|| infer_type(value, ctx));
-            let val = strip_outer_parens(emit_expr_typed(value, ctx, rust_ty.clone()));
+            let mut val = strip_outer_parens(emit_expr_typed(value, ctx, rust_ty.clone()));
+            // `let xs: List<Float> = [1, 2]` holds Floats, as arguments do.
+            if let Some(spec) = ty.as_ref().and_then(float_spec) {
+                val = format!("({val}).widen_by(\"{spec}\")");
+            }
             let already_declared = ctx.vars.contains_key(name);
             if already_declared {
                 // The variable already has a binding in this function's flat
@@ -4537,7 +4613,7 @@ fn pattern_code(pattern: &Pattern, subject: &str, ctx: &Ctx) -> (String, String,
             let lit_code = emit_expr_typed(&Expr::Literal(lit.clone()), ctx, Some("DynamicValue".into()));
             (format!("{subject} == {lit_code}"), String::new(), Vec::new())
         }
-        Pattern::EnumVariant { variant, bindings } => {
+        Pattern::EnumVariant { variant, bindings, .. } => {
             let test = format!("{subject}.enum_variant_name() == \"{variant}\"");
             let mut prelude = String::new();
             for (i, b) in bindings.iter().enumerate() {
@@ -4545,7 +4621,7 @@ fn pattern_code(pattern: &Pattern, subject: &str, ctx: &Ctx) -> (String, String,
             }
             (test, prelude, bindings.clone())
         }
-        Pattern::Variant { variant, subs } => {
+        Pattern::Variant { variant, subs, .. } => {
             let mut tests = vec![
                 format!("{subject}.enum_variant_name() == \"{variant}\""),
                 format!("{subject}.has_payload_len({})", subs.len()),
@@ -4659,12 +4735,21 @@ fn emit_match(scrutinee: &Expr, arms: &[(Pattern, Expr)], ctx: &Ctx, expected: O
             chain.push_str(&format!("if {test} {{\n{prelude}{body_code}\n}} else "));
         }
     }
+    // `expr?` is a two-arm match on `Ok`/`Err`; falling through it means the
+    // operand wasn't a Result, which deserves its own message.
+    let is_try = arms.len() == 2
+        && matches!(&arms[0].0, Pattern::EnumVariant { bindings, .. } if bindings.len() == 1 && bindings[0] == crate::parser::TRY_OK);
+    let no_match = if is_try {
+        "panic!(\"`?` needs a Result (Ok or Err), got {:?}\", __match_scrutinee)"
+    } else {
+        "panic!(\"no match arm matched the scrutinee: {:?}\", __match_scrutinee)"
+    };
     if has_guard {
         return format!(
-            "{{\nlet __match_scrutinee = {scrutinee_code};\n'__ox_match: {{\n{chain}panic!(\"no match arm matched the scrutinee\")\n}}\n}}"
+            "{{\nlet __match_scrutinee = {scrutinee_code};\n'__ox_match: {{\n{chain}{no_match}\n}}\n}}"
         );
     }
-    chain.push_str("{ panic!(\"no match arm matched the scrutinee\") }");
+    chain.push_str(&format!("{{ {no_match} }}"));
 
     format!("{{\nlet __match_scrutinee = {scrutinee_code};\n{chain}\n}}")
 }

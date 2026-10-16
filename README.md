@@ -410,7 +410,7 @@ fn main() {
     print(identity("hi"))    # hi
     let p: Pair<Int, String> = Pair(first: 1, second: "hello")
     print(p.first)           # 1
-    let t = Tree::Node(42, Box(Tree::Leaf()))
+    let t = Tree::Node(42, Tree::Leaf())
 }
 ```
 
@@ -426,6 +426,10 @@ position sharing the same type parameter must resolve to the same type
 (`pair<A>(a: A, b: A)` called as `pair(1, "two")` is a
 checker error), but there's no unification across separate calls — this
 is deliberately lightweight, not a full generics/inference system.
+
+`Box<T>` is a type annotation only (it marks a self-referential field, see
+above); there is no `Box(...)` expression, and values are never wrapped: write
+`Tree::Node(42, Tree::Leaf())`.
 
 Generic type instantiation is specified with `Type<Arg1, Arg2, ...>` syntax
 in type annotations. For example, `Pair<Int, String>` is a pair of an

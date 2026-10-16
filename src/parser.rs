@@ -1226,11 +1226,11 @@ impl<'a> Parser<'a> {
             scrutinee: Box::new(expr),
             arms: vec![
                 (
-                    Pattern::EnumVariant { variant: "Ok".into(), bindings: vec![TRY_OK.into()] },
+                    Pattern::EnumVariant { variant: "Ok".into(), bindings: vec![TRY_OK.into()], enum_name: None },
                     Expr::Ident(TRY_OK.into()),
                 ),
                 (
-                    Pattern::EnumVariant { variant: "Err".into(), bindings: vec![TRY_ERR.into()] },
+                    Pattern::EnumVariant { variant: "Err".into(), bindings: vec![TRY_ERR.into()], enum_name: None },
                     Expr::Block(vec![stmt(StmtKind::Return(Some(Expr::EnumInit {
                         enum_name: "Result".into(),
                         variant: "Err".into(),
@@ -1394,7 +1394,21 @@ impl<'a> Parser<'a> {
                         other => return Err(format!("expected variant name after `::` in pattern, found {:?}{}", other, self.loc_at(err_idx))),
                     };
                     enum_name = Some(name.clone());
+                    // `alias::Enum::Variant(..)`: the enum is `alias::Enum`.
+                    if self.peek() == Some(&Token::ColonColon) {
+                        self.bump();
+                        let err_idx = self.pos.saturating_sub(1);
+                        enum_name = Some(format!("{name}::{variant}"));
+                        variant = match self.bump() {
+                            Token::Ident(v) => v.clone(),
+                            Token::None => "None".to_string(),
+                            other => return Err(format!("expected variant name after `::` in pattern, found {:?}{}", other, self.loc_at(err_idx))),
+                        };
+                    }
                 }
+                // The qualifier as written (the code below also fills in
+                // `Option`/`Result` for a bare `Some`/`Ok`/`Err`).
+                let written_enum = enum_name.clone();
                 if self.peek() == Some(&Token::LParen) {
                     self.bump();
                     let subs = self.parse_pattern_list()?;
@@ -1415,7 +1429,7 @@ impl<'a> Parser<'a> {
                             } else if (variant == "Ok" || variant == "Err") && enum_name.is_none() {
                                 enum_name = Some("Result".to_string());
                             }
-                            Ok(Pattern::EnumVariant { variant, bindings })
+                            Ok(Pattern::EnumVariant { variant, bindings, enum_name: written_enum })
                         }
                         None => {
                             // Same special handling for nested patterns
@@ -1424,7 +1438,7 @@ impl<'a> Parser<'a> {
                             } else if (variant == "Ok" || variant == "Err") && enum_name.is_none() {
                                 enum_name = Some("Result".to_string());
                             }
-                            Ok(Pattern::Variant { variant, subs })
+                            Ok(Pattern::Variant { variant, subs, enum_name: written_enum })
                         }
                     }
                 } else if self.peek() == Some(&Token::LBrace) {
@@ -1435,7 +1449,7 @@ impl<'a> Parser<'a> {
                     // `Enum::Variant` with no parens — unambiguous (a plain
                     // `Binding` never contains `::`), so a zero-payload
                     // variant doesn't need the empty-parens rule here.
-                    Ok(Pattern::EnumVariant { variant, bindings: Vec::new() })
+                    Ok(Pattern::EnumVariant { variant, bindings: Vec::new(), enum_name: written_enum })
                 } else {
                     Ok(Pattern::Binding(name))
                 }
@@ -1458,10 +1472,12 @@ impl<'a> Parser<'a> {
                         Some(bindings) => Ok(Pattern::EnumVariant {
                             variant: "None".to_string(),
                             bindings,
+                            enum_name: None,
                         }),
                         None => Ok(Pattern::Variant {
                             variant: "None".to_string(),
                             subs,
+                            enum_name: None,
                         }),
                     }
                 } else {
@@ -1770,6 +1786,27 @@ impl<'a> Parser<'a> {
                         Token::None => "None".to_string(),
                         other => return Err(format!("expected a name after `::`, found {:?}{}", other, self.loc_at(err_idx))),
                     };
+                    // `alias::Enum::Variant(..)`: a variant of an enum that an
+                    // `import ... as alias` brought in under the qualified name
+                    // `alias::Enum`.
+                    if self.peek() == Some(&Token::ColonColon) {
+                        self.bump();
+                        let err_idx = self.pos.saturating_sub(1);
+                        let variant = match self.bump() {
+                            Token::Ident(v) => v.clone(),
+                            Token::None => "None".to_string(),
+                            other => return Err(format!("expected a variant name after `{name}::{member}::`, found {:?}{}", other, self.loc_at(err_idx))),
+                        };
+                        if self.peek() != Some(&Token::LParen) {
+                            return Err(format!(
+                                "`{name}::{member}::{variant}` must be followed by `(` — enum variants are always constructed with parentheses, even with no payload{}",
+                                self.loc_at(self.pos.saturating_sub(2))
+                            ));
+                        }
+                        self.bump();
+                        let args = self.parse_call_args()?;
+                        return Ok(Expr::EnumInit { enum_name: format!("{name}::{member}"), variant, args });
+                    }
                     if self.peek() != Some(&Token::LParen) {
                         return Err(format!(
                             "`{name}::{member}` must be followed by `(` — enum variants are always \
@@ -2425,7 +2462,7 @@ mod tests {
                     assert!(matches!(scrutinee.as_ref(), Expr::Ident(n) if n == "s"));
                     assert_eq!(arms.len(), 2);
                     match &arms[0].0 {
-                        Pattern::EnumVariant { variant, bindings } => {
+                        Pattern::EnumVariant { variant, bindings, .. } => {
                             assert_eq!(variant, "Circle");
                             assert_eq!(bindings, &vec!["r".to_string()]);
                         }
@@ -2451,7 +2488,7 @@ mod tests {
                         other => panic!("expected EnumVariant, got {:?}", other),
                     }
                     match &arms[1].0 {
-                        Pattern::EnumVariant { variant, bindings } => {
+                        Pattern::EnumVariant { variant, bindings, .. } => {
                             assert_eq!(variant, "Point");
                             assert!(bindings.is_empty());
                         }
