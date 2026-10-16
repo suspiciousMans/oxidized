@@ -34,6 +34,17 @@ fn returns_tuple(expr: &Expr, scope: &Scope) -> bool {
         if matches!(callee.as_ref(), Expr::Ident(f) if scope.tuple_fns.contains(f) && !scope.vars.contains_key(f)))
 }
 
+/// Whether `expr` builds a struct, an enum value or a tuple. `g::one()` parses
+/// like an enum construction, but when `g` names no enum (it is an import
+/// alias) it is an ordinary call, whose result can be anything.
+fn is_composite_value(expr: &Expr, scope: &Scope) -> bool {
+    match expr {
+        Expr::StructInit { .. } | Expr::Tuple(_) => true,
+        Expr::EnumInit { enum_name, .. } => scope.enums.contains_key(enum_name),
+        _ => false,
+    }
+}
+
 /// A category as prose for diagnostics: `an Int`, `a String`, ...
 fn a_ty(t: Ty) -> &'static str {
     match t {
@@ -380,14 +391,7 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     );
     register_struct_defs(program, std::rc::Rc::make_mut(&mut scope.structs));
     register_methods(program, std::rc::Rc::make_mut(&mut scope.methods), std::rc::Rc::make_mut(&mut scope.method_return_structs), std::rc::Rc::make_mut(&mut scope.method_operand_types));
-    for stmt in program {
-        if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
-            std::rc::Rc::make_mut(&mut scope.mutating_methods)
-                .entry(struct_name.clone())
-                .or_default()
-                .extend(crate::transpiler::mutating_methods_of(methods));
-        }
-    }
+    *std::rc::Rc::make_mut(&mut scope.mutating_methods) = crate::transpiler::mutating_methods_by_struct(program);
     register_enum_defs(program, std::rc::Rc::make_mut(&mut scope.enums));
     register_generic_funcs(program, std::rc::Rc::make_mut(&mut scope.generic_funcs));
     register_generic_structs(program, std::rc::Rc::make_mut(&mut scope.generic_structs));
@@ -619,7 +623,7 @@ fn check_arg_types(
         let expected = category_from_type_name(pt);
         let actual = scope.category_of(arg);
         let widening = actual == Ty::Int && expected == Ty::Float;
-        if expected != Ty::Unknown && matches!(arg, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+        if expected != Ty::Unknown && is_composite_value(arg, scope) {
             push_diag(errors, span, format!(
                 "argument {} of {what} expects `{pt}` but was given a struct, enum or tuple value",
                 i + 1
@@ -1181,7 +1185,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 check_type_ann(t, &[], &format!("`{name}`"), scope, errors, span);
             }
             if let Some(t) = ty {
-                if ann_category(t) != Ty::Unknown && matches!(value, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+                if ann_category(t) != Ty::Unknown && is_composite_value(value, scope) {
                     push_diag(errors, span, format!("`{name}` is annotated `{t}` but assigned a struct, enum or tuple value"));
                 }
                 if ann_category(t) != Ty::Unknown && matches!(value, Expr::Literal(Literal::None)) {
@@ -1263,6 +1267,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
+            if name == "self" {
+                push_diag(errors, span, "cannot assign to `self`: assign its fields (`self.x = ...`) instead".to_string());
+            }
             // Keep a static struct/enum type only while every value given to the
             // variable agrees (mirrors the transpiler's `StmtKind::Assign` arm);
             // an assignment can't introduce one, since it may sit in one branch
@@ -1294,10 +1301,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if let Some(Some(declared)) = scope.vars.get(name) {
                 let want = category_from_type_name(declared);
                 let got = scope.category_of(value);
-                let composite = matches!(
-                    value,
-                    Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_) | Expr::Literal(Literal::None)
-                );
+                let composite = is_composite_value(value, scope) || matches!(value, Expr::Literal(Literal::None));
                 let widening = want == Ty::Float && got == Ty::Int;
                 if want != Ty::Unknown && (composite || (got != Ty::Unknown && got != want && !widening)) {
                     push_diag(errors, span, format!(
@@ -1449,7 +1453,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     "this function is declared to return a {:?}, so `return None` isn't allowed", scope.ret_category
                 ));
             }
-            if scope.ret_category != Ty::Unknown && matches!(e, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+            if scope.ret_category != Ty::Unknown && is_composite_value(e, scope) {
                 push_diag(errors, span, format!(
                     "this function is declared to return a {:?} but this `return` gives a struct, enum or tuple value",
                     scope.ret_category
@@ -2786,7 +2790,7 @@ fn check_operator_method_arity(
                 "comparison method `{struct_name}.{}` must be declared `-> Bool`", fd.name
             ));
         }
-        if !crate::transpiler::mutating_methods_of(std::slice::from_ref(fd)).is_empty() {
+        if !crate::transpiler::mutating_methods_of(&[fd]).is_empty() {
             push_diag(errors, span, format!(
                 "comparison method `{struct_name}.{}` can't change `self` — comparing must not mutate", fd.name
             ));

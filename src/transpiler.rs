@@ -712,11 +712,11 @@ impl DynamicValue {
         match self {
             DynamicValue::Int(n) => n.to_string(),
             DynamicValue::Float(n) => {
-                if (*n - n.round()).abs() < 1e-9 {
-                    format!("{:.1}", n)
-                } else {
-                    format!("{}", n)
-                }
+                // The shortest digits that read back as the same value, with
+                // `.0` added to a whole number (`3.0`). The `==` tolerance
+                // must not leak in here: `1e-10` is not `0.0`.
+                let s = format!("{}", n);
+                if n.is_finite() && !s.contains('.') { format!("{s}.0") } else { s }
             }
             DynamicValue::Str(s) => s.clone(),
             DynamicValue::Bool(b) => {
@@ -785,7 +785,10 @@ impl DynamicValue {
             // matches a `None()` pattern and no other variant, so it falls
             // through to a `_` arm instead of panicking.
             DynamicValue::None => "None",
-            other => panic!("type error: expected an enum value, got {:?}", other),
+            // Any other value (an Int from `find(..)`, a String, ...) is not
+            // a variant of anything, so a variant pattern simply doesn't
+            // match it and matching moves on to the next arm.
+            _ => "",
         }
     }
 
@@ -832,11 +835,19 @@ impl DynamicValue {
                 .cloned()
                 .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
             DynamicValue::Str(s) => {
-                let chars: Vec<char> = s.chars().collect();
-                chars
-                    .get(i as usize)
-                    .map(|c| DynamicValue::Str(c.to_string()))
-                    .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, chars.len()))
+                // ASCII (the common case) indexes by byte; otherwise walk the
+                // characters without collecting them into a Vec.
+                // Only the prefix up to `i` has to be ASCII for byte `i` to be
+                // character `i`.
+                let bytes = s.as_bytes();
+                let found = if i >= 0 && (i as usize) < bytes.len() && bytes[..=i as usize].is_ascii() {
+                    Some(s[i as usize..i as usize + 1].to_string())
+                } else {
+                    (i >= 0).then(|| i as usize).and_then(|i| s.chars().nth(i)).map(|c| c.to_string())
+                };
+                found.map(DynamicValue::Str).unwrap_or_else(|| {
+                    panic!("index {} out of bounds (len {})", i, s.chars().count())
+                })
             }
             other => panic!("type error: cannot index into {:?}", other),
         }
@@ -899,10 +910,22 @@ impl DynamicValue {
         }
     }
 
+    /// An Int becomes the Float of the same value; anything else is unchanged.
+    /// Used where a Float is declared (struct fields, enum payloads) so that
+    /// `S(f: 3)` and `s.f = 3` hold `3.0`, as arguments and returns already do.
+    pub fn widen_int(self) -> DynamicValue {
+        match self {
+            DynamicValue::Int(n) => DynamicValue::Float(n as f64),
+            other => other,
+        }
+    }
+
     pub fn set_field(&mut self, name: &str, value: DynamicValue) {
         match self {
             DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
-                Some(entry) => entry.1 = value,
+                Some(entry) => {
+                    entry.1 = if __ox_is_float_field(struct_name, name) { value.widen_int() } else { value }
+                }
                 None => panic!("no field `{}` on struct `{}`", name, struct_name),
             },
             other => panic!("type error: cannot set field `{}` on {:?}", name, other),
@@ -1034,10 +1057,14 @@ pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> Dynam
     let e = (end.as_i64().max(0) as usize).max(s);
     match val {
         DynamicValue::Str(str_val) => {
-            let chars: Vec<char> = str_val.chars().collect();
-            let e = e.min(chars.len());
-            let s = s.min(e);
-            DynamicValue::Str(chars[s..e].iter().collect())
+            if str_val.is_ascii() {
+                let e = e.min(str_val.len());
+                let s = s.min(e);
+                DynamicValue::Str(str_val[s..e].to_string())
+            } else {
+                // Take characters s..e without collecting the whole string.
+                DynamicValue::Str(str_val.chars().skip(s).take(e - s).collect())
+            }
         }
         DynamicValue::List(items) => {
             let e = e.min(items.len());
@@ -1395,6 +1422,8 @@ pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     };
     if is_zero {
         __ox_result_err("division by zero".to_string())
+    } else if matches!((&a, &b), (DynamicValue::Int(i64::MIN), DynamicValue::Int(-1))) {
+        __ox_result_err("integer overflow in /".to_string())
     } else {
         __ox_result_ok(a / b)
     }
@@ -1605,6 +1634,14 @@ pub fn unwrap_or_else(r: DynamicValue, f: DynamicValue) -> DynamicValue {
 #[derive(Clone)]
 struct Ctx {
     vars: HashMap<String, Option<String>>,
+    /// Declared trait names. A trait used as a type (`s: Shape`) names no
+    /// struct, so it must not be tracked as a static struct type: its
+    /// methods are dispatched at runtime on the value's real struct.
+    traits: HashSet<String>,
+    /// (struct, field) pairs declared `Float`, and (enum, variant, position)
+    /// payload slots declared `Float`: an Int stored there is widened.
+    float_fields: HashSet<(String, String)>,
+    float_payloads: HashSet<(String, String, usize)>,
     /// name -> struct name, for a variable statically known to hold a
     /// particular struct's value — see `typecheck::Scope::var_struct_types`,
     /// which this mirrors; used to resolve which `impl` block a
@@ -1658,6 +1695,9 @@ impl Ctx {
         enums.insert("Result".to_string());
         Ctx {
             vars: HashMap::new(),
+            traits: HashSet::new(),
+            float_fields: HashSet::new(),
+            float_payloads: HashSet::new(),
             var_struct_types: HashMap::new(),
             funcs: HashMap::new(),
             native_fns: HashSet::new(),
@@ -1702,7 +1742,10 @@ impl Ctx {
             // A type parameter (`x: T`) names no struct: its methods are found
             // at runtime, like those of an unannotated parameter.
             if let Some(t) = ty {
-                if rust_type_for(t) == "DynamicValue" && !type_params.iter().any(|p| p == t.base_name()) {
+                if rust_type_for(t) == "DynamicValue"
+                    && !type_params.iter().any(|p| p == t.base_name())
+                    && !self.traits.contains(t.base_name())
+                {
                     self.var_struct_types.insert(name.clone(), t.base_name().to_string());
                 }
             }
@@ -2003,6 +2046,22 @@ fn in_place_push_item<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a 
     (dynamic && plain).then_some(&args[1])
 }
 
+/// For `name = name + rhs` (and so `name += rhs`) on a plain dynamically-typed
+/// local: the `rhs` expression, so a String can be appended in place. The
+/// by-value `+` clones the left string on every iteration of a build loop.
+fn in_place_add_rhs<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<&'a Expr> {
+    let Expr::Binary { lhs, op: BinOp::Add, rhs } = value else { return None };
+    if !matches!(lhs.as_ref(), Expr::Ident(n) if n == name) {
+        return None;
+    }
+    let dynamic = matches!(ctx.vars.get(name), Some(None) | Some(Some(_)))
+        && matches!(ctx.vars.get(name).cloned().flatten().as_deref(), None | Some("DynamicValue"));
+    let plain = !ctx.mutable_captures.contains(name)
+        && !(name == "self_val" && ctx.self_is_ref)
+        && struct_type_of(lhs, ctx).is_none();
+    (dynamic && plain).then_some(rhs.as_ref())
+}
+
 /// For `name = map_set(name, k, v)` / `name = map_remove(name, k)` on a plain
 /// dynamically-typed local: which builtin it is and its argument expressions,
 /// so the statement can update the map in place (the by-value call would
@@ -2027,6 +2086,92 @@ fn in_place_map_update<'a>(name: &str, value: &'a Expr, ctx: &Ctx) -> Option<(&'
         && !(name == "self_val" && ctx.self_is_ref)
         && struct_type_of(&args[0], ctx).is_none();
     (dynamic && plain).then(|| (callee_name.as_str(), args[1..].iter().collect()))
+}
+
+/// Whether `a` and `b` are the same place expression (`self.xs`, `g[0].items`).
+/// Index expressions must be literals or plain variables so that evaluating
+/// the place once instead of twice cannot change the program's behaviour.
+fn same_place(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Ident(x), Expr::Ident(y)) => x == y,
+        (Expr::FieldAccess { target: t1, field: f1 }, Expr::FieldAccess { target: t2, field: f2 }) => {
+            f1 == f2 && same_place(t1, t2)
+        }
+        (Expr::Index { target: t1, index: i1 }, Expr::Index { target: t2, index: i2 }) => {
+            same_place(t1, t2)
+                && match (i1.as_ref(), i2.as_ref()) {
+                    (Expr::Literal(l1), Expr::Literal(l2)) => l1 == l2,
+                    (Expr::Ident(x), Expr::Ident(y)) => x == y,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// For `P = push(P, v)` / `P = map_set(P, k, v)` / `P = map_remove(P, k)` where
+/// `P` is a field, element or captured variable: the statement that updates
+/// the container in place. The by-value builtins clone the container (the
+/// place still shares it) so a loop of such statements was quadratic.
+fn emit_in_place_update(indent: &str, place: &Expr, value: &Expr, ctx: &Ctx) -> Option<String> {
+    let Expr::Call { callee, args } = value else { return None };
+    let Expr::Ident(callee_name) = callee.as_ref() else { return None };
+    let want = match callee_name.as_str() {
+        "push" => 2,
+        "map_set" => 3,
+        "map_remove" => 2,
+        _ => return None,
+    };
+    if args.len() != want || ctx.funcs.contains_key(callee_name.as_str()) || !same_place(place, &args[0]) {
+        return None;
+    }
+    // Only `DynamicValue` containers: a `List`-annotated variable is a bare Vec.
+    let mut cur = place;
+    loop {
+        match cur {
+            Expr::Ident(n) => {
+                if !matches!(ctx.vars.get(n).cloned().flatten().as_deref(), None | Some("DynamicValue")) {
+                    return None;
+                }
+                break;
+            }
+            Expr::FieldAccess { target, .. } => cur = target,
+            Expr::Index { target, .. } => {
+                if is_vec_var(target, ctx) {
+                    return None;
+                }
+                cur = target;
+            }
+            _ => return None,
+        }
+    }
+    let mut pre = Vec::new();
+    let place_code = emit_place(place, ctx, &mut pre);
+    let emit_arg = |a: &Expr| strip_outer_parens(emit_expr_typed(a, ctx, Some("DynamicValue".into())));
+    let mut out = format!("{indent}{{\n");
+    let (lets, arm) = match callee_name.as_str() {
+        "push" => (
+            format!("let __ox_item = {};", emit_arg(&args[1])),
+            "DynamicValue::List(items) => items.push(__ox_item),".to_string(),
+        ),
+        "map_set" => (
+            format!("let __ox_key = {}; let __ox_val = {};", emit_arg(&args[1]), emit_arg(&args[2])),
+            "DynamicValue::Map(entries) => entries.insert(__ox_key, __ox_val),".to_string(),
+        ),
+        _ => (
+            format!("let __ox_key = {};", emit_arg(&args[1])),
+            "DynamicValue::Map(entries) => entries.remove(&__ox_key),".to_string(),
+        ),
+    };
+    let expects = if callee_name == "push" { "a List" } else { "a Map" };
+    out.push_str(&format!("{indent}    {lets}\n"));
+    for p in &pre {
+        out.push_str(&format!("{indent}    {p}\n"));
+    }
+    out.push_str(&format!(
+        "{indent}    match {place_code} {{\n{indent}        {arm}\n{indent}        other => panic!(\"type error: {callee_name}() expects {expects}, got {{:?}}\", other),\n{indent}    }};\n{indent}}}\n"
+    ));
+    Some(out)
 }
 
 fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
@@ -2524,7 +2669,7 @@ pub(crate) fn place_root(expr: &Expr) -> Option<&str> {
 
 /// Whether `stmts` assign into variable `name` (`name.f = ...`, `name[i] = ...`).
 fn assigns_field_of(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| match &s.kind {
+    stmts.iter().any(|s| nested_blocks(s).iter().any(|b| assigns_field_of(b, name)) || match &s.kind {
         StmtKind::FieldAssign { target, .. } | StmtKind::IndexAssign { target, .. } => place_root(target) == Some(name),
         StmtKind::If { then_block, else_block, .. } => {
             assigns_field_of(then_block, name) || else_block.as_ref().is_some_and(|eb| assigns_field_of(eb, name))
@@ -2537,11 +2682,11 @@ fn assigns_field_of(stmts: &[Stmt], name: &str) -> bool {
 /// The methods (by unmangled name) in one `impl` block that mutate their
 /// receiver: those assigning to a field of `self`, plus — to a fixpoint —
 /// those calling such a method on `self`.
-pub(crate) fn mutating_methods_of(methods: &[FunctionDef]) -> HashSet<String> {
+pub(crate) fn mutating_methods_of(methods: &[&FunctionDef]) -> HashSet<String> {
     let mut mutating = HashSet::new();
     loop {
         let before = mutating.len();
-        for fd in methods {
+        for fd in methods.iter().copied() {
             let Some((self_name, _)) = fd.params.first() else { continue };
             if mutating.contains(&fd.name) {
                 continue;
@@ -2563,6 +2708,19 @@ pub(crate) fn mutating_methods_of(methods: &[FunctionDef]) -> HashSet<String> {
             return mutating;
         }
     }
+}
+
+/// The receiver-mutating methods of each struct, judged across ALL of its
+/// `impl` blocks (inherent and trait): a method that only calls a mutating
+/// method written in another block mutates its receiver too.
+pub(crate) fn mutating_methods_by_struct(program: &[Stmt]) -> HashMap<String, HashSet<String>> {
+    let mut by_struct: HashMap<String, Vec<&FunctionDef>> = HashMap::new();
+    for stmt in program {
+        if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
+            by_struct.entry(struct_name.clone()).or_default().extend(methods.iter());
+        }
+    }
+    by_struct.into_iter().map(|(s, ms)| (s, mutating_methods_of(&ms))).collect()
 }
 
 /// Adds to `assigned` every variable used as the receiver of a
@@ -2812,6 +2970,7 @@ pub fn transpile(program: &[Stmt]) -> String {
     // Every enum's variant names in declaration order, local ones included.
     let mut enum_orders: Vec<(String, Vec<String>)> = Vec::new();
     collect_enum_orders(program, &mut enum_orders);
+    collect_float_slots(program, &mut ctx);
 
     // First pass: collect function and method signatures.
     for stmt in program {
@@ -2851,9 +3010,15 @@ pub fn transpile(program: &[Stmt]) -> String {
             StmtKind::EnumDef { name, .. } => {
                 ctx.enums.insert(name.clone());
             }
+            StmtKind::TraitDef { name, .. } => {
+                ctx.traits.insert(name.clone());
+            }
             _ => {}
         }
     }
+
+    // Judged across all of a struct's impl blocks (inherent and trait).
+    ctx.mutating_methods = mutating_methods_by_struct(program);
 
     let mut seen = HashSet::new();
     collect_assigned(program, &mut seen, &mut ctx.assigned);
@@ -2878,10 +3043,11 @@ pub fn transpile(program: &[Stmt]) -> String {
     };
 
     let dispatch = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         emit_operator_dispatch(&ctx),
         emit_method_dispatch(&ctx),
-        emit_variant_index(&enum_orders)
+        emit_variant_index(&enum_orders),
+        emit_float_field_fn(&ctx)
     );
     let has_main = program
         .iter()
@@ -3021,32 +3187,85 @@ fn emit_operator_dispatch(ctx: &Ctx) -> String {
 /// bodies, nested blocks), as (name, variant names in declaration order).
 /// Two local enums sharing a name keep the first one's order.
 fn collect_enum_orders(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>)>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::EnumDef { name, variants, .. } => {
-                if !out.iter().any(|(n, _)| n == name) {
-                    out.push((name.clone(), variants.iter().map(|(v, _)| v.clone()).collect()));
-                }
+    walk_decls(stmts, &mut |stmt| {
+        if let StmtKind::EnumDef { name, variants, .. } = &stmt.kind {
+            if !out.iter().any(|(n, _)| n == name) {
+                out.push((name.clone(), variants.iter().map(|(v, _)| v.clone()).collect()));
             }
-            StmtKind::Fn(fd) => collect_enum_orders(&fd.body, out),
+        }
+    });
+}
+
+/// Calls `f` on every statement in `stmts`, descending into function and
+/// method bodies, `if`/`while`/`for` blocks and expression blocks, so
+/// declarations written inside functions are seen too.
+fn walk_decls(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    for stmt in stmts {
+        f(stmt);
+        match &stmt.kind {
+            StmtKind::Fn(fd) => walk_decls(&fd.body, f),
             StmtKind::ImplBlock { methods, .. } | StmtKind::ImplTraitFor { methods, .. } => {
                 for m in methods {
-                    collect_enum_orders(&m.body, out);
+                    walk_decls(&m.body, f);
                 }
             }
             StmtKind::If { then_block, else_block, .. } => {
-                collect_enum_orders(then_block, out);
+                walk_decls(then_block, f);
                 if let Some(eb) = else_block {
-                    collect_enum_orders(eb, out);
+                    walk_decls(eb, f);
                 }
             }
-            StmtKind::While { body, .. } | StmtKind::For { body, .. } => collect_enum_orders(body, out),
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => walk_decls(body, f),
             _ => {}
         }
         for block in nested_blocks(stmt) {
-            collect_enum_orders(block, out);
+            walk_decls(block, f);
         }
     }
+}
+
+/// Fills `ctx.float_fields` / `ctx.float_payloads` from every struct and
+/// enum declaration in the program.
+fn collect_float_slots(stmts: &[Stmt], ctx: &mut Ctx) {
+    let is_float = |t: &TypeAnn| matches!(rust_type_for(t).as_str(), "f64" | "f32");
+    let mut fields = HashSet::new();
+    let mut payloads = HashSet::new();
+    walk_decls(stmts, &mut |stmt| match &stmt.kind {
+        StmtKind::StructDef(sd) => {
+            for (fname, ty) in &sd.fields {
+                if ty.as_ref().is_some_and(is_float) {
+                    fields.insert((sd.name.clone(), fname.clone()));
+                }
+            }
+        }
+        StmtKind::EnumDef { name, variants, .. } => {
+            for (vname, tys) in variants {
+                for (i, t) in tys.iter().enumerate() {
+                    if is_float(t) {
+                        payloads.insert((name.clone(), vname.clone(), i));
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+    ctx.float_fields = fields;
+    ctx.float_payloads = payloads;
+}
+
+/// `__ox_is_float_field(struct, field)`: whether the field is declared
+/// `Float`; the runtime's `set_field` uses it to widen an assigned Int.
+fn emit_float_field_fn(ctx: &Ctx) -> String {
+    let mut arms: Vec<String> = ctx
+        .float_fields
+        .iter()
+        .map(|(s, f)| format!("        (\"{s}\", \"{f}\") => true,\n"))
+        .collect();
+    arms.sort();
+    format!(
+        "#[allow(dead_code)]\nfn __ox_is_float_field(struct_name: &str, field: &str) -> bool {{\n    match (struct_name, field) {{\n{}        _ => false,\n    }}\n}}\n",
+        arms.concat()
+    )
 }
 
 /// `__ox_variant_index(enum, variant)`: a variant's position in its enum's
@@ -3074,10 +3293,6 @@ fn emit_variant_index(enum_orders: &[(String, Vec<String>)]) -> String {
 /// indistinguishable once resolved, since dispatch is static) in `ctx`,
 /// along with which of them mutate their receiver.
 fn register_impl_methods(struct_name: &str, methods: &[FunctionDef], ctx: &mut Ctx) {
-    ctx.mutating_methods
-        .entry(struct_name.to_string())
-        .or_default()
-        .extend(mutating_methods_of(methods));
     let entry = ctx.methods.entry(struct_name.to_string()).or_default();
     for fd in methods {
         let param_tys: Vec<String> = fd
@@ -3114,10 +3329,6 @@ fn emit_impl_methods(
     out: &mut String,
     indent: &str,
 ) {
-    ctx.mutating_methods
-        .entry(struct_name.to_string())
-        .or_default()
-        .extend(mutating_methods_of(methods));
     for fd in methods {
         let mut method_fd = fd.clone();
         method_fd.name = format!("{struct_name}_{}", fd.name);
@@ -3185,7 +3396,10 @@ fn emit_stmt(
             // the new value (a stale entry made `p.get()` call `P_get` on an Int).
             // A re-`let` is a reassignment, so like `Assign` it may only keep a
             // type every value agrees on; a fresh `let` may introduce one.
-            let annotated = ty.as_ref().filter(|t| rust_type_for(t) == "DynamicValue").map(|t| t.base_name().to_string());
+            let annotated = ty
+                .as_ref()
+                .filter(|t| rust_type_for(t) == "DynamicValue" && !ctx.traits.contains(t.base_name()))
+                .map(|t| t.base_name().to_string());
             let new_type = annotated.or(new_struct);
             if already_declared_before && new_type != ctx.var_struct_types.get(name).cloned() {
                 ctx.var_struct_types.remove(name);
@@ -3237,6 +3451,19 @@ fn emit_stmt(
                 let item = strip_outer_parens(emit_expr_typed(item, ctx, Some("DynamicValue".into())));
                 out.push_str(&format!(
                     "{indent}{{\n{indent}    let __ox_item = {item};\n{indent}    match &mut {name} {{\n{indent}        DynamicValue::List(items) => items.push(__ox_item),\n{indent}        other => panic!(\"type error: push() expects a List, got {{:?}}\", other),\n{indent}    }}\n{indent}}}\n"
+                ));
+                return;
+            }
+            if ctx.mutable_captures.contains(name) || (name == "self_val" && ctx.self_is_ref) {
+                if let Some(code) = emit_in_place_update(indent, &Expr::Ident(name.clone()), value, ctx) {
+                    out.push_str(&code);
+                    return;
+                }
+            }
+            if let Some(rhs) = in_place_add_rhs(name, value, ctx) {
+                let rhs = strip_outer_parens(emit_expr_typed(rhs, ctx, Some("DynamicValue".into())));
+                out.push_str(&format!(
+                    "{indent}{{\n{indent}    let __ox_rhs = {rhs};\n{indent}    if let (DynamicValue::Str(__ox_a), DynamicValue::Str(__ox_b)) = (&mut {name}, &__ox_rhs) {{\n{indent}        __ox_a.push_str(__ox_b);\n{indent}    }} else {{\n{indent}        let __ox_l = std::mem::replace(&mut {name}, DynamicValue::None);\n{indent}        {name} = __ox_l + __ox_rhs;\n{indent}    }}\n{indent}}}\n"
                 ));
                 return;
             }
@@ -3357,6 +3584,30 @@ fn emit_stmt(
                 "{indent}{val};\n",
                 val = emit_expr(e, ctx)
             ));
+        }
+        StmtKind::FieldAssign { target, field, value }
+            if emit_in_place_update(
+                indent,
+                &Expr::FieldAccess { target: target.clone(), field: field.clone() },
+                value,
+                ctx,
+            )
+            .is_some() =>
+        {
+            let place = Expr::FieldAccess { target: target.clone(), field: field.clone() };
+            out.push_str(&emit_in_place_update(indent, &place, value, ctx).unwrap());
+        }
+        StmtKind::IndexAssign { target, index, value }
+            if emit_in_place_update(
+                indent,
+                &Expr::Index { target: target.clone(), index: Box::new(index.clone()) },
+                value,
+                ctx,
+            )
+            .is_some() =>
+        {
+            let place = Expr::Index { target: target.clone(), index: Box::new(index.clone()) };
+            out.push_str(&emit_in_place_update(indent, &place, value, ctx).unwrap());
         }
         StmtKind::IndexAssign { target, index, value } => {
             // The value and every index are evaluated into temporaries first,
@@ -3601,6 +3852,8 @@ fn emit_fn(
     out.push_str(&format!("{indent}    __ox_stack_check();\n"));
 
     let mut inner_ctx = Ctx::new();
+    // Before `enter_fn`, which consults the trait names for parameter types.
+    inner_ctx.traits = parent.traits.clone();
     inner_ctx.enter_fn(&fd.name, &fd.params, &fd.type_params, return_type.clone());
     if let Some(struct_name) = self_struct {
         inner_ctx.var_struct_types.insert("self_val".to_string(), struct_name.to_string());
@@ -3615,6 +3868,9 @@ fn emit_fn(
     }
     inner_ctx.method_return_structs = parent.method_return_structs.clone();
     inner_ctx.enums = parent.enums.clone();
+    inner_ctx.traits = parent.traits.clone();
+    inner_ctx.float_fields = parent.float_fields.clone();
+    inner_ctx.float_payloads = parent.float_payloads.clone();
     inner_ctx.mutating_methods = parent.mutating_methods.clone();
     inner_ctx.self_is_ref = self_is_ref;
     inner_ctx.assigned = parent.assigned.clone();
@@ -4091,7 +4347,10 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             let fields_str: Vec<String> = fields
                 .iter()
                 .map(|(fname, fval)| {
-                    let v = emit_expr_typed(fval, ctx, Some("DynamicValue".into()));
+                    let mut v = emit_expr_typed(fval, ctx, Some("DynamicValue".into()));
+                    if ctx.float_fields.contains(&(name.clone(), fname.clone())) {
+                        v = format!("({v}).widen_int()");
+                    }
                     format!("(\"{fname}\".to_string(), {v})")
                 })
                 .collect();
@@ -4126,7 +4385,15 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             }
             let args_str: Vec<String> = args
                 .iter()
-                .map(|a| emit_arg(a, ctx, Some("DynamicValue".into())))
+                .enumerate()
+                .map(|(i, a)| {
+                    let v = emit_arg(a, ctx, Some("DynamicValue".into()));
+                    if ctx.float_payloads.contains(&(enum_name.clone(), variant.clone(), i)) {
+                        format!("({v}).widen_int()")
+                    } else {
+                        v
+                    }
+                })
                 .collect();
             format!(
                 "DynamicValue::Enum(\"{enum_name}\".to_string(), \"{variant}\".to_string(), vec![{}])",
@@ -4177,6 +4444,9 @@ fn emit_lambda(params: &[String], body: &[Stmt], ctx: &Ctx) -> String {
     inner_ctx.methods = ctx.methods.clone();
     inner_ctx.method_return_structs = ctx.method_return_structs.clone();
     inner_ctx.enums = ctx.enums.clone();
+    inner_ctx.traits = ctx.traits.clone();
+    inner_ctx.float_fields = ctx.float_fields.clone();
+    inner_ctx.float_payloads = ctx.float_payloads.clone();
     inner_ctx.mutating_methods = ctx.mutating_methods.clone();
     for name in &free {
         if let Some(ty) = ctx.vars.get(name) {

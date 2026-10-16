@@ -341,6 +341,11 @@ fn fold_expr(expr: &mut Expr, ev: &Evaluator) {
         }
     }
     if let Some(value) = ev.call(name, &lits, 0, &mut 0) {
+        // `inf` and `NaN` have no literal form in the generated Rust; leave
+        // the call and let the runtime produce them.
+        if matches!(value, Literal::Float(f) if !f.is_finite()) {
+            return;
+        }
         *expr = Expr::Literal(value);
     }
 }
@@ -621,10 +626,9 @@ fn cast(value: &Literal, target: &str) -> Option<Literal> {
             Int(n) => Some(Str(n.to_string())),
             // Matches the runtime's `to_string` for floats, which always
             // shows at least one decimal place for a whole number.
-            Float(f) => Some(Str(if (f - f.round()).abs() < 1e-9 {
-                format!("{f:.1}")
-            } else {
-                format!("{f}")
+            Float(f) => Some(Str({
+                let s = format!("{f}");
+                if f.is_finite() && !s.contains('.') { format!("{s}.0") } else { s }
             })),
             Str(s) => Some(Str(s.clone())),
             Bool(b) => Some(Str(b.to_string())),
@@ -701,6 +705,14 @@ mod tests {
             "const fn big() -> Int { return 9223372036854775807 + 1 }\nfn main() { print(big()) }",
         );
         assert_eq!(got, None, "an overflow must stay a runtime panic");
+    }
+
+    #[test]
+    fn declines_to_fold_a_non_finite_float() {
+        for body in ["x / 0.0", "x / x * 0.0 / 0.0", "(x + 1.0) * 1e200 * 1e200"] {
+            let src = format!("const fn f(x: Float) -> Float {{ return {body} }}\nfn main() {{ print(f(0.0)) }}");
+            assert_eq!(folded_print_arg(&src), None, "{body}");
+        }
     }
 
     #[test]
