@@ -27,6 +27,13 @@ enum Ty {
     Unknown,
 }
 
+/// Whether `expr` is a call to a top-level function declared to return a
+/// tuple (and not to a variable of the same name).
+fn returns_tuple(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+        if matches!(callee.as_ref(), Expr::Ident(f) if scope.tuple_fns.contains(f) && !scope.vars.contains_key(f)))
+}
+
 /// A category as prose for diagnostics: `an Int`, `a String`, ...
 fn a_ty(t: Ty) -> &'static str {
     match t {
@@ -100,6 +107,10 @@ struct Scope {
     /// annotation), so assigning into one by index is reported at compile
     /// time. Like `inferred`, only the flow scope maintains it.
     tuple_vars: std::collections::HashSet<String>,
+    /// Top-level functions declared to return a tuple (`-> (Int, Int)`), so
+    /// `let t = f()` marks `t` in `tuple_vars`. `funcs` can't answer this:
+    /// `rust_type_for` collapses a tuple type to `"DynamicValue"`.
+    tuple_fns: std::rc::Rc<std::collections::HashSet<String>>,
     /// name -> (param Rust types, return Rust type), mirroring
     /// `transpiler::Ctx::funcs`.
     funcs: std::rc::Rc<HashMap<String, (Vec<String>, String)>>,
@@ -210,6 +221,7 @@ impl Scope {
             inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
             tuple_vars: std::collections::HashSet::new(),
+            tuple_fns: std::rc::Rc::new(std::collections::HashSet::new()),
             var_enum_types: HashMap::new(),
             funcs: std::rc::Rc::new(HashMap::new()),
             structs: std::rc::Rc::new(structs),
@@ -357,6 +369,15 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
     let mut scope = Scope::new();
     register_fn_signatures(program, std::rc::Rc::make_mut(&mut scope.funcs));
+    scope.tuple_fns = std::rc::Rc::new(
+        program
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Fn(fd) if matches!(fd.return_type, Some(crate::ast::TypeAnn::Tuple(_))) => Some(fd.name.clone()),
+                _ => None,
+            })
+            .collect(),
+    );
     register_struct_defs(program, std::rc::Rc::make_mut(&mut scope.structs));
     register_methods(program, std::rc::Rc::make_mut(&mut scope.methods), std::rc::Rc::make_mut(&mut scope.method_return_structs), std::rc::Rc::make_mut(&mut scope.method_operand_types));
     for stmt in program {
@@ -1187,19 +1208,44 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     ));
                 }
             }
-            if matches!(value, Expr::Tuple(_)) || matches!(ty, Some(crate::ast::TypeAnn::Tuple(_))) {
-                scope.tuple_vars.insert(name.clone());
-            } else {
+            let tuple_value = matches!(value, Expr::Tuple(_))
+                || matches!(ty, Some(crate::ast::TypeAnn::Tuple(_)))
+                || returns_tuple(value, scope);
+            // A re-`let` is a reassignment (maybe in one branch of an `if`):
+            // it can keep the tuple mark, only a fresh `let` can add it.
+            if !tuple_value {
                 scope.tuple_vars.remove(name);
+            } else if !scope.vars.contains_key(name) {
+                scope.tuple_vars.insert(name.clone());
             }
-            if let Expr::StructInit { name: sname, .. } = value {
-                scope.var_struct_types.insert(name.clone(), sname.clone());
+            // Re-`let` rebinds the name, so drop what it held before (a stale
+            // struct type made `p.get()` resolve on a value that's now an Int).
+            // Mirrors the transpiler's `StmtKind::Let` arm.
+            let new_struct = struct_type_of(value, scope);
+            let prior_struct = scope.var_struct_types.remove(name);
+            let prior_enum = scope.var_enum_types.remove(name);
+            // A re-`let` of a bound name is a reassignment that may sit in one
+            // branch of an `if`: keep only a type every value agrees on.
+            if scope.vars.contains_key(name) {
+                let enum_of_value = match value {
+                    Expr::EnumInit { enum_name, .. } => Some(enum_name.clone()),
+                    _ => ty.as_ref().map(|t| t.base_name().to_string()).filter(|n| scope.enums.contains_key(n)),
+                };
+                let struct_of_value = ty.as_ref().map(|t| t.base_name().to_string()).filter(|n| scope.structs.contains_key(n)).or(new_struct);
+                if let Some(s) = prior_struct.filter(|s| struct_of_value.as_ref() == Some(s)) {
+                    scope.var_struct_types.insert(name.clone(), s);
+                }
+                if let Some(e) = prior_enum.filter(|e| enum_of_value.as_ref() == Some(e)) {
+                    scope.var_enum_types.insert(name.clone(), e);
+                }
+            } else if let Some(t) = ty {
+                scope.track_named_type(name, t);
+            } else if let Some(sname) = new_struct {
+                scope.var_struct_types.insert(name.clone(), sname);
             } else if let Expr::EnumInit { enum_name, .. } = value {
                 if scope.enums.contains_key(enum_name) {
                     scope.var_enum_types.insert(name.clone(), enum_name.clone());
                 }
-            } else if let Some(t) = ty {
-                scope.track_named_type(name, t);
             }
             if ann_ty.is_none() {
                 // Re-`let`ting a bound name reassigns it, so merge with what it held.
@@ -1217,9 +1263,23 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
-            if matches!(value, Expr::Tuple(_)) {
-                scope.tuple_vars.insert(name.clone());
-            } else {
+            // Keep a static struct/enum type only while every value given to the
+            // variable agrees (mirrors the transpiler's `StmtKind::Assign` arm);
+            // an assignment can't introduce one, since it may sit in one branch
+            // of an `if`. An annotated variable keeps its declared type.
+            if matches!(scope.vars.get(name), Some(None)) {
+                if struct_type_of(value, scope) != scope.var_struct_types.get(name).cloned() {
+                    scope.var_struct_types.remove(name);
+                }
+                let same_enum = matches!(value, Expr::EnumInit { enum_name, .. }
+                    if scope.var_enum_types.get(name) == Some(enum_name));
+                if !same_enum {
+                    scope.var_enum_types.remove(name);
+                }
+            }
+            // Like the struct type below: an assignment may sit in one branch
+            // of an `if`, so it can keep the tuple mark but never add it.
+            if !(matches!(value, Expr::Tuple(_)) || returns_tuple(value, scope)) {
                 scope.tuple_vars.remove(name);
             }
             if matches!(scope.vars.get(name), Some(None)) {
@@ -1270,6 +1330,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             let mut inner = Scope::new();
             inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
             inner.funcs = scope.funcs.clone();
+            inner.tuple_fns = scope.tuple_fns.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
@@ -1536,6 +1597,7 @@ fn check_impl_methods(
         let mut inner = Scope::new();
             inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
         inner.funcs = scope.funcs.clone();
+        inner.tuple_fns = scope.tuple_fns.clone();
         inner.structs = scope.structs.clone();
         inner.methods = scope.methods.clone();
         inner.method_return_structs = scope.method_return_structs.clone();
@@ -1693,6 +1755,7 @@ fn check_default_method(
     let mut inner = Scope::new();
     inner.ret_category = fd.return_type.as_ref().map(ann_category).unwrap_or(Ty::Unknown);
     inner.funcs = scope.funcs.clone();
+    inner.tuple_fns = scope.tuple_fns.clone();
     inner.structs = scope.structs.clone();
     inner.methods = scope.methods.clone();
     inner.method_return_structs = scope.method_return_structs.clone();
@@ -2281,6 +2344,14 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 // valid as long as some struct defines the method with a
                 // matching argument count.
                 None => {
+                    let recv_ty = scope.category_of(receiver);
+                    if recv_ty != Ty::Unknown {
+                        push_diag(errors, span, format!(
+                            "cannot call method `{method}` on {}: only struct values have methods",
+                            a_ty(recv_ty)
+                        ));
+                        return;
+                    }
                     if let Expr::Ident(var) = receiver.as_ref()
                         && let Some(traits) = scope.type_bounds.get(var)
                     {
@@ -2321,6 +2392,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             // `var_struct_types` are cloned in rather than left empty.
             let mut inner = Scope::new();
             inner.funcs = scope.funcs.clone();
+            inner.tuple_fns = scope.tuple_fns.clone();
             inner.structs = scope.structs.clone();
             inner.methods = scope.methods.clone();
             inner.method_return_structs = scope.method_return_structs.clone();
@@ -3025,7 +3097,9 @@ assert(true, "ok")"#);
         );
         assert!(errors.is_empty(), "{errors:?}");
         let errors = check_source("let p = 1\nprint(p.nobody())");
-        assert!(errors.iter().any(|e| e.contains("no struct defines a method `nobody`")));
+        assert!(errors.iter().any(|e| e.contains("cannot call method `nobody` on an Int")), "{errors:?}");
+        let errors = check_source("fn mk() {\n    return 1\n}\nlet p = mk()\nprint(p.nobody())");
+        assert!(errors.iter().any(|e| e.contains("no struct defines a method `nobody`")), "{errors:?}");
     }
 
     #[test]

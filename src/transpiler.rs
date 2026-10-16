@@ -676,7 +676,12 @@ impl PartialOrd for DynamicValue {
                 if an != bn {
                     unordered(self, other);
                 }
-                (av, ap).partial_cmp(&(bv, bp))
+                // Variants order as declared (`Red < Green < Blue`), then by
+                // payload; `__ox_variant_index` is generated per program.
+                match (__ox_variant_index(an, av), __ox_variant_index(bn, bv)) {
+                    (Some(ai), Some(bi)) => (ai, ap).partial_cmp(&(bi, bp)),
+                    _ => (av, ap).partial_cmp(&(bv, bp)),
+                }
             }
             (V::Map(a), V::Map(b)) => a.partial_cmp(b),
             (V::Function(a), V::Function(b)) => a.partial_cmp(b),
@@ -1113,10 +1118,12 @@ fn __ox_cmp(a: &DynamicValue, b: &DynamicValue) -> std::cmp::Ordering {
         | (DynamicValue::Int(_), DynamicValue::Float(_)) => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Equal),
         // Structs of one type order by their `__lt__` (or field by field without one).
         (DynamicValue::Struct(x, _), DynamicValue::Struct(y, _)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
-        // Lists and tuples order element by element, as `<` does.
+        // Lists and tuples order element by element, and one enum's values
+        // by declaration order, as `<` does.
         (DynamicValue::List(_), DynamicValue::List(_)) | (DynamicValue::Tuple(_), DynamicValue::Tuple(_)) => {
             a.partial_cmp(b).unwrap_or(Equal)
         }
+        (DynamicValue::Enum(x, ..), DynamicValue::Enum(y, ..)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
         _ => panic!("sort(): can't order {:?} against {:?}", a, b),
     }
 }
@@ -2802,6 +2809,9 @@ pub fn transpile(program: &[Stmt]) -> String {
     let header = runtime_header();
     let mut ctx = Ctx::new();
     let mut body = String::new();
+    // Every enum's variant names in declaration order, local ones included.
+    let mut enum_orders: Vec<(String, Vec<String>)> = Vec::new();
+    collect_enum_orders(program, &mut enum_orders);
 
     // First pass: collect function and method signatures.
     for stmt in program {
@@ -2867,7 +2877,12 @@ pub fn transpile(program: &[Stmt]) -> String {
         ""
     };
 
-    let dispatch = format!("{}\n{}", emit_operator_dispatch(&ctx), emit_method_dispatch(&ctx));
+    let dispatch = format!(
+        "{}\n{}\n{}",
+        emit_operator_dispatch(&ctx),
+        emit_method_dispatch(&ctx),
+        emit_variant_index(&enum_orders)
+    );
     let has_main = program
         .iter()
         .any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native));
@@ -3002,6 +3017,59 @@ fn emit_operator_dispatch(ctx: &Ctx) -> String {
     )
 }
 
+/// Every `enum` declared anywhere in `stmts` (top level, function and method
+/// bodies, nested blocks), as (name, variant names in declaration order).
+/// Two local enums sharing a name keep the first one's order.
+fn collect_enum_orders(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>)>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::EnumDef { name, variants, .. } => {
+                if !out.iter().any(|(n, _)| n == name) {
+                    out.push((name.clone(), variants.iter().map(|(v, _)| v.clone()).collect()));
+                }
+            }
+            StmtKind::Fn(fd) => collect_enum_orders(&fd.body, out),
+            StmtKind::ImplBlock { methods, .. } | StmtKind::ImplTraitFor { methods, .. } => {
+                for m in methods {
+                    collect_enum_orders(&m.body, out);
+                }
+            }
+            StmtKind::If { then_block, else_block, .. } => {
+                collect_enum_orders(then_block, out);
+                if let Some(eb) = else_block {
+                    collect_enum_orders(eb, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => collect_enum_orders(body, out),
+            _ => {}
+        }
+        for block in nested_blocks(stmt) {
+            collect_enum_orders(block, out);
+        }
+    }
+}
+
+/// `__ox_variant_index(enum, variant)`: a variant's position in its enum's
+/// declaration, which is how `<` and `sort` order enum values. Covers every
+/// enum the program declares plus the built-in `Result` and `Option`.
+fn emit_variant_index(enum_orders: &[(String, Vec<String>)]) -> String {
+    let mut arms = String::new();
+    let builtins = [
+        ("Result".to_string(), vec!["Ok".to_string(), "Err".to_string()]),
+        ("Option".to_string(), vec!["Some".to_string(), "None".to_string()]),
+    ];
+    let user_names: HashSet<&str> = enum_orders.iter().map(|(n, _)| n.as_str()).collect();
+    let builtins_unshadowed = builtins.iter().filter(|(n, _)| !user_names.contains(n.as_str()));
+    for (name, variants) in enum_orders.iter().chain(builtins_unshadowed) {
+        for (i, v) in variants.iter().enumerate() {
+            arms.push_str(&format!("        (\"{name}\", \"{v}\") => Some({i}),\n"));
+        }
+    }
+    format!(
+        "#[allow(dead_code)]\nfn __ox_variant_index(enum_name: &str, variant: &str) -> Option<usize> {{\n    match (enum_name, variant) {{\n{arms}        _ => None,\n    }}\n}}\n"
+    )
+}
+
 /// Registers one impl block's methods (inherent or trait — they're
 /// indistinguishable once resolved, since dispatch is static) in `ctx`,
 /// along with which of them mutate their receiver.
@@ -3085,6 +3153,8 @@ fn emit_stmt(
 ) {
     match &stmt.kind {
         StmtKind::Let { name, ty, value } => {
+            let new_struct = struct_type_of(value, ctx);
+            let already_declared_before = ctx.vars.contains_key(name);
             let rust_ty = ty
                 .as_ref()
                 .map(|t| rust_type_for(t))
@@ -3111,12 +3181,19 @@ fn emit_stmt(
                     ctx.vars.insert(name.clone(), None);
                 }
             }
-            if let Expr::StructInit { name: sname, .. } = value {
-                ctx.var_struct_types.insert(name.clone(), sname.clone());
-            } else if let Some(t) = ty {
-                if rust_type_for(t) == "DynamicValue" {
-                    ctx.var_struct_types.insert(name.clone(), t.base_name().to_string());
-                }
+            // Re-`let` rebinds the name: what it held before says nothing about
+            // the new value (a stale entry made `p.get()` call `P_get` on an Int).
+            // A re-`let` is a reassignment, so like `Assign` it may only keep a
+            // type every value agrees on; a fresh `let` may introduce one.
+            let annotated = ty.as_ref().filter(|t| rust_type_for(t) == "DynamicValue").map(|t| t.base_name().to_string());
+            let new_type = annotated.or(new_struct);
+            if already_declared_before && new_type != ctx.var_struct_types.get(name).cloned() {
+                ctx.var_struct_types.remove(name);
+            } else if !already_declared_before {
+                match new_type {
+                    Some(s) => ctx.var_struct_types.insert(name.clone(), s),
+                    None => ctx.var_struct_types.remove(name),
+                };
             }
         }
         StmtKind::Fn(fd) => {
@@ -3146,6 +3223,12 @@ fn emit_stmt(
             }
         }
         StmtKind::Assign { name, value } => {
+            // Keep a variable's static struct type only while every value it
+            // is given has that same type. An assignment may sit in one branch
+            // of an `if`, so it can never introduce a type, only drop one.
+            if struct_type_of(value, ctx) != ctx.var_struct_types.get(name).cloned() {
+                ctx.var_struct_types.remove(name);
+            }
             // `xs = push(xs, v)` rebuilds the list on every call when it goes
             // through the by-value `push` (the old list is cloned to survive
             // the call), which makes a push loop quadratic. Since the result

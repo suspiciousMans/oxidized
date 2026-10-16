@@ -29,6 +29,15 @@ fn real_main() {
         process::exit(1);
     }
 
+    // `--help` right after `oxidized` or after a command (before any file:
+    // `oxidized run prog.ox --help` still hands `--help` to the program).
+    let is_help = |a: &str| matches!(a, "-h" | "--help" | "help");
+    let commands = ["build", "run", "check", "fmt", "test", "lsp", "repl", "doc", "init"];
+    if is_help(&args[1]) || (commands.contains(&args[1].as_str()) && args.get(2).is_some_and(|a| a == "-h" || a == "--help")) {
+        print_usage();
+        process::exit(0);
+    }
+
     match args[1].as_str() {
         "build" => cmd_build(&args[2..]),
         "run" => cmd_run(&args[2..]),
@@ -59,6 +68,10 @@ fn print_usage() {
     eprintln!("  oxidized check <file.ox> [--json]           typecheck only (--json for JSON diagnostics)");
     eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
     eprintln!("  oxidized test <file.ox|dir>... [--filter s] [--nocapture]  run every `fn test_*()`");
+    eprintln!("  oxidized doc <file.ox>                     render `///` doc comments as markdown");
+    eprintln!("  oxidized repl                              read-eval-print loop");
+    eprintln!("  oxidized lsp                               language server on stdin/stdout");
+    eprintln!("  oxidized init [--name <pkg>]               create ox.toml and src/lib.ox here");
     eprintln!();
     eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
     eprintln!("             instead of Rust source; with `run`: compile to WASM and");
