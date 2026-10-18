@@ -24,6 +24,12 @@ fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
         .map_err(|e| format!("parse error: {e}"))
 }
 
+/// A `mock fn` only exists under `oxidized test` (see `compile_tests_file`);
+/// everywhere else it is ignored, so it can sit next to the native it replaces.
+fn drop_mocks(program: &mut Vec<Stmt>) {
+    program.retain(|s| !matches!(&s.kind, StmtKind::Fn(fd) if fd.is_mock));
+}
+
 fn check_program(program: &mut [Stmt]) -> Result<(), String> {
     // Only declarations can live at the top level of a program; anything
     // else would otherwise surface as a `rustc` "expected item" error.
@@ -86,6 +92,7 @@ fn check_program(program: &mut [Stmt]) -> Result<(), String> {
 /// `check_file` for source that uses `import`.
 fn parse_and_check(source: &str) -> Result<Vec<Stmt>, String> {
     let mut program = parse_source(source)?;
+    drop_mocks(&mut program);
     check_program(&mut program)?;
     Ok(program)
 }
@@ -303,12 +310,15 @@ fn parse_file_with_imports(
         }
         if let Some(name) = top_level_name(&stmt) {
             if let Some(origin) = seen_names.get(name) {
+                // The later definition is the one reported, with its position.
+                let at = format!(" at line {}, col {}", stmt.span.line, stmt.span.col);
                 return Err(if origin == path {
-                    format!("duplicate top-level name `{name}` defined twice in {}", path.display())
+                    format!("duplicate top-level name `{name}` defined twice{at} — in {}", path.display())
                 } else {
                     format!(
-                        "duplicate top-level name `{name}` defined in both {} and {}",
+                        "duplicate top-level name `{name}` defined in both {} and {}{at} — in {}",
                         origin.display(),
+                        path.display(),
                         path.display()
                     )
                 });
@@ -555,6 +565,7 @@ fn compile_file_impl(path: &Path, need_main: bool) -> Result<String, String> {
         visited.insert(canonical);
     }
     let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    drop_mocks(&mut program);
     check_program(&mut program)?;
     if need_main {
         require_main(&program)?;
@@ -570,6 +581,7 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         visited.insert(canonical);
     }
     let mut program = parse_file_with_imports(path, &mut visited, &mut HashMap::new(), &mut HashMap::new())?;
+    drop_mocks(&mut program);
     check_program(&mut program)
 }
 
@@ -681,6 +693,7 @@ pub fn run_captured(bin_path: &Path) -> io::Result<Output> {
 /// `name`) with streamed output, forwarding the program's exit status.
 /// Shared by the two `compile_and_run_*` entry points below.
 fn write_compile_and_run(rust_source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
+    let name = &crate_safe_name(name);
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
     let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
     std::fs::write(&rs_path, rust_source).map_err(|e| e.to_string())?;
@@ -699,6 +712,46 @@ pub fn compile_and_run_source(source: &str, work_dir: &Path, name: &str) -> Resu
     write_compile_and_run(&rust_source, work_dir, name)
 }
 
+/// A file stem as a name rustc accepts for a crate: `foo.bar.ox` would
+/// otherwise name the crate `foo.bar`.
+fn crate_safe_name(name: &str) -> String {
+    let mut out: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Like `compile_and_run_source`, but captures what the program prints: the
+/// REPL replays earlier inputs on every evaluation and needs to show only the
+/// output of the newest one. Returns the exit status, stdout and stderr.
+pub fn compile_and_run_source_captured(
+    source: &str,
+    work_dir: &Path,
+    name: &str,
+) -> Result<(ExitStatus, String, String), String> {
+    let rust_source = compile_impl(source, true)?;
+    let name = &crate_safe_name(name);
+    std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+    let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
+    std::fs::write(&rs_path, &rust_source).map_err(|e| e.to_string())?;
+    let bin_path = work_dir.join(format!("_ox_bin_{name}"));
+    // rustc's own diagnostics for a failing build go to stderr as usual.
+    let status = rustc_compile(&rs_path, &bin_path).map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("rustc failed compiling the generated code for '{name}'"));
+    }
+    let out = with_program_name(&mut std::process::Command::new(&bin_path))
+        .args(program_args())
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok((
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
 /// The full `run` pipeline for a real file on disk, supporting `import`
 /// (resolved relative to `path`) via `compile_file`.
 pub fn compile_and_run_file(path: &Path, work_dir: &Path) -> Result<ExitStatus, String> {
@@ -713,6 +766,7 @@ pub fn compile_and_run_file(path: &Path, work_dir: &Path) -> Result<ExitStatus, 
 /// Like `write_compile_and_run`, but compiles to a WASM module and runs it
 /// under Node's WASI host instead of running a native binary directly.
 fn write_compile_and_run_wasm(rust_source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
+    let name = &crate_safe_name(name);
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
     let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
     std::fs::write(&rs_path, rust_source).map_err(|e| e.to_string())?;
@@ -830,6 +884,49 @@ fn is_test_fn(fd: &FunctionDef) -> bool {
     fd.name.starts_with("test_") && fd.params.is_empty() && fd.type_params.is_empty() && !fd.is_native
 }
 
+/// Every `mock fn` must replace a `fn native` of the same name with the same
+/// signature: a mismatch would otherwise surface as a rustc error in the
+/// generated test program, and a mock with no native would silently do nothing.
+/// Mocks have already been renamed to `__oxmock_<name>` by `compile_tests_file`.
+fn validate_mocks(program: &[Stmt]) -> Result<(), String> {
+    let sig = |fd: &FunctionDef| -> String {
+        let params: Vec<String> = fd
+            .params
+            .iter()
+            .map(|(_, t)| t.as_ref().map_or("?".to_string(), |t| t.to_string()))
+            .collect();
+        match &fd.return_type {
+            Some(r) => format!("({}) -> {}", params.join(", "), r),
+            None => format!("({})", params.join(", ")),
+        }
+    };
+    for s in program {
+        let StmtKind::Fn(mock) = &s.kind else { continue };
+        let Some(name) = mock.name.strip_prefix("__oxmock_").filter(|_| mock.is_mock) else { continue };
+        let native = program.iter().find_map(|n| match &n.kind {
+            StmtKind::Fn(fd) if fd.is_native && fd.name == name => Some(fd),
+            _ => None,
+        });
+        let at = format!(" at line {}, col {}", s.span.line, s.span.col);
+        match native {
+            None => {
+                return Err(format!(
+                    "type error: `mock fn {name}` has no matching `fn native {name}` to replace{at}"
+                ))
+            }
+            Some(native) if sig(native) != sig(mock) => {
+                return Err(format!(
+                    "type error: `mock fn {name}` must match the native's signature: expected `fn {name}{}`, found `fn {name}{}`{at}",
+                    sig(native),
+                    sig(mock)
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Transpiles `path` (resolving imports) for testing. Returns the Rust source
 /// ending in the test harness, plus the discovered test names in source order.
 pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> {
@@ -849,6 +946,7 @@ pub fn compile_tests_file(path: &Path) -> Result<(String, Vec<String>), String> 
         }
     }
     
+    validate_mocks(&program)?;
     check_program(&mut program)?;
     let tests: Vec<String> = program
         .iter()
@@ -1130,8 +1228,14 @@ pub fn run_tests_file(path: &Path, filter: Option<&str>) -> Result<Vec<TestOutco
 
 /// Parse and check a source without file imports (used by LSP).
 /// Returns the parsed AST if successful, or an error string.
+/// Parses without checking: enough for an outline of a file that has type errors.
+pub fn parse_for_outline(source: &str) -> Result<Vec<crate::ast::Stmt>, String> {
+    parse_source(source)
+}
+
 pub fn parse_and_check_for_lsp(source: &str) -> Result<Vec<crate::ast::Stmt>, String> {
     let mut program = parse_source(source)?;
+    drop_mocks(&mut program);
     check_program(&mut program)?;
     Ok(program)
 }

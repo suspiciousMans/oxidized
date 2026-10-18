@@ -500,6 +500,11 @@ fn cmd_init(args: &[String]) {
         i += 1;
     }
 
+    if pkg_name.is_empty() || !pkg_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        eprintln!(" oxidized: invalid package name {pkg_name:?}: use letters, digits, `_` and `-`");
+        process::exit(1);
+    }
+
     // Create src/ directory.
     if let Err(e) = fs::create_dir("src") {
         eprintln!(" oxidized: cannot create src/: {}", e);

@@ -21,15 +21,37 @@ pub fn generate_markdown(program: &[Stmt], source: &str) -> String {
     let mut output = String::from("# Documentation
 
 ");
-    for stmt in program {
-        let (kind, name) = match &stmt.kind {
-            crate::ast::StmtKind::Fn(fd) => ("fn", fd.name.clone()),
-            crate::ast::StmtKind::StructDef(sd) => ("struct", sd.name.clone()),
-            crate::ast::StmtKind::EnumDef { name, .. } => ("enum", name.clone()),
-            crate::ast::StmtKind::TraitDef { name, .. } => ("trait", name.clone()),
-            _ => continue,
-        };
-        let line = stmt.span.line;
+    // (kind, name, 1-based line) of everything to document, in source order.
+    let mut entries: Vec<(&str, String, usize)> = Vec::new();
+    for (i, stmt) in program.iter().enumerate() {
+        match &stmt.kind {
+            crate::ast::StmtKind::Fn(fd) => entries.push(("fn", fd.name.clone(), stmt.span.line)),
+            crate::ast::StmtKind::StructDef(sd) => entries.push(("struct", sd.name.clone(), stmt.span.line)),
+            crate::ast::StmtKind::EnumDef { name, .. } => entries.push(("enum", name.clone(), stmt.span.line)),
+            crate::ast::StmtKind::TraitDef { name, .. } => entries.push(("trait", name.clone(), stmt.span.line)),
+            crate::ast::StmtKind::ImplBlock { struct_name, methods }
+            | crate::ast::StmtKind::ImplTraitFor { struct_name, methods, .. } => {
+                // Methods carry no position of their own: find each `fn name(`
+                // between the `impl` line and the next top-level item.
+                let first = stmt.span.line;
+                let last = program.get(i + 1).map_or(lines.len() + 1, |n| n.span.line);
+                for m in methods {
+                    let needle = format!("fn {}", m.name);
+                    let found = (first..last).find(|&l| {
+                        lines.get(l.wrapping_sub(1)).is_some_and(|text| {
+                            let t = text.trim_start();
+                            t.starts_with(&needle) && t[needle.len()..].trim_start().starts_with(['(', '<'])
+                        })
+                    });
+                    if let Some(line) = found {
+                        entries.push(("method", format!("{}.{}", struct_name, m.name), line));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (kind, name, line) in entries {
         output.push_str(&format!("## {} {}
 
 ", kind, name));

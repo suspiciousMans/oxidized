@@ -326,11 +326,35 @@ impl Parser {
                         }
                         let hex: String = self.input[self.pos..self.pos + 4].iter().collect();
                         if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(c) = char::from_u32(code) {
+                            if (0xD800..0xDC00).contains(&code) {
+                                // A high surrogate must be followed by `\uXXXX` holding
+                                // the low half; together they are one non-BMP character
+                                // (what every JSON encoder emits for an emoji).
+                                let rest = &self.input[self.pos + 4..];
+                                let low = if rest.len() >= 6 && rest[0] == '\\' && rest[1] == 'u' {
+                                    let h: String = rest[2..6].iter().collect();
+                                    u32::from_str_radix(&h, 16).ok().filter(|l| (0xDC00..0xE000).contains(l))
+                                } else {
+                                    None
+                                };
+                                match low {
+                                    Some(low) => {
+                                        let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        result.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                        self.pos += 3 + 6;
+                                    }
+                                    None => {
+                                        result.push('\u{FFFD}');
+                                        self.pos += 3;
+                                    }
+                                }
+                            } else if let Some(c) = char::from_u32(code) {
                                 result.push(c);
                                 self.pos += 3;
                             } else {
-                                return Err(format!("invalid unicode code point: {}", code));
+                                // A lone low surrogate: not a character.
+                                result.push('\u{FFFD}');
+                                self.pos += 3;
                             }
                         } else {
                             return Err(format!("invalid hex in unicode escape: {}", hex));

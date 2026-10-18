@@ -1434,7 +1434,21 @@ pub fn __ox_assert_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     if a != b {
         let (l, r) = (a.to_string(), b.to_string());
         if l == r {
-            panic!("assert_eq failed: left={} ({:?}), right={} ({:?})", l, a, r, b);
+            // Same text, different kinds (`1` and `"1"`): say which is which.
+            let kind = |v: &DynamicValue| match v {
+                DynamicValue::Int(_) => "Int",
+                DynamicValue::Float(_) => "Float",
+                DynamicValue::Str(_) => "String",
+                DynamicValue::Bool(_) => "Bool",
+                DynamicValue::List(_) => "List",
+                DynamicValue::Tuple(_) => "Tuple",
+                DynamicValue::Map(_) => "Map",
+                DynamicValue::Struct(..) => "Struct",
+                DynamicValue::Enum(..) => "Enum",
+                DynamicValue::Function(_) => "Function",
+                DynamicValue::None => "None",
+            };
+            panic!("assert_eq failed: left={} ({}), right={} ({})", l, kind(&a), r, kind(&b));
         }
         panic!("assert_eq failed: left={}, right={}", l, r);
     }

@@ -100,6 +100,8 @@ fn line_col_at(chars: &[char], pos: usize) -> (usize, usize) {
 /// Like `tokenize`, but also returns each token's 1-based (line, column),
 /// for diagnostics that need to point at real source locations.
 pub fn tokenize_with_spans(source: &str) -> Result<Vec<(Token, usize, usize)>, String> {
+    // A UTF-8 byte-order mark (some editors write one) is not part of the program.
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut pos = 0;

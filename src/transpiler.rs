@@ -582,9 +582,13 @@ impl PartialEq for DynamicValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (DynamicValue::Int(a), DynamicValue::Int(b)) => a == b,
-            (DynamicValue::Float(a), DynamicValue::Float(b)) => (a - b).abs() < 1e-9,
+            // `==` first (infinities: `inf - inf` is NaN), then the tolerance.
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => a == b || (a - b).abs() < 1e-9,
             // `<` already compares Int with Float numerically; `==` must agree.
-            (DynamicValue::Int(a), DynamicValue::Float(b)) | (DynamicValue::Float(b), DynamicValue::Int(a)) => (*a as f64 - b).abs() < 1e-9,
+            (DynamicValue::Int(a), DynamicValue::Float(b)) | (DynamicValue::Float(b), DynamicValue::Int(a)) => {
+                let a = *a as f64;
+                a == *b || (a - b).abs() < 1e-9
+            }
             (DynamicValue::Str(a), DynamicValue::Str(b)) => a == b,
             (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
             (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
@@ -3924,7 +3928,7 @@ fn emit_fn(
         })
         .collect();
     out.push_str(&format!(
-        "{indent}#[allow(non_snake_case, unused_variables, unused_mut, unused_assignments, unreachable_code, dead_code)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
+        "{indent}#[allow(non_snake_case, unused_variables, unused_mut, unused_assignments, unreachable_code, dead_code, arithmetic_overflow, unconditional_panic)]\n{indent}fn {name}({params}) -> {return_type} {{\n",
         name = user_fn_ident(&fd.name, parent),
         params = params.join(", "),
     ));
@@ -4192,7 +4196,12 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
             } else {
                 expected.clone()
             };
-            let l = emit_expr_typed(lhs, ctx, expected_for_binop.clone());
+            let mut l = emit_expr_typed(lhs, ctx, expected_for_binop.clone());
+            // A block-shaped operand (an `if`/`match` expression) at the start
+            // of a statement would end the statement before the operator.
+            if l.trim_start().starts_with('{') {
+                l = format!("({l})");
+            }
             let r = emit_expr_typed(rhs, ctx, expected_for_binop);
             let op_str = match op {
                 BinOp::Add => "+",
@@ -4300,7 +4309,7 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                     let m = emit_expr_typed(&args[1], ctx, Some("String".into()));
                     m
                 } else {
-                    "\"assert\".to_string()".into()
+                    "\"assertion failed\".to_string()".into()
                 };
                 format!("assert_expr({arg}, {msg})")
             } else if is_cli_builtin(&callee_str) && !ctx.funcs.contains_key(&callee_str) && !callee_name.is_some_and(|n| ctx.vars.contains_key(n)) {
