@@ -586,8 +586,14 @@ pub fn check_file(path: &Path) -> Result<(), String> {
 }
 
 /// Compiles `rs_path` with `rustc`, writing the binary to `bin_path`.
+/// Stack for rustc's compile thread (bytes): deep generated expressions need it.
+const RUSTC_STACK: &str = "1073741824";
+
 pub fn rustc_compile(rs_path: &Path, bin_path: &Path) -> io::Result<ExitStatus> {
-    Command::new("rustc").arg(rs_path).arg("-o").arg(bin_path).status()
+    // rustc recurses once per nesting level of an expression; a long operator
+    // chain (parenthesised link by link in the generated code) overflowed its
+    // default stack and crashed it. Its main thread honours RUST_MIN_STACK.
+    Command::new("rustc").env("RUST_MIN_STACK", RUSTC_STACK).arg(rs_path).arg("-o").arg(bin_path).status()
 }
 
 /// The `rustc` target used for WASM output. WASI (rather than
@@ -600,9 +606,14 @@ const WASM_TARGET: &str = "wasm32-wasip1";
 /// module to `wasm_path`. Requires `rustup target add wasm32-wasip1`.
 pub fn rustc_compile_wasm(rs_path: &Path, wasm_path: &Path) -> io::Result<ExitStatus> {
     Command::new("rustc")
+        .env("RUST_MIN_STACK", RUSTC_STACK)
         .arg(rs_path)
         .arg("--target")
         .arg(WASM_TARGET)
+        // The native build runs `main` on a 1 GiB thread; the default wasm
+        // stack (1 MiB) overflowed at a recursion depth of a few thousand.
+        .arg("-C")
+        .arg("link-arg=-zstack-size=268435456")
         .arg("-o")
         .arg(wasm_path)
         .status()
@@ -626,6 +637,9 @@ pub fn run_wasm_streaming(wasm_path: &Path) -> io::Result<ExitStatus> {
     std::fs::write(&runner_path, WASI_RUNNER)?;
     with_program_name(&mut Command::new("node"))
         .env("NODE_NO_WARNINGS", "1")
+        // Node's default (~1 MB) allows only a few thousand nested calls into
+        // wasm; stay just under the usual 8 MB OS stack.
+        .arg("--stack-size=7600")
         .arg(&runner_path)
         .arg(wasm_path)
         .args(program_args())

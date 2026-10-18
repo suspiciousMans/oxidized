@@ -158,7 +158,7 @@ fn __ox_pad(s: DynamicValue, width: DynamicValue, pad: DynamicValue, left: bool)
     let s = __ox_str_arg(&s, who);
     let pad: Vec<char> = __ox_str_arg(&pad, who).chars().collect();
     let have = s.chars().count();
-    let want = width.as_i64().max(0) as usize;
+    let want = __ox_uidx(width.as_i64().max(0));
     if have >= want || pad.is_empty() {
         return DynamicValue::Str(s);
     }
@@ -176,7 +176,7 @@ pub fn __ox_pad_right(s: DynamicValue, width: DynamicValue, pad: DynamicValue) -
 
 pub fn __ox_repeat(s: DynamicValue, n: DynamicValue) -> DynamicValue {
     let s = __ox_str_arg(&s, "repeat");
-    DynamicValue::Str(s.repeat(n.as_i64().max(0) as usize))
+    DynamicValue::Str(s.repeat(__ox_uidx(n.as_i64().max(0))))
 }
 
 pub fn __ox_format_float(x: DynamicValue, digits: DynamicValue) -> DynamicValue {

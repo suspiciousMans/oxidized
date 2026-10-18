@@ -34,12 +34,44 @@ fn returns_tuple(expr: &Expr, scope: &Scope) -> bool {
         if matches!(callee.as_ref(), Expr::Ident(f) if scope.tuple_fns.contains(f) && !scope.vars.contains_key(f)))
 }
 
-/// Whether `expr` builds a struct, an enum value or a tuple. `g::one()` parses
+/// A value that is statically an enum, a Map, or a function: never a number.
+fn non_numeric_value(expr: &Expr, scope: &Scope) -> Option<&'static str> {
+    if enum_type_of(expr, scope).is_some() {
+        return Some("an enum value");
+    }
+    match expr {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Ident(n)
+                if matches!(n.as_str(), "map_new" | "map_set" | "map_remove")
+                    && !scope.vars.contains_key(n)
+                    && !scope.funcs.contains_key(n) =>
+            {
+                Some("a Map")
+            }
+            _ => None,
+        },
+        Expr::Lambda { .. } => Some("a function"),
+        _ => None,
+    }
+}
+
+/// What a value `is_composite_value` accepts is, for a diagnostic.
+fn composite_desc(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::Lambda { .. } | Expr::Ident(_) => "a function",
+        _ => "a struct, enum or tuple value",
+    }
+}
+
+/// Whether `expr` builds a struct, an enum value or a tuple (or is a function). `g::one()` parses
 /// like an enum construction, but when `g` names no enum (it is an import
 /// alias) it is an ordinary call, whose result can be anything.
 fn is_composite_value(expr: &Expr, scope: &Scope) -> bool {
     match expr {
         Expr::StructInit { .. } | Expr::Tuple(_) => true,
+        Expr::Lambda { .. } => true,
+        // A declared function's bare name is a function value.
+        Expr::Ident(n) => !scope.vars.contains_key(n) && scope.funcs.contains_key(n),
         Expr::EnumInit { enum_name, .. } => scope.enums.contains_key(enum_name),
         _ => false,
     }
@@ -703,8 +735,9 @@ fn check_arg_types(
         let widening = actual == Ty::Int && expected == Ty::Float;
         if expected != Ty::Unknown && is_composite_value(arg, scope) {
             push_diag(errors, span, format!(
-                "argument {} of {what} expects `{pt}` but was given a struct, enum or tuple value",
-                i + 1
+                "argument {} of {what} expects `{pt}` but was given {}",
+                i + 1,
+                composite_desc(arg)
             ));
             any = true;
             continue;
@@ -1300,7 +1333,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
             if let Some(t) = ty {
                 if ann_category(t) != Ty::Unknown && is_composite_value(value, scope) {
-                    push_diag(errors, span, format!("`{name}` is annotated `{t}` but assigned a struct, enum or tuple value"));
+                    push_diag(errors, span, format!("`{name}` is annotated `{t}` but assigned {}", composite_desc(value)));
                 }
                 if ann_category(t) != Ty::Unknown && matches!(value, Expr::Literal(Literal::None)) {
                     push_diag(errors, span, format!("`{name}` is annotated `{t}`, so it can't be `None`"));
@@ -1567,8 +1600,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             }
             if scope.ret_category != Ty::Unknown && is_composite_value(e, scope) {
                 push_diag(errors, span, format!(
-                    "this function is declared to return a {:?} but this `return` gives a struct, enum or tuple value",
-                    scope.ret_category
+                    "this function is declared to return a {:?} but this `return` gives {}",
+                    scope.ret_category,
+                    composite_desc(e)
                 ));
             }
             let (want, got) = (scope.ret_category, scope.category_of(e));
@@ -1611,6 +1645,10 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 ));
             } else if scope.category_of(iterable) == Ty::Str {
                 push_diag(errors, span, "cannot loop over a String — `for` needs a List (use `chars(s)` for its characters)".to_string());
+            } else if matches!(iterable, Expr::Tuple(_)) || matches!(iterable, Expr::Ident(n) if scope.tuple_vars.contains(n)) {
+                push_diag(errors, span, "cannot loop over a tuple — `for` needs a List".to_string());
+            } else if matches!(iterable, Expr::Literal(Literal::None)) {
+                push_diag(errors, span, "cannot loop over `None` — `for` needs a List".to_string());
             }
             check_binding_name(var, "a loop variable", errors, span);
             in_block_scope(scope, |scope| {
@@ -2056,6 +2094,11 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
         }
         Expr::Unary { expr, op } => {
             check_expr(expr, scope, errors, span);
+            if *op == crate::ast::UnOp::Neg {
+                if let Some(what) = non_numeric_value(expr, scope) {
+                    push_diag(errors, span, format!("cannot negate {what} with unary `-`"));
+                }
+            }
             if *op == crate::ast::UnOp::Neg && matches!(scope.category_of(expr), Ty::Str | Ty::Bool | Ty::List) {
                 push_diag(errors, span, format!("cannot negate a {:?} with unary `-`", scope.category_of(expr)));
             }
@@ -2149,6 +2192,13 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 && (matches!(lhs.as_ref(), Expr::Tuple(_) | Expr::List(_)) || matches!(rhs.as_ref(), Expr::Tuple(_) | Expr::List(_)))
             {
                 push_diag(errors, span, format!("a tuple or list literal can't be used with the arithmetic operator `{}`", op.symbol()));
+            }
+            if matches!(op, Add | Sub | Mul | Div | Mod) {
+                for operand in [lhs.as_ref(), rhs.as_ref()] {
+                    if let Some(what) = non_numeric_value(operand, scope) {
+                        push_diag(errors, span, format!("{what} can't be used with the arithmetic operator `{}`", op.symbol()));
+                    }
+                }
             }
             if matches!(op, Add | Sub | Mul | Div | Mod) {
                 let l = scope.category_of(lhs);
@@ -2297,6 +2347,17 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         ));
                     }
                     check_builtin_arg_kinds(name, args, scope, errors, span);
+                    if (name == "assert" || name == "assert_expr") && !scope.funcs.contains_key(name) && !scope.vars.contains_key(name) {
+                        if let Some(first) = args.first() {
+                            let cat = scope.category_of(first);
+                            if matches!(cat, Ty::Int | Ty::Float | Ty::Str | Ty::List)
+                                || matches!(first, Expr::Literal(Literal::None) | Expr::Tuple(_))
+                                || is_composite_value(first, scope)
+                            {
+                                push_diag(errors, span, "`assert` expects a Bool condition".to_string());
+                            }
+                        }
+                    }
                 }
                 if !shadowed && BUILTIN_FNS.contains(&name.as_str()) {
                     return;
@@ -4177,8 +4238,9 @@ fn check_builtin_arg_kinds(name: &str, args: &[Expr], scope: &Scope, errors: &mu
     let Some(first) = args.first() else { return };
     let cat = scope.category_of(first);
     let scalar = matches!(cat, Ty::Int | Ty::Float | Ty::Bool);
+    let none = matches!(first, Expr::Literal(Literal::None));
     let (bad, wanted) = match name {
-        "len" => (scalar, "a List, String or Map"),
+        "len" => (scalar || none, "a List, String or Map"),
         "push" | "sort" | "sort_by" | "sum" | "join" => (scalar, "a List"),
         "upper" | "lower" | "trim" | "chars" | "split" | "starts_with" | "ends_with" | "replace" | "ord" => {
             (scalar || cat == Ty::List, "a String")
@@ -4186,6 +4248,7 @@ fn check_builtin_arg_kinds(name: &str, args: &[Expr], scope: &Scope, errors: &mu
         _ => (false, ""),
     };
     if bad {
-        push_diag(errors, span, format!("`{name}` expects {wanted}, but its first argument is a {cat:?}"));
+        let got = if none { "None".to_string() } else { format!("a {cat:?}") };
+        push_diag(errors, span, format!("`{name}` expects {wanted}, but its first argument is {got}"));
     }
 }

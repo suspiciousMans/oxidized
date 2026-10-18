@@ -100,6 +100,12 @@ pub fn __ox_fld<'a>(v: &'a DynamicValue, name: &str) -> &'a DynamicValue {
         other => panic!("type error: cannot access field `{}` on {:?}", name, other),
     }
 }
+/// An index as a `usize` that is out of every range when it is negative or too
+/// big for the target: `i as usize` wraps (to 0 for 2^32 on wasm32), so an
+/// out-of-range Int silently addressed an element.
+pub fn __ox_uidx(i: i64) -> usize {
+    if i < 0 || (i as u64) > usize::MAX as u64 { usize::MAX } else { i as usize }
+}
 pub fn __ox_idx<'a>(v: &'a DynamicValue, key: DynamicValue) -> std::borrow::Cow<'a, DynamicValue> {
     match v {
         DynamicValue::Map(entries) => std::borrow::Cow::Borrowed(
@@ -109,10 +115,10 @@ pub fn __ox_idx<'a>(v: &'a DynamicValue, key: DynamicValue) -> std::borrow::Cow<
         ),
         DynamicValue::List(items) | DynamicValue::Tuple(items) => {
             let i = key.as_i64();
-            if i < 0 || i as usize >= items.len() {
+            if __ox_uidx(i) >= items.len() {
                 panic!("index {} out of bounds (len {})", i, items.len());
             }
-            std::borrow::Cow::Borrowed(&items[i as usize])
+            std::borrow::Cow::Borrowed(&items[__ox_uidx(i)])
         }
         other => std::borrow::Cow::Owned(other.index(key.as_i64())),
     }
@@ -130,10 +136,10 @@ pub fn __ox_len(v: &DynamicValue) -> DynamicValue {
 pub fn __ox_vec_index_mut(items: &mut Vec<DynamicValue>, i: DynamicValue) -> &mut DynamicValue {
     let i = i.as_i64();
     let len = items.len();
-    if i < 0 || i as usize >= len {
+    if __ox_uidx(i) >= len {
         panic!("index {} out of bounds (len {})", i, len);
     }
-    &mut items[i as usize]
+    &mut items[__ox_uidx(i)]
 }
 pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValue {
     match v {
@@ -838,7 +844,7 @@ impl DynamicValue {
     pub fn index(&self, i: i64) -> DynamicValue {
         match self {
             DynamicValue::List(items) | DynamicValue::Tuple(items) => items
-                .get(i as usize)
+                .get(__ox_uidx(i))
                 .cloned()
                 .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
             DynamicValue::Str(s) => {
@@ -847,10 +853,11 @@ impl DynamicValue {
                 // Only the prefix up to `i` has to be ASCII for byte `i` to be
                 // character `i`.
                 let bytes = s.as_bytes();
-                let found = if i >= 0 && (i as usize) < bytes.len() && bytes[..=i as usize].is_ascii() {
-                    Some(s[i as usize..i as usize + 1].to_string())
+                let u = __ox_uidx(i);
+                let found = if u < bytes.len() && bytes[..=u].is_ascii() {
+                    Some(s[u..u + 1].to_string())
                 } else {
-                    (i >= 0).then(|| i as usize).and_then(|i| s.chars().nth(i)).map(|c| c.to_string())
+                    (u != usize::MAX).then_some(u).and_then(|i| s.chars().nth(i)).map(|c| c.to_string())
                 };
                 found.map(DynamicValue::Str).unwrap_or_else(|| {
                     panic!("index {} out of bounds (len {})", i, s.chars().count())
@@ -1105,8 +1112,8 @@ pub fn push(list: DynamicValue, val: DynamicValue) -> DynamicValue {
 }
 
 pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> DynamicValue {
-    let s = start.as_i64().max(0) as usize;
-    let e = (end.as_i64().max(0) as usize).max(s);
+    let s = __ox_uidx(start.as_i64().max(0));
+    let e = __ox_uidx(end.as_i64().max(0)).max(s);
     match val {
         DynamicValue::Str(str_val) => {
             if str_val.is_ascii() {
@@ -1501,7 +1508,7 @@ pub fn try_index(target: DynamicValue, i: DynamicValue) -> DynamicValue {
         DynamicValue::Str(s) => s.chars().count(),
         other => panic!("type error: try_index() expects a List, Tuple or String, got {:?}", other),
     };
-    if i < 0 || i as usize >= len {
+    if __ox_uidx(i) >= len {
         return __ox_result_err(format!("index {i} out of bounds (len {len})"));
     }
     __ox_result_ok(target.index(i))
@@ -1699,7 +1706,9 @@ struct Ctx {
     /// which this mirrors; used to resolve which `impl` block a
     /// `MethodCall`'s receiver belongs to.
     var_struct_types: HashMap<String, String>,
-    funcs: HashMap<String, (Vec<String>, String)>,
+    /// Shared (not copied) into each function body's context: copying a table
+    /// of every function once per function made big programs quadratic.
+    funcs: std::rc::Rc<HashMap<String, (Vec<String>, String)>>,
     /// Names declared `fn native`: implemented by the host under exactly
     /// that name, so never renamed (see `user_fn_ident`).
     native_fns: HashSet<String>,
@@ -1751,7 +1760,7 @@ impl Ctx {
             float_fields: HashSet::new(),
             float_payloads: HashSet::new(),
             var_struct_types: HashMap::new(),
-            funcs: HashMap::new(),
+            funcs: std::rc::Rc::new(HashMap::new()),
             native_fns: HashSet::new(),
             methods: HashMap::new(),
             method_return_structs: HashMap::new(),
@@ -1780,7 +1789,7 @@ impl Ctx {
                     .unwrap_or_else(|| "DynamicValue".into())
             })
             .collect();
-        self.funcs.insert(name.into(), (param_tys, ret_ty.clone()));
+        std::rc::Rc::make_mut(&mut self.funcs).insert(name.into(), (param_tys, ret_ty.clone()));
         self.return_type = Some(ret_ty);
         for (name, ty) in params {
             let rust_ty = ty.as_ref().map(|t| rust_type_for(t));
@@ -2262,6 +2271,16 @@ fn assign_target(indent: &str, name: &str, val: &str, ctx: &Ctx) -> String {
         format!("{indent}*self_val = {val};\n")
     } else {
         format!("{indent}{name} = {val};\n")
+    }
+}
+
+/// How many times `expr` reads the variable `name`; anything that may run its
+/// code more than once or later (a closure, a block, a `match`) counts as many.
+fn reads_of(expr: &Expr, name: &str) -> usize {
+    match expr {
+        Expr::Ident(n) => usize::from(n == name),
+        Expr::Lambda { .. } | Expr::Block(_) | Expr::Match { .. } => 2,
+        other => expr_children(other).into_iter().map(|c| reads_of(c, name)).sum(),
     }
 }
 
@@ -3074,7 +3093,7 @@ pub fn transpile(program: &[Stmt]) -> String {
                         None => "".into(),
                     }
                 };
-                ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
+                std::rc::Rc::make_mut(&mut ctx.funcs).insert(fd.name.clone(), (param_tys, ret_ty));
                 if fd.is_native {
                     ctx.native_fns.insert(fd.name.clone());
                 }
@@ -3134,7 +3153,9 @@ pub fn transpile(program: &[Stmt]) -> String {
     let main_returns_value = program.iter().any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native && body_returns_value(&fd.body)));
     let main_call = if main_returns_value { "__ox_main_result(main__user())" } else { "{ main__user(); 0 }" };
     let wrapper = if has_main { MAIN_WRAPPER.replace("__OX_MAIN_CALL__", main_call) } else { String::new() };
-    format!("{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
+    // A raised recursion limit lets rustc expand deeply nested `vec![..]` and
+    // closure expressions that generated code can contain.
+    format!("#![recursion_limit = \"4096\"]\n{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
 }
 
 
@@ -3508,7 +3529,7 @@ fn emit_stmt(
             // function (which may come later in program order) resolve its
             // real parameter/return types instead of falling back to
             // DynamicValue for everything.
-            ctx.funcs.insert(fd.name.clone(), (param_tys, ret_ty));
+            std::rc::Rc::make_mut(&mut ctx.funcs).insert(fd.name.clone(), (param_tys, ret_ty));
             // A `fn native` declaration is a signature only — the body is
             // implemented by the host crate, so emitting anything here
             // would be a duplicate definition at link time. Calls already
@@ -3568,7 +3589,22 @@ fn emit_stmt(
                 return;
             }
             let expected = ctx.vars.get(name).cloned().flatten();
+            // `x = Node(next: x)` reads the old `x` once and then overwrites it,
+            // so the read can move the value instead of cloning it. A clone
+            // copies the whole structure, which made building a chain this
+            // way quadratic.
+            let movable = ctx.vars.contains_key(name)
+                && !ctx.mutable_captures.contains(name)
+                && name != "self_val"
+                && reads_of(value, name) == 1;
+            let saved = movable.then(|| ctx.use_counts.insert(name.clone(), 1));
             let val = strip_outer_parens(emit_expr_typed(value, ctx, expected));
+            if let Some(prev) = saved {
+                match prev {
+                    Some(n) => ctx.use_counts.insert(name.clone(), n),
+                    None => ctx.use_counts.remove(name),
+                };
+            }
             out.push_str(&assign_target(indent, name, &val, ctx));
         }
         StmtKind::Return(expr) => {
@@ -3943,8 +3979,14 @@ fn emit_fn(
     }
     // Inherit parent functions/methods and assigned vars so calls from
     // within functions resolve correctly.
-    for (k, v) in &parent.funcs {
-        inner_ctx.funcs.insert(k.clone(), v.clone());
+    {
+        let own = inner_ctx.funcs.get(&fd.name).cloned();
+        inner_ctx.funcs = parent.funcs.clone();
+        if let Some(own) = own {
+            if !inner_ctx.funcs.contains_key(&fd.name) {
+                std::rc::Rc::make_mut(&mut inner_ctx.funcs).insert(fd.name.clone(), own);
+            }
+        }
     }
     for (k, v) in &parent.methods {
         inner_ctx.methods.insert(k.clone(), v.clone());
@@ -4032,6 +4074,21 @@ fn emit_expr_typed(expr: &Expr, ctx: &Ctx, expected: Option<String>) -> String {
                 },
                 _ => format!("DynamicValue::Int({n})"),
             },
+            // `1e400` lexes to infinity, which has no literal spelling.
+            Literal::Float(n) if !n.is_finite() => {
+                let code = if n.is_nan() {
+                    "f64::NAN"
+                } else if *n > 0.0 {
+                    "f64::INFINITY"
+                } else {
+                    "f64::NEG_INFINITY"
+                };
+                match expected.as_deref() {
+                    Some("f32") => format!("({code} as f32)"),
+                    Some("f64") => code.to_string(),
+                    _ => format!("DynamicValue::Float({code})"),
+                }
+            }
             Literal::Float(n) => match expected.as_deref() {
                 Some("f32") => format!("{n}f32"),
                 Some("f64") => format!("{n}f64"),
@@ -4848,12 +4905,26 @@ fn emit_bool_expr(expr: &Expr, ctx: &Ctx) -> String {
 fn lit_str(lit: &Literal) -> String {
     match lit {
         Literal::Str(s) => {
-            let escaped = s
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
+            let mut escaped = String::with_capacity(s.len());
+            for c in s.chars() {
+                match c {
+                    '\\' => escaped.push_str("\\\\"),
+                    '"' => escaped.push_str("\\\""),
+                    '\n' => escaped.push_str("\\n"),
+                    '\r' => escaped.push_str("\\r"),
+                    '\t' => escaped.push_str("\\t"),
+                    // Control and invisible formatting characters (bidi overrides,
+                    // zero-width marks, a BOM): rustc rejects some of them in a
+                    // literal (`text_direction_codepoint_in_literal`), and the
+                    // rest are unreadable in the generated source.
+                    c if c.is_control()
+                        || matches!(c as u32, 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xFEFF) =>
+                    {
+                        escaped.push_str(&format!("\\u{{{:x}}}", c as u32))
+                    }
+                    c => escaped.push(c),
+                }
+            }
             escaped
         }
         _ => String::new(),

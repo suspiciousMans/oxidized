@@ -374,3 +374,138 @@ fn a_duplicate_top_level_name_across_imports_has_a_location() {
     assert!(!o.ok);
     assert!(o.stderr.contains("at line 2, col 1"), "{}", o.stderr);
 }
+
+// ---------------------------------------------------------------- streams B and G
+
+fn wasm_available() -> bool {
+    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Runs `src` under `--wasm`; `None` when this machine can't (no node, or the
+/// wasm32-wasip1 target is not installed).
+fn run_wasm(src: &str) -> Option<Out> {
+    if !wasm_available() {
+        return None;
+    }
+    let o = ox(&["run", "--wasm"], Some(&src_file("w.ox", src)));
+    if o.stderr.contains("is it installed") {
+        return None;
+    }
+    Some(o)
+}
+
+#[test]
+fn a_huge_index_is_out_of_bounds_natively_and_under_wasm() {
+    let src = "fn main() {\n    let xs = [10, 20]\n    let i = 4294967296\n    print(xs[i])\n}\n";
+    let native = ox(&["run"], Some(&src_file("p.ox", src)));
+    assert_eq!(native.code, Some(101));
+    assert!(native.stderr.contains("out of bounds"), "{}", native.stderr);
+    if let Some(w) = run_wasm(src) {
+        // 2^32 wrapped to 0 on wasm32, so this used to print 10.
+        assert_eq!(w.code, Some(101), "stdout {:?} stderr {}", w.stdout, w.stderr);
+        assert!(w.stdout.is_empty() && w.stderr.contains("out of bounds"), "{}", w.stderr);
+    }
+    let slice = "fn main() {\n    print(slice(\"hello\", 0, 4294967299))\n}\n";
+    runs_with(slice, "hello\n");
+    if let Some(w) = run_wasm(slice) {
+        assert_eq!(w.stdout, "hello\n", "{}", w.stderr);
+    }
+}
+
+#[test]
+fn a_wasm_panic_exits_101_like_native() {
+    if let Some(w) = run_wasm("fn main() {\n    let xs = [1]\n    print(xs[5])\n}\n") {
+        assert_eq!(w.code, Some(101), "{}", w.stderr);
+    }
+}
+
+#[test]
+fn wasm_recursion_is_deeper_than_a_few_thousand_frames() {
+    let src = "fn depth(n) {\n    if n == 0 { return 0 }\n    return 1 + depth(n - 1)\n}\nfn main() { print(depth(20000)) }\n";
+    if let Some(w) = run_wasm(src) {
+        assert_eq!(w.stdout, "20000\n", "{}", w.stderr.chars().take(400).collect::<String>());
+    }
+}
+
+#[test]
+fn building_a_linked_chain_by_reassignment_is_linear() {
+    let t = Instant::now();
+    runs_with(
+        "struct Node { val: Int, next: Box<Node> }\nfn main() {\n    let l = None\n    let snap = None\n    for i in range(0, 60000) {\n        l = Node(val: i, next: l)\n        if i == 10 { snap = l }\n    }\n    print(l.val, snap.val, snap.next.val)\n}\n",
+        "59999 10 9\n",
+    );
+    // 8000 nodes took 53 s when each step deep-copied the chain.
+    assert!(t.elapsed() < Duration::from_secs(30), "took {:?}", t.elapsed());
+}
+
+#[test]
+fn a_program_with_thousands_of_functions_transpiles_quickly() {
+    let mut src = String::new();
+    for i in 0..6000 {
+        src.push_str(&format!("fn f{i}(x) {{ return x + {i} }}\n"));
+    }
+    src.push_str("fn main() { print(f5999(1)) }\n");
+    let f = src_file("many.ox", &src);
+    let t = Instant::now();
+    let o = ox(&["build"], Some(&f));
+    assert!(o.ok, "{}", o.stderr);
+    assert!(t.elapsed() < Duration::from_secs(20), "took {:?}", t.elapsed());
+}
+
+#[test]
+fn deep_generated_expressions_do_not_crash_rustc() {
+    let plus = vec!["a"; 2500].join(" + ");
+    runs_with(&format!("fn main() {{\n    let a = 1\n    print({plus})\n}}\n"), "2500\n");
+    let bangs = "!".repeat(1001);
+    runs_with(&format!("fn main() {{\n    print({bangs}true)\n}}\n"), "false\n");
+    let nested = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+    let o = ox(&["run"], Some(&src_file("p.ox", &format!("fn main() {{\n    let x = {nested}\n    print(1)\n}}\n"))));
+    assert!(o.ok, "{}", o.stderr.chars().take(300).collect::<String>());
+}
+
+#[test]
+fn an_overflowing_float_literal_is_infinity() {
+    runs_with("fn main() {\n    print(1e400, -1e400)\n    let x: Float = 1e999\n    print(x)\n}\n", "inf -inf\ninf\n");
+}
+
+#[test]
+fn bidi_and_invisible_characters_survive_in_string_literals() {
+    runs_with("fn main() {\n    let s = \"a\u{202e}b\u{200b}c\"\n    print(len(s))\n}\n", "5\n");
+}
+
+fn rejected(src: &str, fragment: &str) {
+    let o = ox(&["check"], Some(&src_file("p.ox", src)));
+    assert!(!o.ok, "expected an error containing {fragment:?} for: {src}");
+    assert!(o.stderr.contains(fragment), "{src}\n{}", o.stderr.chars().take(500).collect::<String>());
+}
+
+#[test]
+fn function_values_in_typed_slots_are_rejected() {
+    rejected("fn main() { let v: Int = fn(x) { return x }\n print(v) }\n", "assigned a function");
+    rejected("fn id(x) { return x }\nfn main() { let v: Int = id\n print(v) }\n", "assigned a function");
+    rejected("fn main() { let v: String = \"a\"\n v = fn(x) { return x }\n print(v) }\n", "cannot assign");
+    rejected("fn id(x) { return x }\nfn takes(n: Int) -> Int { return n }\nfn main() { print(takes(id)) }\n", "was given a function");
+}
+
+#[test]
+fn assert_wants_a_bool() {
+    for cond in ["1", "3.5", "\"a\"", "[1]", "None"] {
+        rejected(&format!("fn main() {{ assert({cond}) }}\n"), "`assert` expects a Bool");
+    }
+    runs_with("fn main() {\n    assert(1 < 2)\n    assert(true, \"ok\")\n    print(1)\n}\n", "1\n");
+}
+
+#[test]
+fn enums_maps_and_functions_are_not_numbers() {
+    rejected("enum S { A(Int), B() }\nfn main() { print(S::B() + 1) }\n", "enum value can't be used with the arithmetic operator `+`");
+    rejected("fn main() { print({\"a\": 1} + 1) }\n", "Map can't be used with the arithmetic operator `+`");
+    rejected("fn main() { print({\"a\": 1} % 2) }\n", "Map can't be used");
+    rejected("enum S { A(Int), B() }\nfn main() { print(-S::B()) }\n", "cannot negate an enum value");
+}
+
+#[test]
+fn for_needs_a_list() {
+    rejected("fn main() { for x in (1, 2) { print(x) } }\n", "cannot loop over a tuple");
+    rejected("fn main() { for x in None { print(x) } }\n", "cannot loop over `None`");
+    rejected("fn main() { print(len(None)) }\n", "`len` expects");
+}
