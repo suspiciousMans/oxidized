@@ -710,7 +710,7 @@ fn write_compile_and_run(rust_source: &str, work_dir: &Path, name: &str) -> Resu
     let name = &crate_safe_name(name);
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
     let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
-    std::fs::write(&rs_path, rust_source).map_err(|e| e.to_string())?;
+    std::fs::write(&rs_path, standalone_crate(&rust_source)).map_err(|e| e.to_string())?;
     let bin_path = work_dir.join(format!("_ox_bin_{name}"));
     let status = rustc_compile(&rs_path, &bin_path).map_err(|e| e.to_string())?;
     if !status.success() {
@@ -724,6 +724,15 @@ fn write_compile_and_run(rust_source: &str, work_dir: &Path, name: &str) -> Resu
 pub fn compile_and_run_source(source: &str, work_dir: &Path, name: &str) -> Result<ExitStatus, String> {
     let rust_source = compile_impl(source, true)?;
     write_compile_and_run(&rust_source, work_dir, name)
+}
+
+/// The generated source as a standalone crate for `rustc`. The raised
+/// recursion limit (an inner attribute, so only valid at a crate root) lets
+/// rustc expand deeply nested `vec![..]` and closure expressions; it is added
+/// here rather than in `transpile`, whose output is also `include!`d into
+/// embedders' modules, where an inner attribute is an error.
+fn standalone_crate(rust_source: &str) -> String {
+    format!("#![recursion_limit = \"4096\"]\n{rust_source}")
 }
 
 /// A file stem as a name rustc accepts for a crate: `foo.bar.ox` would
@@ -748,7 +757,7 @@ pub fn compile_and_run_source_captured(
     let name = &crate_safe_name(name);
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
     let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
-    std::fs::write(&rs_path, &rust_source).map_err(|e| e.to_string())?;
+    std::fs::write(&rs_path, standalone_crate(&rust_source)).map_err(|e| e.to_string())?;
     let bin_path = work_dir.join(format!("_ox_bin_{name}"));
     // rustc's own diagnostics for a failing build go to stderr as usual.
     let status = rustc_compile(&rs_path, &bin_path).map_err(|e| e.to_string())?;
@@ -783,7 +792,7 @@ fn write_compile_and_run_wasm(rust_source: &str, work_dir: &Path, name: &str) ->
     let name = &crate_safe_name(name);
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
     let rs_path: PathBuf = work_dir.join(format!("{name}.rs"));
-    std::fs::write(&rs_path, rust_source).map_err(|e| e.to_string())?;
+    std::fs::write(&rs_path, standalone_crate(&rust_source)).map_err(|e| e.to_string())?;
     let wasm_path = work_dir.join(format!("_ox_bin_{name}.wasm"));
     let status = rustc_compile_wasm(&rs_path, &wasm_path).map_err(|e| e.to_string())?;
     if !status.success() {
@@ -1209,7 +1218,7 @@ pub fn run_tests_file(path: &Path, filter: Option<&str>) -> Result<Vec<TestOutco
     let unique = format!("{}_{}_{}", stem, std::process::id(), n);
     let rs_path = work_dir.join(format!("{unique}.rs"));
     let bin_path = work_dir.join(format!("_ox_bin_{unique}"));
-    std::fs::write(&rs_path, rust).map_err(|e| e.to_string())?;
+    std::fs::write(&rs_path, standalone_crate(&rust)).map_err(|e| e.to_string())?;
     // Warnings in generated code are noise here; rustc's output is shown only if the build fails.
     let built = Command::new("rustc")
         .arg(&rs_path)

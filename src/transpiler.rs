@@ -3153,9 +3153,7 @@ pub fn transpile(program: &[Stmt]) -> String {
     let main_returns_value = program.iter().any(|s| matches!(&s.kind, StmtKind::Fn(fd) if fd.name == "main" && !fd.is_native && body_returns_value(&fd.body)));
     let main_call = if main_returns_value { "__ox_main_result(main__user())" } else { "{ main__user(); 0 }" };
     let wrapper = if has_main { MAIN_WRAPPER.replace("__OX_MAIN_CALL__", main_call) } else { String::new() };
-    // A raised recursion limit lets rustc expand deeply nested `vec![..]` and
-    // closure expressions that generated code can contain.
-    format!("#![recursion_limit = \"4096\"]\n{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
+    format!("{header}\n{natives_use}\n{dispatch}\n{body}\n{wrapper}\n")
 }
 
 
