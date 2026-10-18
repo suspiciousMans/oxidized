@@ -240,6 +240,9 @@ pub enum Pattern {
     EnumVariant {
         variant: String,
         bindings: Vec<String>,
+        /// The `Enum` in `Enum::Variant(..)` as written; `None` when the
+        /// pattern is unqualified (and for the built-in `Some`/`Ok`/`Err`).
+        enum_name: Option<String>,
     },
     Literal(Literal),
     /// `_` — matches anything, binds nothing.
@@ -259,6 +262,8 @@ pub enum Pattern {
     Variant {
         variant: String,
         subs: Vec<Pattern>,
+        /// As on `EnumVariant`: the qualifier as written, if any.
+        enum_name: Option<String>,
     },
     /// `Enum::Variant { field, other: pat, .. }` / `Name { x, y: 0 }` as
     /// written; `patterns::resolve` rewrites it (before the checker runs)

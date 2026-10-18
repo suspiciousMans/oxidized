@@ -83,7 +83,9 @@ fn generic_function_instantiates_per_call() {
     let ok = "fn id<T>(x: T) -> T { return x }\nfn main() {\n  let n: Int = id(5)\n  let s: String = id(\"a\")\n  print(n)\n  print(s)\n}\n";
     accepts(ok);
     let bad = "fn id<T>(x: T) -> T { return x }\nfn main() {\n  let s: String = id(5)\n  print(s)\n}\n";
-    rejects(bad, "expected String but found Int", 3);
+    // The call's result kind is now known to the first checker (it pins `T`
+    // to the argument's kind), which words the mismatch with backticks.
+    rejects(bad, "expected `String` but found `Int`", 3);
 }
 
 #[test]

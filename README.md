@@ -410,7 +410,7 @@ fn main() {
     print(identity("hi"))    # hi
     let p: Pair<Int, String> = Pair(first: 1, second: "hello")
     print(p.first)           # 1
-    let t = Tree::Node(42, Box(Tree::Leaf()))
+    let t = Tree::Node(42, Tree::Leaf())
 }
 ```
 
@@ -426,6 +426,10 @@ position sharing the same type parameter must resolve to the same type
 (`pair<A>(a: A, b: A)` called as `pair(1, "two")` is a
 checker error), but there's no unification across separate calls — this
 is deliberately lightweight, not a full generics/inference system.
+
+`Box<T>` is a type annotation only (it marks a self-referential field, see
+above); there is no `Box(...)` expression, and values are never wrapped: write
+`Tree::Node(42, Tree::Leaf())`.
 
 Generic type instantiation is specified with `Type<Arg1, Arg2, ...>` syntax
 in type annotations. For example, `Pair<Int, String>` is a pair of an
@@ -1102,6 +1106,11 @@ write to a shared map copies it (maps keep value semantics). Iteration
 keeps its position, and removing then re-adding a key moves it to the end.
 `m = map_set(m, k, v)` and `m = map_remove(m, k)` update in place, so a build
 loop is linear.
+
+Two maps are `==` when they bind the same keys to equal values, whatever order
+the keys were inserted in: `{"x": 1, "y": 2} == {"y": 2, "x": 1}` is `true`
+(so a struct holding such a map compares the same way). Printing and iteration
+still show insertion order.
 
 Keys are compared by a canonical form, not by `==`:
 

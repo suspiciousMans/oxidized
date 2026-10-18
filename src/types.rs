@@ -673,14 +673,14 @@ impl Env {
         match pat {
             Pattern::Wildcard | Pattern::Literal(_) => {}
             Pattern::Binding(n) => self.declare(n, st.clone(), false),
-            Pattern::EnumVariant { variant, bindings } => {
+            Pattern::EnumVariant { variant, bindings, .. } => {
                 let tys = self.variant_payload(variant, st);
                 for (i, b) in bindings.iter().enumerate() {
                     let t = tys.as_ref().and_then(|v| v.get(i).cloned()).unwrap_or(Ty::Any);
                     self.declare(b, t, false);
                 }
             }
-            Pattern::Variant { variant, subs } => {
+            Pattern::Variant { variant, subs, .. } => {
                 let tys = self.variant_payload(variant, st);
                 for (i, p) in subs.iter().enumerate() {
                     let t = tys.as_ref().and_then(|v| v.get(i).cloned()).unwrap_or(Ty::Any);

@@ -435,9 +435,31 @@ fn qualify_expr(expr: &mut Expr, alias: &str, names: &HashSet<String>) {
                 if let crate::ast::Pattern::Guarded(_, g) = pat {
                     qualify_expr(g, alias, names);
                 }
+                qualify_pattern(pat, alias, names);
                 qualify_expr(body, alias, names);
             }
         }
+    }
+}
+
+/// The `Enum` in a written `Enum::Variant(..)` pattern names a declaration,
+/// so it follows the declarations into the alias like any other type name.
+fn qualify_pattern(pat: &mut crate::ast::Pattern, alias: &str, names: &HashSet<String>) {
+    use crate::ast::Pattern;
+    match pat {
+        Pattern::EnumVariant { enum_name: Some(n), .. } | Pattern::Fields { enum_name: Some(n), .. } => {
+            qualify_name(n, alias, names)
+        }
+        Pattern::Variant { enum_name, subs, .. } => {
+            if let Some(n) = enum_name {
+                qualify_name(n, alias, names);
+            }
+            subs.iter_mut().for_each(|p| qualify_pattern(p, alias, names));
+        }
+        Pattern::Tuple(items) => items.iter_mut().for_each(|p| qualify_pattern(p, alias, names)),
+        Pattern::Guarded(inner, _) => qualify_pattern(inner, alias, names),
+        Pattern::Struct { fields, .. } => fields.iter_mut().for_each(|(_, p)| qualify_pattern(p, alias, names)),
+        _ => {}
     }
 }
 

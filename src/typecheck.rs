@@ -34,6 +34,17 @@ fn returns_tuple(expr: &Expr, scope: &Scope) -> bool {
         if matches!(callee.as_ref(), Expr::Ident(f) if scope.tuple_fns.contains(f) && !scope.vars.contains_key(f)))
 }
 
+/// Whether `expr` builds a struct, an enum value or a tuple. `g::one()` parses
+/// like an enum construction, but when `g` names no enum (it is an import
+/// alias) it is an ordinary call, whose result can be anything.
+fn is_composite_value(expr: &Expr, scope: &Scope) -> bool {
+    match expr {
+        Expr::StructInit { .. } | Expr::Tuple(_) => true,
+        Expr::EnumInit { enum_name, .. } => scope.enums.contains_key(enum_name),
+        _ => false,
+    }
+}
+
 /// A category as prose for diagnostics: `an Int`, `a String`, ...
 fn a_ty(t: Ty) -> &'static str {
     match t {
@@ -81,7 +92,19 @@ fn literal_category(lit: &Literal) -> Ty {
 /// methods can keep their declaration order.
 type MethodSig = (String, Vec<String>, String);
 
+/// Declared signatures the checker consults to resolve the type of a call or a
+/// field read: `fn_sigs` maps a top-level function to its declared parameter
+/// and return types, `struct_fields` maps a struct to its fields' declared
+/// types. (The `Rust type` maps above collapse every struct and enum name to
+/// `DynamicValue`, which hides exactly what these need.)
+#[derive(Default, Clone)]
+struct Decls {
+    fn_sigs: HashMap<String, (Vec<Option<TypeAnn>>, Option<TypeAnn>)>,
+    struct_fields: HashMap<String, HashMap<String, TypeAnn>>,
+}
+
 struct Scope {
+    decls: std::rc::Rc<Decls>,
     /// Category of the enclosing function's declared return type, when it
     /// has a primitive one — what a `return <value>` is checked against.
     ret_category: Ty,
@@ -217,6 +240,7 @@ impl Scope {
             ],
         );
         Scope {
+            decls: std::rc::Rc::new(Decls::default()),
             vars: HashMap::new(),
             inferred: HashMap::new(),
             var_struct_types: HashMap::new(),
@@ -269,6 +293,43 @@ impl Scope {
             .unwrap_or(Ty::Unknown)
     }
 
+    /// The category a call to a generic function evaluates to when its return
+    /// type is a bare type parameter (`fn id<T>(x: T) -> T`) that an argument
+    /// pins down: either a parameter typed `T` itself, or `List<T>` given a
+    /// list literal whose elements all share one known category.
+    fn generic_return_category(&self, name: &str, args: &[Expr]) -> Option<Ty> {
+        let (type_params, _, _) = self.generic_funcs.get(name)?;
+        let (params, ret) = self.decls.fn_sigs.get(name)?;
+        let Some(TypeAnn::Name(ret)) = ret else { return None };
+        if !type_params.contains(ret) {
+            return None;
+        }
+        for (param, arg) in params.iter().zip(args) {
+            let found = match param {
+                Some(TypeAnn::Name(p)) if p == ret => self.category_of(arg),
+                Some(TypeAnn::Generic { name: g, args: targs })
+                    if g == "List" && matches!(targs.as_slice(), [TypeAnn::Name(p)] if p == ret) =>
+                {
+                    match arg {
+                        Expr::List(items) => {
+                            let mut cats = items.iter().map(|i| self.category_of(i));
+                            match cats.next() {
+                                Some(first) if cats.all(|c| c == first) => first,
+                                _ => Ty::Unknown,
+                            }
+                        }
+                        _ => Ty::Unknown,
+                    }
+                }
+                _ => Ty::Unknown,
+            };
+            if found != Ty::Unknown {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn category_of(&self, expr: &Expr) -> Ty {
         match expr {
             Expr::Literal(lit) => literal_category(lit),
@@ -284,9 +345,12 @@ impl Scope {
             // A call evaluates to its declared return type, when it has one: a
             // user function by name (unless a variable of that name shadows it),
             // a method through its receiver's statically known struct.
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Call { callee, args } => match callee.as_ref() {
                 Expr::Ident(n) if !self.vars.contains_key(n) => {
-                    self.funcs.get(n).map(|(_, ret)| category_from_type_name(ret)).unwrap_or(Ty::Unknown)
+                    match self.generic_return_category(n, args) {
+                        Some(c) => c,
+                        None => self.funcs.get(n).map(|(_, ret)| category_from_type_name(ret)).unwrap_or(Ty::Unknown),
+                    }
                 }
                 _ => Ty::Unknown,
             },
@@ -380,19 +444,13 @@ pub fn check(program: &[Stmt]) -> Vec<Diagnostic> {
     );
     register_struct_defs(program, std::rc::Rc::make_mut(&mut scope.structs));
     register_methods(program, std::rc::Rc::make_mut(&mut scope.methods), std::rc::Rc::make_mut(&mut scope.method_return_structs), std::rc::Rc::make_mut(&mut scope.method_operand_types));
-    for stmt in program {
-        if let StmtKind::ImplBlock { struct_name, methods } | StmtKind::ImplTraitFor { struct_name, methods, .. } = &stmt.kind {
-            std::rc::Rc::make_mut(&mut scope.mutating_methods)
-                .entry(struct_name.clone())
-                .or_default()
-                .extend(crate::transpiler::mutating_methods_of(methods));
-        }
-    }
+    *std::rc::Rc::make_mut(&mut scope.mutating_methods) = crate::transpiler::mutating_methods_by_struct(program);
     register_enum_defs(program, std::rc::Rc::make_mut(&mut scope.enums));
     register_generic_funcs(program, std::rc::Rc::make_mut(&mut scope.generic_funcs));
     register_generic_structs(program, std::rc::Rc::make_mut(&mut scope.generic_structs));
     register_trait_defs(program, std::rc::Rc::make_mut(&mut scope.traits));
     register_trait_impls(program, std::rc::Rc::make_mut(&mut scope.trait_impls));
+    register_decls(program, std::rc::Rc::make_mut(&mut scope.decls));
     check_duplicate_defs(program, &mut errors);
     check_struct_types(program, &scope, &mut errors);
     check_const_fns(program, &mut errors);
@@ -557,9 +615,23 @@ fn check_duplicate_defs(stmts: &[Stmt], errors: &mut Vec<Diagnostic>) {
     let mut seen_impls = std::collections::HashSet::new();
     for stmt in stmts {
         let name = match &stmt.kind {
-            StmtKind::Fn(fd) => &fd.name,
-            StmtKind::StructDef(sd) => &sd.name,
-            StmtKind::EnumDef { name, .. } => name,
+            StmtKind::Fn(fd) => {
+                check_duplicate_type_params(&fd.type_params, &fd.name, errors, stmt.span);
+                &fd.name
+            }
+            StmtKind::StructDef(sd) => {
+                check_duplicate_type_params(&sd.type_params, &sd.name, errors, stmt.span);
+                &sd.name
+            }
+            StmtKind::EnumDef { name, variants, .. } => {
+                let mut seen_variants = std::collections::HashSet::new();
+                for (v, _) in variants {
+                    if !seen_variants.insert(v.as_str()) {
+                        push_diag(errors, stmt.span, format!("duplicate variant `{v}` in enum `{name}`"));
+                    }
+                }
+                name
+            }
             StmtKind::TraitDef { name, .. } => name,
             StmtKind::ImplBlock { struct_name, methods } => {
                 check_duplicate_methods(struct_name, methods, &mut seen_methods, errors, stmt.span);
@@ -578,6 +650,16 @@ fn check_duplicate_defs(stmts: &[Stmt], errors: &mut Vec<Diagnostic>) {
         };
         if !seen.insert(name.clone()) {
             push_diag(errors, stmt.span, format!("duplicate definition of `{name}`"));
+        }
+    }
+}
+
+/// A type parameter list that repeats a name (`fn f<T, T>`).
+fn check_duplicate_type_params(params: &[String], owner: &str, errors: &mut Vec<Diagnostic>, span: Span) {
+    let mut seen = std::collections::HashSet::new();
+    for p in params {
+        if !seen.insert(p.as_str()) {
+            push_diag(errors, span, format!("duplicate type parameter `{p}` in `{owner}`"));
         }
     }
 }
@@ -619,7 +701,7 @@ fn check_arg_types(
         let expected = category_from_type_name(pt);
         let actual = scope.category_of(arg);
         let widening = actual == Ty::Int && expected == Ty::Float;
-        if expected != Ty::Unknown && matches!(arg, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+        if expected != Ty::Unknown && is_composite_value(arg, scope) {
             push_diag(errors, span, format!(
                 "argument {} of {what} expects `{pt}` but was given a struct, enum or tuple value",
                 i + 1
@@ -700,6 +782,22 @@ fn register_fn_signatures(stmts: &[Stmt], funcs: &mut HashMap<String, (Vec<Strin
                 None => "DynamicValue".into(),
             };
             funcs.insert(fd.name.clone(), (param_tys, ret_ty));
+        }
+    }
+}
+
+fn register_decls(stmts: &[Stmt], decls: &mut Decls) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Fn(fd) => {
+                let params = fd.params.iter().map(|(_, ty)| ty.clone()).collect();
+                decls.fn_sigs.insert(fd.name.clone(), (params, fd.return_type.clone()));
+            }
+            StmtKind::StructDef(sd) => {
+                let fields = sd.fields.iter().filter_map(|(n, ty)| Some((n.clone(), ty.clone()?))).collect();
+                decls.struct_fields.insert(sd.name.clone(), fields);
+            }
+            _ => {}
         }
     }
 }
@@ -827,6 +925,26 @@ fn check_bounds(
                     ));
                 }
             }
+        }
+    }
+}
+
+/// A parameter declared with a trait as its type (`fn f(s: Shape)`) accepts
+/// only structs; reports an argument that is definitely a primitive or list.
+fn check_trait_typed_params(fn_name: &str, args: &[Expr], scope: &Scope, errors: &mut Vec<Diagnostic>, span: Span) {
+    let Some((params, _)) = scope.decls.fn_sigs.get(fn_name) else { return };
+    for (i, (declared, arg)) in params.iter().zip(args).enumerate() {
+        let Some(declared) = declared else { continue };
+        if !scope.traits.contains_key(declared.base_name()) {
+            continue;
+        }
+        let cat = scope.category_of(arg);
+        if matches!(cat, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List) {
+            push_diag(errors, span, format!(
+                "call to `{fn_name}`: argument {} must implement trait `{}`, but a {cat:?} can't implement a trait — only structs do",
+                i + 1,
+                declared.base_name()
+            ));
         }
     }
 }
@@ -1181,7 +1299,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 check_type_ann(t, &[], &format!("`{name}`"), scope, errors, span);
             }
             if let Some(t) = ty {
-                if ann_category(t) != Ty::Unknown && matches!(value, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+                if ann_category(t) != Ty::Unknown && is_composite_value(value, scope) {
                     push_diag(errors, span, format!("`{name}` is annotated `{t}` but assigned a struct, enum or tuple value"));
                 }
                 if ann_category(t) != Ty::Unknown && matches!(value, Expr::Literal(Literal::None)) {
@@ -1222,15 +1340,15 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             // struct type made `p.get()` resolve on a value that's now an Int).
             // Mirrors the transpiler's `StmtKind::Let` arm.
             let new_struct = struct_type_of(value, scope);
+            let new_enum = enum_type_of(value, scope);
             let prior_struct = scope.var_struct_types.remove(name);
             let prior_enum = scope.var_enum_types.remove(name);
             // A re-`let` of a bound name is a reassignment that may sit in one
             // branch of an `if`: keep only a type every value agrees on.
             if scope.vars.contains_key(name) {
-                let enum_of_value = match value {
-                    Expr::EnumInit { enum_name, .. } => Some(enum_name.clone()),
-                    _ => ty.as_ref().map(|t| t.base_name().to_string()).filter(|n| scope.enums.contains_key(n)),
-                };
+                let enum_of_value = new_enum
+                    .clone()
+                    .or_else(|| ty.as_ref().map(|t| t.base_name().to_string()).filter(|n| scope.enums.contains_key(n)));
                 let struct_of_value = ty.as_ref().map(|t| t.base_name().to_string()).filter(|n| scope.structs.contains_key(n)).or(new_struct);
                 if let Some(s) = prior_struct.filter(|s| struct_of_value.as_ref() == Some(s)) {
                     scope.var_struct_types.insert(name.clone(), s);
@@ -1242,10 +1360,8 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 scope.track_named_type(name, t);
             } else if let Some(sname) = new_struct {
                 scope.var_struct_types.insert(name.clone(), sname);
-            } else if let Expr::EnumInit { enum_name, .. } = value {
-                if scope.enums.contains_key(enum_name) {
-                    scope.var_enum_types.insert(name.clone(), enum_name.clone());
-                }
+            } else if let Some(ename) = new_enum {
+                scope.var_enum_types.insert(name.clone(), ename);
             }
             if ann_ty.is_none() {
                 // Re-`let`ting a bound name reassigns it, so merge with what it held.
@@ -1263,6 +1379,9 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
         StmtKind::Assign { name, value } => {
             check_expr(value, scope, errors, span);
             forbid_unit_value(value, scope, errors, span);
+            if name == "self" {
+                push_diag(errors, span, "cannot assign to `self`: assign its fields (`self.x = ...`) instead".to_string());
+            }
             // Keep a static struct/enum type only while every value given to the
             // variable agrees (mirrors the transpiler's `StmtKind::Assign` arm);
             // an assignment can't introduce one, since it may sit in one branch
@@ -1271,8 +1390,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                 if struct_type_of(value, scope) != scope.var_struct_types.get(name).cloned() {
                     scope.var_struct_types.remove(name);
                 }
-                let same_enum = matches!(value, Expr::EnumInit { enum_name, .. }
-                    if scope.var_enum_types.get(name) == Some(enum_name));
+                let same_enum = enum_type_of(value, scope).is_some_and(|e| scope.var_enum_types.get(name) == Some(&e));
                 if !same_enum {
                     scope.var_enum_types.remove(name);
                 }
@@ -1294,10 +1412,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             if let Some(Some(declared)) = scope.vars.get(name) {
                 let want = category_from_type_name(declared);
                 let got = scope.category_of(value);
-                let composite = matches!(
-                    value,
-                    Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_) | Expr::Literal(Literal::None)
-                );
+                let composite = is_composite_value(value, scope) || matches!(value, Expr::Literal(Literal::None));
                 let widening = want == Ty::Float && got == Ty::Int;
                 if want != Ty::Unknown && (composite || (got != Ty::Unknown && got != want && !widening)) {
                     push_diag(errors, span, format!(
@@ -1341,6 +1456,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
             inner.generic_structs = scope.generic_structs.clone();
             inner.traits = scope.traits.clone();
             inner.trait_impls = scope.trait_impls.clone();
+            inner.decls = scope.decls.clone();
             // Only a body that declares nested items needs its own copy of the (shared) global
             // tables; copying them for every function made checking quadratic in program size.
             if declares_items(&fd.body) {
@@ -1449,7 +1565,7 @@ fn check_stmt(stmt: &Stmt, scope: &mut Scope, errors: &mut Vec<Diagnostic>) {
                     "this function is declared to return a {:?}, so `return None` isn't allowed", scope.ret_category
                 ));
             }
-            if scope.ret_category != Ty::Unknown && matches!(e, Expr::StructInit { .. } | Expr::EnumInit { .. } | Expr::Tuple(_)) {
+            if scope.ret_category != Ty::Unknown && is_composite_value(e, scope) {
                 push_diag(errors, span, format!(
                     "this function is declared to return a {:?} but this `return` gives a struct, enum or tuple value",
                     scope.ret_category
@@ -1608,6 +1724,7 @@ fn check_impl_methods(
         inner.generic_structs = scope.generic_structs.clone();
         inner.traits = scope.traits.clone();
         inner.trait_impls = scope.trait_impls.clone();
+        inner.decls = scope.decls.clone();
         register_fn_signatures(&fd.body, std::rc::Rc::make_mut(&mut inner.funcs));
         register_struct_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.structs));
         register_methods(&fd.body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
@@ -1766,6 +1883,7 @@ fn check_default_method(
     inner.generic_structs = scope.generic_structs.clone();
     inner.traits = scope.traits.clone();
     inner.trait_impls = scope.trait_impls.clone();
+    inner.decls = scope.decls.clone();
     register_fn_signatures(&fd.body, std::rc::Rc::make_mut(&mut inner.funcs));
     register_struct_defs(&fd.body, std::rc::Rc::make_mut(&mut inner.structs));
     register_methods(&fd.body, std::rc::Rc::make_mut(&mut inner.methods), std::rc::Rc::make_mut(&mut inner.method_return_structs), std::rc::Rc::make_mut(&mut inner.method_operand_types));
@@ -2195,6 +2313,9 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 }
                 match scope.funcs.get(name) {
                     Some((param_types, _)) => {
+                        if param_types.len() == args.len() {
+                            check_trait_typed_params(name, args, scope, errors, span);
+                        }
                         if param_types.len() != args.len() {
                             push_diag(errors, span, format!(
                                 "call to `{name}` has {} argument(s), expected {}",
@@ -2403,6 +2524,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             inner.generic_structs = scope.generic_structs.clone();
             inner.traits = scope.traits.clone();
             inner.trait_impls = scope.trait_impls.clone();
+            inner.decls = scope.decls.clone();
             inner.vars = scope.vars.clone();
             inner.var_struct_types = scope.var_struct_types.clone();
             inner.var_enum_types = scope.var_enum_types.clone();
@@ -2512,6 +2634,7 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                 arm_scope.generic_structs = scope.generic_structs.clone();
                 arm_scope.traits = scope.traits.clone();
                 arm_scope.trait_impls = scope.trait_impls.clone();
+                arm_scope.decls = scope.decls.clone();
                 arm_scope.loop_depth = scope.loop_depth;
 
                 match pattern {
@@ -2543,7 +2666,15 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                             has_catch_all = true;
                         }
                     }
-                    Pattern::EnumVariant { variant, bindings } => {
+                    Pattern::EnumVariant { variant, bindings, enum_name: written } => {
+                        // `F::A(..)` against a scrutinee known to be an `E`.
+                        if let (Some(w), Some(known)) = (written, enum_name.as_ref()) {
+                            if w != known && scope.enums.contains_key(w) {
+                                push_diag(errors, span, format!(
+                                    "pattern `{w}::{variant}` names enum `{w}`, but the matched value is a `{known}`"
+                                ));
+                            }
+                        }
                         match declared_variants.and_then(|vs| vs.iter().find(|(v, _)| v == variant)) {
                             Some((_, payload)) => {
                                 covered.insert(variant.as_str());
@@ -2580,6 +2711,13 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
                         }
                     }
                     Pattern::Variant { .. } | Pattern::Struct { .. } => {
+                        if let (Pattern::Variant { variant, enum_name: Some(w), .. }, Some(known)) = (pattern, enum_name.as_ref()) {
+                            if w != known && scope.enums.contains_key(w) {
+                                push_diag(errors, span, format!(
+                                    "pattern `{w}::{variant}` names enum `{w}`, but the matched value is a `{known}`"
+                                ));
+                            }
+                        }
                         bind_pattern(pattern, enum_name.as_ref().map(|n| TypeAnn::Name(n.clone())).as_ref(), &mut arm_scope, errors, span);
                     }
                     // Resolved away by `patterns::resolve`; only reachable
@@ -2606,6 +2744,30 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
             let arm_pats: Vec<&Pattern> = arms.iter().map(|(p, _)| p).collect();
             for (i, why) in crate::patterns::unreachable_arms(&arm_pats) {
                 push_diag(errors, span, format!("match arm {} is unreachable: it {why}", i + 1));
+            }
+
+            // A tuple scrutinee whose every element is a known enum or a Bool:
+            // the combinations must be covered, too.
+            if enum_name.is_none() {
+                if let Expr::Tuple(items) = scrutinee.as_ref() {
+                    let columns: Option<Vec<TypeAnn>> = items
+                        .iter()
+                        .map(|item| match enum_type_of(item, scope) {
+                            Some(e) => Some(TypeAnn::Name(e)),
+                            None if scope.category_of(item) == Ty::Bool => Some(TypeAnn::Name("Bool".to_string())),
+                            None => None,
+                        })
+                        .collect();
+                    if let Some(columns) = columns.filter(|c| !c.is_empty()) {
+                        let missing = crate::patterns::uncovered_tuple_cases(&scope.enums, columns, &arm_pats);
+                        if !missing.is_empty() {
+                            push_diag(errors, span, format!(
+                                "match on a tuple is not exhaustive — not covered: {}\nhelp: add arms for these cases, or a `_ => ...` arm",
+                                missing.join(", ")
+                            ));
+                        }
+                    }
+                }
             }
 
             // Skip exhaustiveness entirely when the scrutinee's enum type
@@ -2645,11 +2807,40 @@ fn check_expr(expr: &Expr, scope: &Scope, errors: &mut Vec<Diagnostic>, span: Sp
 fn enum_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
     match expr {
         Expr::Ident(name) => scope.var_enum_types.get(name).cloned(),
+        // A call to a function declared `-> SomeEnum`, or a field declared so.
+        Expr::Call { .. } | Expr::FieldAccess { .. } => {
+            let ty = declared_type_of(expr, scope)?;
+            scope.enums.contains_key(ty.base_name()).then(|| ty.base_name().to_string())
+        }
         // Only when `enum_name` is a real enum — see `Expr::EnumInit`'s
         // check_expr arm, which resolves the same node as a qualified
         // function call when it isn't.
         Expr::EnumInit { enum_name, .. } if scope.enums.contains_key(enum_name) => {
             Some(enum_name.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The declared type of a call to a top-level function (its return type) or
+/// of a field read off a value of known struct type (the field's type) —
+/// `None` for anything else, a generic result (`-> T`), or an unannotated
+/// declaration.
+fn declared_type_of(expr: &Expr, scope: &Scope) -> Option<TypeAnn> {
+    match expr {
+        Expr::Call { callee, .. } => {
+            let Expr::Ident(name) = callee.as_ref() else { return None };
+            if scope.vars.contains_key(name) || scope.generic_funcs.contains_key(name) {
+                return None;
+            }
+            scope.decls.fn_sigs.get(name)?.1.clone()
+        }
+        Expr::FieldAccess { target, field } => {
+            let st = struct_type_of(target, scope)?;
+            if scope.generic_structs.contains_key(&st) {
+                return None;
+            }
+            scope.decls.struct_fields.get(&st)?.get(field).cloned()
         }
         _ => None,
     }
@@ -2664,6 +2855,11 @@ fn struct_type_of(expr: &Expr, scope: &Scope) -> Option<String> {
     match expr {
         Expr::Ident(name) => scope.var_struct_types.get(name).cloned(),
         Expr::StructInit { name, .. } => Some(name.clone()),
+        // A call to a function declared `-> SomeStruct`, or a field declared so.
+        Expr::Call { .. } | Expr::FieldAccess { .. } => {
+            let ty = declared_type_of(expr, scope)?;
+            scope.structs.contains_key(ty.base_name()).then(|| ty.base_name().to_string())
+        }
         // A method whose declared return type names a struct: that's what
         // makes `a.scaled(2).x` and a chain of overloaded operators
         // (`a + b + c`, which nests one `__add__` inside another) resolve.
@@ -2729,6 +2925,18 @@ fn check_operator_overload(
     // primitive category. A scalar overload like `__mul__(self, k: Int)`
     // expects a primitive, so `a * 3` passes. Unknown-typed args pass, as
     // the checker is dynamic-by-default.
+    // The reverse: a primitive-typed operand (`__mul__(self, k: Int)`) given a struct.
+    if let (Some(param), [arg]) = (param_types.get(1), args) {
+        let want = category_from_type_name(param);
+        if want != Ty::Unknown {
+            if let Some(got) = struct_type_of(arg, scope) {
+                push_diag(errors, span, format!(
+                    "operator `{symbol}` on `{struct_name}` expects {} operand but was given a `{got}`",
+                    a_ty(want)
+                ));
+            }
+        }
+    }
     if scope.structs.contains_key(struct_name) && !args.is_empty() {
         let declared_operand = scope
             .method_operand_types
@@ -2786,7 +2994,7 @@ fn check_operator_method_arity(
                 "comparison method `{struct_name}.{}` must be declared `-> Bool`", fd.name
             ));
         }
-        if !crate::transpiler::mutating_methods_of(std::slice::from_ref(fd)).is_empty() {
+        if !crate::transpiler::mutating_methods_of(&[fd]).is_empty() {
             push_diag(errors, span, format!(
                 "comparison method `{struct_name}.{}` can't change `self` — comparing must not mutate", fd.name
             ));

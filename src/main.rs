@@ -213,7 +213,12 @@ fn cmd_run(args: &[String]) {
     let rest = &args[1..];
     pipeline::set_program_args(rest.strip_prefix(&["--".to_string()]).unwrap_or(rest).to_vec());
     pipeline::set_program_name(input.clone());
-    let work_dir = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
+    // One directory per `oxidized run` process: the generated files are named
+    // after the source file's stem, so two runs sharing a directory (two
+    // `main.ox` in different folders) overwrote each other's binary.
+    let root = env::temp_dir().join(if wasm { "oxidized_run_wasm" } else { "oxidized_run" });
+    prune_stale_run_dirs(&root);
+    let work_dir = root.join(process::id().to_string());
     let stdin_source = (input == "-").then(|| read_source(input));
     let result = match (input.as_str(), wasm) {
         ("-", false) => pipeline::compile_and_run_source(stdin_source.as_deref().unwrap(), &work_dir, "program"),
@@ -221,11 +226,27 @@ fn cmd_run(args: &[String]) {
         (_, false) => pipeline::compile_and_run_file(std::path::Path::new(input), &work_dir),
         (_, true) => pipeline::compile_and_run_file_wasm(std::path::Path::new(input), &work_dir),
     };
+    // `process::exit` skips destructors, so clean up explicitly.
+    let _ = fs::remove_dir_all(&work_dir);
     match result {
         Ok(status) => process::exit(status.code().unwrap_or(1)),
         Err(e) => {
             report_error(&e, input, stdin_source.as_deref());
             process::exit(1);
+        }
+    }
+}
+
+/// Removes per-process run directories left behind by runs that were killed
+/// before they could clean up (their process id is no longer alive).
+fn prune_stale_run_dirs(root: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        // Only on Linux can liveness be checked cheaply; elsewhere leave them.
+        if cfg!(target_os = "linux") && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
