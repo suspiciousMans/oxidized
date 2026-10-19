@@ -20,4 +20,21 @@ const wasi = new WASI({
 
 const wasmBuffer = await readFile(wasmPath);
 const { instance } = await WebAssembly.instantiate(wasmBuffer, wasi.getImportObject());
-process.exit(wasi.start(instance));
+try {
+    process.exit(wasi.start(instance));
+} catch (e) {
+    // A Rust panic compiles to `unreachable`, which surfaces here as a
+    // WebAssembly.RuntimeError. Natively a panic exits 101 (its message is
+    // already on stderr); a stack overflow shows as an out-of-bounds access.
+    if (e instanceof WebAssembly.RuntimeError) {
+        if (!/unreachable/.test(e.message)) {
+            process.stderr.write(`oxidized: wasm trap: ${e.message}\n`);
+        }
+        process.exit(101);
+    }
+    if (e instanceof RangeError && /call stack/i.test(e.message)) {
+        process.stderr.write("oxidized: stack overflow (recursion too deep for --wasm; a native run has a much larger stack)\n");
+        process.exit(101);
+    }
+    throw e;
+}

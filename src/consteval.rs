@@ -582,7 +582,7 @@ fn equal(l: &Literal, r: &Literal) -> Option<bool> {
     use Literal::{Bool, Float, Int, None as Nil, Str};
     match (l, r) {
         (Int(a), Int(b)) => Some(a == b),
-        (Float(a), Float(b)) => Some((a - b).abs() < 1e-9),
+        (Float(a), Float(b)) => Some(a == b || (a - b).abs() < 1e-9),
         (Str(a), Str(b)) => Some(a == b),
         (Bool(a), Bool(b)) => Some(a == b),
         (Nil, Nil) => Some(true),

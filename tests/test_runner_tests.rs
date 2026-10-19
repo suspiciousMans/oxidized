@@ -137,7 +137,8 @@ fn assert_eq_shows_the_types_when_the_text_matches() {
     let d = fresh_dir();
     let f = write(&d, "h.ox", "fn test_t() { assert_eq(1, \"1\") }\n");
     let (_, out, _) = run_test(&[&f]);
-    assert!(out.contains("Int(1)") && out.contains("Str(\"1\")"), "{out}");
+    // Same text, different kinds: the failure names each kind.
+    assert!(out.contains("left=1 (Int), right=1 (String)"), "{out}");
 }
 
 #[test]

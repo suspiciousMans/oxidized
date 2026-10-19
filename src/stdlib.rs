@@ -158,7 +158,7 @@ fn __ox_pad(s: DynamicValue, width: DynamicValue, pad: DynamicValue, left: bool)
     let s = __ox_str_arg(&s, who);
     let pad: Vec<char> = __ox_str_arg(&pad, who).chars().collect();
     let have = s.chars().count();
-    let want = width.as_i64().max(0) as usize;
+    let want = __ox_uidx(width.as_i64().max(0));
     if have >= want || pad.is_empty() {
         return DynamicValue::Str(s);
     }
@@ -176,7 +176,7 @@ pub fn __ox_pad_right(s: DynamicValue, width: DynamicValue, pad: DynamicValue) -
 
 pub fn __ox_repeat(s: DynamicValue, n: DynamicValue) -> DynamicValue {
     let s = __ox_str_arg(&s, "repeat");
-    DynamicValue::Str(s.repeat(n.as_i64().max(0) as usize))
+    DynamicValue::Str(s.repeat(__ox_uidx(n.as_i64().max(0))))
 }
 
 pub fn __ox_format_float(x: DynamicValue, digits: DynamicValue) -> DynamicValue {
@@ -1434,7 +1434,21 @@ pub fn __ox_assert_eq(a: DynamicValue, b: DynamicValue) -> DynamicValue {
     if a != b {
         let (l, r) = (a.to_string(), b.to_string());
         if l == r {
-            panic!("assert_eq failed: left={} ({:?}), right={} ({:?})", l, a, r, b);
+            // Same text, different kinds (`1` and `"1"`): say which is which.
+            let kind = |v: &DynamicValue| match v {
+                DynamicValue::Int(_) => "Int",
+                DynamicValue::Float(_) => "Float",
+                DynamicValue::Str(_) => "String",
+                DynamicValue::Bool(_) => "Bool",
+                DynamicValue::List(_) => "List",
+                DynamicValue::Tuple(_) => "Tuple",
+                DynamicValue::Map(_) => "Map",
+                DynamicValue::Struct(..) => "Struct",
+                DynamicValue::Enum(..) => "Enum",
+                DynamicValue::Function(_) => "Function",
+                DynamicValue::None => "None",
+            };
+            panic!("assert_eq failed: left={} ({}), right={} ({})", l, kind(&a), r, kind(&b));
         }
         panic!("assert_eq failed: left={}, right={}", l, r);
     }

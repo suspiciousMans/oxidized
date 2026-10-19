@@ -380,9 +380,8 @@ impl<'a> Parser<'a> {
             | Some(Token::Minus)
             | Some(Token::Bang)
             | Some(Token::Match) => self.parse_expr_stmt(),
-            Some(Token::Eof) => Err("unexpected EOF".into()),
+            Some(Token::Eof) | None => Err(format!("unexpected EOF{}", self.loc_at(self.pos.min(self.tokens.len().saturating_sub(1))))),
             Some(other) => Err(format!("unexpected token {:?} in statement position{}", other, self.loc())),
-            None => Err("unexpected EOF".into()),
         }
     }
 
