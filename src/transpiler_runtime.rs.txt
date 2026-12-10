@@ -1,0 +1,1605 @@
+
+// Borrowing reads: `xs[i]`, `o.items[i].name` and `len(xs)` look through a
+// chain of places by reference, so only the final element is ever cloned
+// (reading by value used to clone the whole list on every access).
+pub fn __ox_fld<'a>(v: &'a DynamicValue, name: &str) -> &'a DynamicValue {
+    match v {
+        DynamicValue::Struct(struct_name, fields) => fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("no field `{}` on struct `{}`", name, struct_name)),
+        // `m.key` on a Map reads `m["key"]` (how http_serve delivers a `Request`).
+        DynamicValue::Map(m) => m
+            .get(&DynamicValue::Str(name.to_string()))
+            .unwrap_or_else(|| panic!("no key `{}` in map", name)),
+        other => panic!("type error: cannot access field `{}` on {:?}", name, other),
+    }
+}
+/// An index as a `usize` that is out of every range when it is negative or too
+/// big for the target: `i as usize` wraps (to 0 for 2^32 on wasm32), so an
+/// out-of-range Int silently addressed an element.
+pub fn __ox_uidx(i: i64) -> usize {
+    if i < 0 || (i as u64) > usize::MAX as u64 { usize::MAX } else { i as usize }
+}
+pub fn __ox_idx<'a>(v: &'a DynamicValue, key: DynamicValue) -> std::borrow::Cow<'a, DynamicValue> {
+    match v {
+        DynamicValue::Map(entries) => std::borrow::Cow::Borrowed(
+            entries
+                .get(&key)
+                .unwrap_or_else(|| panic!("no entry for key {:?}", key)),
+        ),
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => {
+            let i = key.as_i64();
+            if __ox_uidx(i) >= items.len() {
+                panic!("index {} out of bounds (len {})", i, items.len());
+            }
+            std::borrow::Cow::Borrowed(&items[__ox_uidx(i)])
+        }
+        other => std::borrow::Cow::Owned(other.index(key.as_i64())),
+    }
+}
+pub fn __ox_len(v: &DynamicValue) -> DynamicValue {
+    match v {
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => DynamicValue::Int(items.len() as i64),
+        DynamicValue::Str(s) => DynamicValue::Int(s.chars().count() as i64),
+        DynamicValue::Map(entries) => DynamicValue::Int(entries.len() as i64),
+        other => panic!("type error: len() expects a List, String, or Map, got {:?}", other),
+    }
+}
+
+// Mutable access to one element / field, for `xs[i] = v` and `o.p.x = v`.
+pub fn __ox_vec_index_mut(items: &mut Vec<DynamicValue>, i: DynamicValue) -> &mut DynamicValue {
+    let i = i.as_i64();
+    let len = items.len();
+    if __ox_uidx(i) >= len {
+        panic!("index {} out of bounds (len {})", i, len);
+    }
+    &mut items[__ox_uidx(i)]
+}
+pub fn __ox_index_mut(v: &mut DynamicValue, i: DynamicValue) -> &mut DynamicValue {
+    match v {
+        // `m[key] = v` inserts the key when it is missing.
+        DynamicValue::Map(entries) => {
+            entries.entry_mut(i)
+        }
+        DynamicValue::List(items) => __ox_vec_index_mut(items, i),
+        DynamicValue::Str(_) => panic!("type error: a String can't be assigned into by index"),
+        DynamicValue::Tuple(_) => panic!("type error: a tuple can't be assigned into by index"),
+        other => panic!("type error: cannot index into {:?}", other),
+    }
+}
+pub fn __ox_field_mut<'a>(v: &'a mut DynamicValue, name: &str) -> &'a mut DynamicValue {
+    match v {
+        DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
+            Some(entry) => &mut entry.1,
+            None => panic!("no field `{}` on struct `{}`", name, struct_name),
+        },
+        other => panic!("type error: cannot access field `{}` on {:?}", name, other),
+    }
+}
+
+// Stack guard: the generated `main` runs the program on a big-stack thread and
+// records where that stack starts; every user function entry calls
+// `__ox_stack_check`, so unbounded recursion becomes a readable panic (exit
+// code 101) rather than a native stack-overflow abort. Base 0 (wasm, or the
+// thread could not be created) disables the check.
+const __OX_STACK_BUDGET: usize = (1 << 30) - (32 << 20);
+thread_local! { static __OX_STACK_BASE: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+pub fn __ox_set_stack_base() {
+    let marker = 0u8;
+    __OX_STACK_BASE.with(|b| b.set(&marker as *const u8 as usize));
+}
+#[inline]
+pub fn __ox_stack_check() {
+    let base = __OX_STACK_BASE.with(|b| b.get());
+    if base != 0 {
+        let marker = 0u8;
+        let here = &marker as *const u8 as usize;
+        if base.wrapping_sub(here) > __OX_STACK_BUDGET {
+            panic!("recursion limit exceeded: the call stack is full (unbounded recursion?)");
+        }
+    }
+}
+
+// Compile-time proof that values can cross threads: if a non-thread-safe field is
+// ever added to DynamicValue, every generated program stops compiling here.
+#[allow(dead_code)]
+const _: fn() = || { fn assert_send_sync<T: Send + Sync>() {} assert_send_sync::<DynamicValue>(); };
+
+// A shared, lockable cell for variables a closure captures and mutates. It keeps
+// the `borrow()` / `borrow_mut()` spelling the generated code already uses, but is
+// an `Arc<Mutex<T>>` so closures (and the values holding them) are Send + Sync.
+// A panic in one thread must not poison the cell for the others.
+pub struct OxCell<T>(std::sync::Arc<std::sync::Mutex<T>>);
+impl<T> Clone for OxCell<T> {
+    fn clone(&self) -> Self { OxCell(self.0.clone()) }
+}
+impl<T> OxCell<T> {
+    pub fn new(v: T) -> Self { OxCell(std::sync::Arc::new(std::sync::Mutex::new(v))) }
+    pub fn borrow(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+// A first-class function value: Rc gives cheap Clone regardless of the
+// underlying closure's own Cloneness (dyn Fn can't derive it), and the
+// manual Debug/PartialEq/PartialOrd impls below let DynamicValue keep
+// deriving all three despite wrapping a trait object that implements none
+// of them itself.
+#[derive(Clone)]
+pub struct OxFn(std::sync::Arc<dyn Fn(Vec<DynamicValue>) -> DynamicValue + Send + Sync>);
+
+impl OxFn {
+    pub fn new(f: impl Fn(Vec<DynamicValue>) -> DynamicValue + Send + Sync + 'static) -> Self {
+        OxFn(std::sync::Arc::new(f))
+    }
+    pub fn call(&self, args: Vec<DynamicValue>) -> DynamicValue {
+        (self.0)(args)
+    }
+}
+
+impl std::fmt::Debug for OxFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<function>")
+    }
+}
+
+impl PartialEq for OxFn {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+impl PartialOrd for OxFn {
+    fn partial_cmp(&self, _other: &Self) -> Option<std::cmp::Ordering> {
+        None
+    }
+}
+
+// A List's elements, shared copy-on-write: cloning a list (which every
+// by-value use of a variable, argument or struct field does) is O(1), and the
+// first mutation of a shared list copies it. Derefs to `Vec<DynamicValue>`.
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
+pub struct OxList(std::sync::Arc<Vec<DynamicValue>>);
+impl OxList {
+    pub fn into_vec(self) -> Vec<DynamicValue> {
+        match std::sync::Arc::try_unwrap(self.0) {
+            Ok(v) => v,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+impl std::iter::FromIterator<DynamicValue> for OxList {
+    fn from_iter<I: IntoIterator<Item = DynamicValue>>(iter: I) -> Self {
+        OxList(std::sync::Arc::new(iter.into_iter().collect()))
+    }
+}
+impl From<Vec<DynamicValue>> for OxList {
+    fn from(v: Vec<DynamicValue>) -> Self {
+        OxList(std::sync::Arc::new(v))
+    }
+}
+impl std::ops::Deref for OxList {
+    type Target = Vec<DynamicValue>;
+    fn deref(&self) -> &Vec<DynamicValue> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for OxList {
+    fn deref_mut(&mut self) -> &mut Vec<DynamicValue> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+// A Map's entries: a hash-indexed, insertion-ordered table shared
+// copy-on-write (cloning a map is O(1); the first write to a shared map
+// copies it), like `OxList`. `entries` keeps insertion order (a removed
+// entry leaves a `None` hole that the next rebuild squeezes out); `table` is
+// an open-addressing index (linear probing, 0 = empty, n = entry n-1) keyed
+// by a hash of the *canonical* key form, see `__ox_hash_into`/`__ox_key_eq`.
+#[derive(Clone, Debug)]
+pub struct OxMap(std::sync::Arc<OxMapData>);
+#[derive(Clone, Debug, Default)]
+pub struct OxMapData {
+    entries: Vec<Option<(u64, DynamicValue, DynamicValue)>>,
+    table: Vec<u32>,
+    live: usize,
+}
+// Float keys: NaN is rejected; a float with an integral value (including
+// -0.0) is the same key as the equal Int; any other float is its exact bits.
+// (Map keys do NOT use `==`'s 1e-9 tolerance: it cannot back a hash.)
+fn __ox_float_key(f: f64) -> Result<i64, u64> {
+    if f.is_nan() {
+        panic!("type error: NaN can't be used as a map key");
+    }
+    if f.fract() == 0.0 && f.abs() < 9.0e18 {
+        Ok(f as i64)
+    } else {
+        Err(f.to_bits())
+    }
+}
+fn __ox_hash_into(v: &DynamicValue, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    match v {
+        DynamicValue::Int(i) => { 0u8.hash(h); i.hash(h); }
+        DynamicValue::Float(f) => match __ox_float_key(*f) {
+            Ok(i) => { 0u8.hash(h); i.hash(h); }
+            Err(bits) => { 1u8.hash(h); bits.hash(h); }
+        },
+        DynamicValue::Str(s) => { 2u8.hash(h); s.hash(h); }
+        DynamicValue::Bool(b) => { 3u8.hash(h); b.hash(h); }
+        DynamicValue::None => { 4u8.hash(h); }
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => {
+            (if matches!(v, DynamicValue::List(_)) { 5u8 } else { 6u8 }).hash(h);
+            items.len().hash(h);
+            for x in items.iter() { __ox_hash_into(x, h); }
+        }
+        DynamicValue::Struct(n, fields) => {
+            7u8.hash(h);
+            n.hash(h);
+            for (fname, x) in fields.iter() { fname.hash(h); __ox_hash_into(x, h); }
+        }
+        DynamicValue::Enum(n, variant, payload) => {
+            8u8.hash(h);
+            n.hash(h);
+            variant.hash(h);
+            payload.len().hash(h);
+            for x in payload.iter() { __ox_hash_into(x, h); }
+        }
+        DynamicValue::Map(_) | DynamicValue::Function(_) => panic!("type error: a Map or Function can't be used as a map key"),
+    }
+}
+fn __ox_hash_key(v: &DynamicValue) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    __ox_hash_into(v, &mut h);
+    h.finish()
+}
+fn __ox_key_eq(a: &DynamicValue, b: &DynamicValue) -> bool {
+    type V = DynamicValue;
+    match (a, b) {
+        (V::Int(x), V::Int(y)) => x == y,
+        (V::Float(x), V::Float(y)) => __ox_float_key(*x) == __ox_float_key(*y),
+        (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => __ox_float_key(*y) == Ok(*x),
+        (V::Str(x), V::Str(y)) => x == y,
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::None, V::None) => true,
+        (V::List(x), V::List(y)) | (V::Tuple(x), V::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| __ox_key_eq(p, q))
+        }
+        (V::Struct(an, af), V::Struct(bn, bf)) => {
+            an == bn && af.len() == bf.len()
+                && af.iter().zip(bf.iter()).all(|((n1, x), (n2, y))| n1 == n2 && __ox_key_eq(x, y))
+        }
+        (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => {
+            an == bn && av == bv && ap.len() == bp.len() && ap.iter().zip(bp.iter()).all(|(x, y)| __ox_key_eq(x, y))
+        }
+        _ => false,
+    }
+}
+impl OxMapData {
+    fn find(&self, h: u64, key: &DynamicValue) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            let slot = self.table[i];
+            if slot == 0 {
+                return None;
+            }
+            if let Some((eh, k, _)) = &self.entries[(slot - 1) as usize] {
+                if *eh == h && __ox_key_eq(k, key) {
+                    return Some((slot - 1) as usize);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    fn rebuild(&mut self, want: usize) {
+        self.entries.retain(|e| e.is_some());
+        let mut cap = 8;
+        while cap < want * 4 {
+            cap *= 2;
+        }
+        self.table = vec![0; cap];
+        let mask = cap - 1;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if let Some((h, _, _)) = e {
+                let mut i = (*h as usize) & mask;
+                while self.table[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                self.table[i] = (idx + 1) as u32;
+            }
+        }
+    }
+    fn push_new(&mut self, h: u64, key: DynamicValue, val: DynamicValue) -> usize {
+        if (self.entries.len() + 1) * 2 > self.table.len() {
+            self.rebuild(self.live + 1);
+        }
+        let mask = self.table.len() - 1;
+        let mut i = (h as usize) & mask;
+        while self.table[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        self.entries.push(Some((h, key, val)));
+        self.table[i] = self.entries.len() as u32;
+        self.live += 1;
+        self.entries.len() - 1
+    }
+}
+impl OxMap {
+    pub fn new() -> OxMap {
+        OxMap(std::sync::Arc::new(OxMapData::default()))
+    }
+    pub fn len(&self) -> usize {
+        self.0.live
+    }
+    pub fn get(&self, key: &DynamicValue) -> Option<&DynamicValue> {
+        let h = __ox_hash_key(key);
+        self.0.find(h, key).map(|i| &self.0.entries[i].as_ref().unwrap().2)
+    }
+    pub fn contains(&self, key: &DynamicValue) -> bool {
+        self.0.find(__ox_hash_key(key), key).is_some()
+    }
+    pub fn insert(&mut self, key: DynamicValue, val: DynamicValue) {
+        *self.entry_mut(key) = val;
+    }
+    /// The value slot for `key`, inserting `None` first when it is missing.
+    pub fn entry_mut(&mut self, key: DynamicValue) -> &mut DynamicValue {
+        let h = __ox_hash_key(&key);
+        let data = std::sync::Arc::make_mut(&mut self.0);
+        let idx = match data.find(h, &key) {
+            Some(i) => i,
+            None => data.push_new(h, key, DynamicValue::None),
+        };
+        &mut data.entries[idx].as_mut().unwrap().2
+    }
+    pub fn remove(&mut self, key: &DynamicValue) {
+        let h = __ox_hash_key(key);
+        if self.0.find(h, key).is_none() {
+            return;
+        }
+        let data = std::sync::Arc::make_mut(&mut self.0);
+        if let Some(i) = data.find(h, key) {
+            data.entries[i] = None;
+            data.live -= 1;
+            if data.live == 0 {
+                data.entries.clear();
+                data.table.clear();
+            }
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&DynamicValue, &DynamicValue)> {
+        self.0.entries.iter().filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v)))
+    }
+    pub fn into_pairs(self) -> Vec<(DynamicValue, DynamicValue)> {
+        let data = match std::sync::Arc::try_unwrap(self.0) {
+            Ok(d) => d,
+            Err(shared) => (*shared).clone(),
+        };
+        data.entries.into_iter().flatten().map(|(_, k, v)| (k, v)).collect()
+    }
+}
+impl PartialEq for OxMap {
+    fn eq(&self, other: &Self) -> bool {
+        // Maps are equal when they bind the same keys to equal values, whatever
+        // order the keys were inserted in (printing and iteration keep it).
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|ov| ov == v)))
+    }
+}
+impl PartialOrd for OxMap {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.iter().collect::<Vec<_>>().partial_cmp(&other.iter().collect::<Vec<_>>())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DynamicValue {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    List(OxList),
+    // A fixed-size positional group: `(1, "a")`. Unlike `List` it prints in
+    // parentheses and is only ever indexed, destructured or matched.
+    Tuple(OxList),
+    // Vec<(field name, value)>, not a HashMap, so this still derives
+    // PartialOrd (needed for </>/<=/>= between DynamicValues elsewhere)
+    // and preserves declaration order for Debug/to_string output.
+    Struct(String, Vec<(String, DynamicValue)>),
+    // (enum type name, variant name, positional payload) — mirrors
+    // `Struct`'s shape; `match` (see `emit_match`) dispatches on the
+    // variant-name string at runtime.
+    Enum(String, String, Vec<DynamicValue>),
+    // A hash-indexed, insertion-ordered map (see `OxMap`).
+    Map(OxMap),
+    Function(OxFn),
+    None,
+}
+
+impl std::ops::Add for DynamicValue {
+    type Output = DynamicValue;
+    fn add(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a + b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a + b),
+            (DynamicValue::Str(a), DynamicValue::Str(b)) => DynamicValue::Str(a + &b),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__add__", l, Some(r)).unwrap_or_else(|| panic!("type error in +: cannot apply it to {} and {}", lk, rk))
+            }
+        }
+    }
+}
+
+impl std::ops::Sub for DynamicValue {
+    type Output = DynamicValue;
+    fn sub(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a - b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a - b),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__sub__", l, Some(r)).unwrap_or_else(|| panic!("type error in -: cannot apply it to {} and {}", lk, rk))
+            }
+        }
+    }
+}
+
+impl std::ops::Mul for DynamicValue {
+    type Output = DynamicValue;
+    fn mul(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a * b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a * b),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__mul__", l, Some(r)).unwrap_or_else(|| panic!("type error in *: cannot apply it to {} and {}", lk, rk))
+            }
+        }
+    }
+}
+
+impl std::ops::Div for DynamicValue {
+    type Output = DynamicValue;
+    fn div(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a / b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a / b),
+            (l, r) => {
+                let (lk, rk) = (l.kind_name(), r.kind_name());
+                __ox_dispatch_op("__div__", l, Some(r)).unwrap_or_else(|| panic!("type error in /: cannot apply it to {} and {}", lk, rk))
+            }
+        }
+    }
+}
+
+impl std::ops::Rem for DynamicValue {
+    type Output = DynamicValue;
+    fn rem(self, other: DynamicValue) -> DynamicValue {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => DynamicValue::Int(a % b),
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => DynamicValue::Float(a % b),
+            (l, r) => panic!("type error in %: cannot apply it to {} and {}", l.kind_name(), r.kind_name()),
+        }
+    }
+}
+
+impl std::ops::Neg for DynamicValue {
+    type Output = DynamicValue;
+    fn neg(self) -> DynamicValue {
+        match self {
+            DynamicValue::Int(a) => DynamicValue::Int(-a),
+            DynamicValue::Float(a) => DynamicValue::Float(-a),
+            other => __ox_dispatch_op("__neg__", other, None).unwrap_or_else(|| panic!("type error in unary -")),
+        }
+    }
+}
+
+impl PartialEq for DynamicValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a == b,
+            // `==` first (infinities: `inf - inf` is NaN), then the tolerance.
+            (DynamicValue::Float(a), DynamicValue::Float(b)) => a == b || (a - b).abs() < 1e-9,
+            // `<` already compares Int with Float numerically; `==` must agree.
+            (DynamicValue::Int(a), DynamicValue::Float(b)) | (DynamicValue::Float(b), DynamicValue::Int(a)) => {
+                let a = *a as f64;
+                a == *b || (a - b).abs() < 1e-9
+            }
+            (DynamicValue::Str(a), DynamicValue::Str(b)) => a == b,
+            (DynamicValue::Bool(a), DynamicValue::Bool(b)) => a == b,
+            (DynamicValue::List(a), DynamicValue::List(b)) => a == b,
+            (DynamicValue::Tuple(a), DynamicValue::Tuple(b)) => a == b,
+            (DynamicValue::Struct(an, af), DynamicValue::Struct(bn, bf)) => {
+                // A struct that defines `__eq__` decides for itself; any other
+                // struct is equal when every field is.
+                if an == bn {
+                    if let Some(answer) = __ox_dispatch_op("__eq__", self.clone(), Some(other.clone())) {
+                        return answer.is_truthy();
+                    }
+                }
+                an == bn && af == bf
+            }
+            (DynamicValue::Enum(an, av, ap), DynamicValue::Enum(bn, bv, bp)) => an == bn && av == bv && ap == bp,
+            (DynamicValue::Map(a), DynamicValue::Map(b)) => a == b,
+            (DynamicValue::None, DynamicValue::None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl PartialOrd for DynamicValue {
+    // `<`, `<=`, `>` and `>=` on two Ints are the hottest comparisons in
+    // loops; answer them without building an `Ordering`.
+    #[inline]
+    fn lt(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a < b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_lt()),
+        }
+    }
+    #[inline]
+    fn le(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a <= b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_le()),
+        }
+    }
+    #[inline]
+    fn gt(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a > b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_gt()),
+        }
+    }
+    #[inline]
+    fn ge(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DynamicValue::Int(a), DynamicValue::Int(b)) => a >= b,
+            _ => self.partial_cmp(other).is_some_and(|o| o.is_ge()),
+        }
+    }
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        type V = DynamicValue;
+        // Values of different kinds (other than Int with Float), different
+        // structs or different enums have no order: `1 < "x"` used to be
+        // `true` by an internal ranking of kinds, while `sort([1, "a"])`
+        // panicked. Both are a type error now, as `+` on them is.
+        fn unordered(a: &DynamicValue, b: &DynamicValue) -> ! {
+            panic!("type error: cannot order {} and {} with < > <= >=", a.kind_name(), b.kind_name())
+        }
+        match (self, other) {
+            (V::Int(a), V::Int(b)) => a.partial_cmp(b),
+            (V::Float(a), V::Float(b)) => a.partial_cmp(b),
+            // Int and Float compare by value, as `==` does.
+            (V::Int(a), V::Float(b)) => (*a as f64).partial_cmp(b),
+            (V::Float(a), V::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (V::Str(a), V::Str(b)) => a.partial_cmp(b),
+            (V::Bool(a), V::Bool(b)) => a.partial_cmp(b),
+            (V::List(a), V::List(b)) | (V::Tuple(a), V::Tuple(b)) => a.partial_cmp(b),
+            (V::Struct(an, af), V::Struct(bn, bf)) => {
+                // A struct that defines `__lt__` orders by it: less when
+                // `self < other`, greater when `other < self`, else equal.
+                // That one method gives `<`, `>`, `<=` and `>=`.
+                if an == bn {
+                    if let Some(less) = __ox_dispatch_op("__lt__", self.clone(), Some(other.clone())) {
+                        if less.is_truthy() {
+                            return Some(std::cmp::Ordering::Less);
+                        }
+                        let greater = __ox_dispatch_op("__lt__", other.clone(), Some(self.clone()))
+                            .is_some_and(|g| g.is_truthy());
+                        return Some(if greater { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+                    }
+                }
+                if an != bn {
+                    unordered(self, other);
+                }
+                af.partial_cmp(bf)
+            }
+            (V::Enum(an, av, ap), V::Enum(bn, bv, bp)) => {
+                if an != bn {
+                    unordered(self, other);
+                }
+                // Variants order as declared (`Red < Green < Blue`), then by
+                // payload; `__ox_variant_index` is generated per program.
+                match (__ox_variant_index(an, av), __ox_variant_index(bn, bv)) {
+                    (Some(ai), Some(bi)) => (ai, ap).partial_cmp(&(bi, bp)),
+                    _ => (av, ap).partial_cmp(&(bv, bp)),
+                }
+            }
+            (V::Map(a), V::Map(b)) => a.partial_cmp(b),
+            (V::Function(a), V::Function(b)) => a.partial_cmp(b),
+            (V::None, V::None) => Some(std::cmp::Ordering::Equal),
+            _ => unordered(self, other),
+        }
+    }
+}
+
+impl DynamicValue {
+    pub fn list(items: Vec<DynamicValue>) -> DynamicValue {
+        DynamicValue::List(items.into())
+    }
+
+    pub fn tuple(items: Vec<DynamicValue>) -> DynamicValue {
+        DynamicValue::Tuple(items.into())
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            DynamicValue::Bool(b) => *b,
+            DynamicValue::None => false,
+            _ => true,
+        }
+    }
+
+    pub fn to_string(&self) -> String {
+        match self {
+            DynamicValue::Int(n) => n.to_string(),
+            DynamicValue::Float(n) => {
+                // The shortest digits that read back as the same value, with
+                // `.0` added to a whole number (`3.0`). The `==` tolerance
+                // must not leak in here: `1e-10` is not `0.0`.
+                let s = format!("{}", n);
+                if n.is_finite() && !s.contains('.') { format!("{s}.0") } else { s }
+            }
+            DynamicValue::Str(s) => s.clone(),
+            DynamicValue::Bool(b) => {
+                if *b { "true".into() } else { "false".into() }
+            }
+            DynamicValue::None => "None".into(),
+            DynamicValue::List(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            DynamicValue::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                if items.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
+            }
+            DynamicValue::Struct(name, fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.to_string()))
+                    .collect();
+                format!("{} {{ {} }}", name, parts.join(", "))
+            }
+            DynamicValue::Enum(_, variant, payload) => {
+                if payload.is_empty() {
+                    variant.clone()
+                } else {
+                    let parts: Vec<String> = payload.iter().map(|v| v.to_string()).collect();
+                    format!("{}({})", variant, parts.join(", "))
+                }
+            }
+            DynamicValue::Map(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.to_string(), v.to_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            DynamicValue::Function(_) => "<function>".into(),
+        }
+    }
+
+    /// A short name for the kind of value, for error messages.
+    pub fn kind_name(&self) -> String {
+        match self {
+            DynamicValue::Int(_) => "Int".into(),
+            DynamicValue::Float(_) => "Float".into(),
+            DynamicValue::Str(_) => "String".into(),
+            DynamicValue::Bool(_) => "Bool".into(),
+            DynamicValue::List(_) => "List".into(),
+            DynamicValue::Tuple(_) => "Tuple".into(),
+            DynamicValue::Struct(n, _) => n.clone(),
+            DynamicValue::Enum(n, _, _) => n.clone(),
+            DynamicValue::Map(_) => "Map".into(),
+            DynamicValue::Function(_) => "Function".into(),
+            DynamicValue::None => "None".into(),
+        }
+    }
+
+    pub fn enum_variant_name(&self) -> &str {
+        match self {
+            DynamicValue::Enum(_, variant, _) => variant.as_str(),
+            // `None` (end of a chain, a missing lookup, `Option::None()`)
+            // matches a `None()` pattern and no other variant, so it falls
+            // through to a `_` arm instead of panicking.
+            DynamicValue::None => "None",
+            // Any other value (an Int from `find(..)`, a String, ...) is not
+            // a variant of anything, so a variant pattern simply doesn't
+            // match it and matching moves on to the next arm.
+            _ => "",
+        }
+    }
+
+    pub fn enum_payload(&self) -> &Vec<DynamicValue> {
+        match self {
+            DynamicValue::Enum(_, _, payload) => payload,
+            other => panic!("type error: expected an enum value, got {:?}", other),
+        }
+    }
+
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            DynamicValue::Int(n) => *n,
+            _ => panic!("type error: expected Int, got {:?}", self),
+        }
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            DynamicValue::Float(n) => *n,
+            DynamicValue::Int(n) => *n as f64,
+            _ => panic!("type error: expected Float, got {:?}", self),
+        }
+    }
+
+    pub fn as_bool(&self) -> bool {
+        match self {
+            DynamicValue::Bool(b) => *b,
+            _ => panic!("type error: expected Bool, got {:?}", self),
+        }
+    }
+
+    pub fn as_string(&self) -> String {
+        match self {
+            DynamicValue::Str(s) => s.clone(),
+            _ => panic!("type error: expected Str, got {:?}", self),
+        }
+    }
+
+    pub fn index(&self, i: i64) -> DynamicValue {
+        match self {
+            DynamicValue::List(items) | DynamicValue::Tuple(items) => items
+                .get(__ox_uidx(i))
+                .cloned()
+                .unwrap_or_else(|| panic!("index {} out of bounds (len {})", i, items.len())),
+            DynamicValue::Str(s) => {
+                // ASCII (the common case) indexes by byte; otherwise walk the
+                // characters without collecting them into a Vec.
+                // Only the prefix up to `i` has to be ASCII for byte `i` to be
+                // character `i`.
+                let bytes = s.as_bytes();
+                let u = __ox_uidx(i);
+                let found = if u < bytes.len() && bytes[..=u].is_ascii() {
+                    Some(s[u..u + 1].to_string())
+                } else {
+                    (u != usize::MAX).then_some(u).and_then(|i| s.chars().nth(i)).map(|c| c.to_string())
+                };
+                found.map(DynamicValue::Str).unwrap_or_else(|| {
+                    panic!("index {} out of bounds (len {})", i, s.chars().count())
+                })
+            }
+            other => panic!("type error: cannot index into {:?}", other),
+        }
+    }
+
+    /// `target[key]` where the key may be any value: a Map is looked up by
+    /// key, anything else is indexed by an Int.
+    pub fn index_any(&self, key: DynamicValue) -> DynamicValue {
+        match self {
+            DynamicValue::Map(entries) => entries
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| panic!("no entry for key {:?}", key)),
+            _ => self.index(key.as_i64()),
+        }
+    }
+
+    pub fn tuple_items(&self) -> &Vec<DynamicValue> {
+        match self {
+            DynamicValue::Tuple(items) => items,
+            other => panic!("type error: expected a tuple, got {:?}", other),
+        }
+    }
+
+    pub fn is_struct_named(&self, name: &str) -> bool {
+        matches!(self, DynamicValue::Struct(n, _) if n == name)
+    }
+
+    pub fn has_payload_len(&self, n: usize) -> bool {
+        match self {
+            DynamicValue::Enum(_, _, payload) => payload.len() == n,
+            DynamicValue::None => n == 0,
+            _ => false,
+        }
+    }
+
+    pub fn is_tuple_of(&self, n: usize) -> bool {
+        matches!(self, DynamicValue::Tuple(items) if items.len() == n)
+    }
+
+    pub fn into_list(self) -> Vec<DynamicValue> {
+        match self {
+            DynamicValue::List(items) => items.into_vec(),
+            other => panic!("type error: expected List, got {:?}", other),
+        }
+    }
+
+    pub fn field(&self, name: &str) -> DynamicValue {
+        match self {
+            DynamicValue::Struct(struct_name, fields) => fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no field `{}` on struct `{}`", name, struct_name)),
+            DynamicValue::Map(m) => m
+                .get(&DynamicValue::Str(name.to_string()))
+                .cloned()
+                .unwrap_or_else(|| panic!("no key `{}` in map", name)),
+            other => panic!("type error: cannot access field `{}` on {:?}", name, other),
+        }
+    }
+
+    /// An Int becomes the Float of the same value; anything else is unchanged.
+    /// Used where a Float is declared (struct fields, enum payloads) so that
+    /// `S(f: 3)` and `s.f = 3` hold `3.0`, as arguments and returns already do.
+    pub fn widen_int(self) -> DynamicValue {
+        match self {
+            DynamicValue::Int(n) => DynamicValue::Float(n as f64),
+            other => other,
+        }
+    }
+
+    /// Widens the Ints inside a value to Floats where `spec` says a Float is
+    /// declared: `F` a Float, `-` leave alone, `L<spec>` every list element,
+    /// `T(<spec>,<spec>..)` each tuple position. Used for annotated `let`s
+    /// (`let xs: List<Float> = [1, 2]`).
+    pub fn widen_by(self, spec: &str) -> DynamicValue {
+        fn end_of(b: &[u8], i: usize) -> usize {
+            match b[i] {
+                b'L' => end_of(b, i + 1),
+                b'T' => {
+                    let mut j = i + 2;
+                    loop {
+                        j = end_of(b, j);
+                        if b[j] == b')' {
+                            return j + 1;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => i + 1,
+            }
+        }
+        fn go(v: DynamicValue, b: &[u8], i: usize) -> DynamicValue {
+            match (b[i], v) {
+                (b'F', DynamicValue::Int(n)) => DynamicValue::Float(n as f64),
+                (b'L', DynamicValue::List(items)) => {
+                    DynamicValue::list(items.iter().map(|x| go(x.clone(), b, i + 1)).collect())
+                }
+                (b'T', DynamicValue::Tuple(items)) => {
+                    let mut j = i + 2;
+                    let mut out = Vec::with_capacity(items.len());
+                    for x in items.iter() {
+                        out.push(go(x.clone(), b, j));
+                        j = end_of(b, j);
+                        if b[j] == b',' {
+                            j += 1;
+                        }
+                    }
+                    DynamicValue::tuple(out)
+                }
+                (_, other) => other,
+            }
+        }
+        go(self, spec.as_bytes(), 0)
+    }
+
+    pub fn set_field(&mut self, name: &str, value: DynamicValue) {
+        match self {
+            DynamicValue::Struct(struct_name, fields) => match fields.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => {
+                    entry.1 = if __ox_is_float_field(struct_name, name) { value.widen_int() } else { value }
+                }
+                None => panic!("no field `{}` on struct `{}`", name, struct_name),
+            },
+            other => panic!("type error: cannot set field `{}` on {:?}", name, other),
+        }
+    }
+
+    /// Runtime side of `expr as Type`. `ty` is a Rust type string as
+    /// produced by `rust_type_for`; anything that isn't a primitive or
+    /// `List` (a struct or generic type param) passes through unchanged.
+    pub fn cast_to(&self, ty: &str) -> DynamicValue {
+        fn fail<T>(v: &DynamicValue, ty: &str) -> T {
+            panic!("cannot cast {} to {}", v.to_string(), ty)
+        }
+        match ty {
+            "i32" | "i64" => DynamicValue::Int(match self {
+                DynamicValue::Int(n) => *n,
+                DynamicValue::Float(f) => *f as i64,
+                DynamicValue::Bool(b) => *b as i64,
+                DynamicValue::Str(s) => s.trim().parse().unwrap_or_else(|_| fail(self, ty)),
+                _ => fail(self, ty),
+            }),
+            "f32" | "f64" => DynamicValue::Float(match self {
+                DynamicValue::Int(n) => *n as f64,
+                DynamicValue::Float(f) => *f,
+                DynamicValue::Bool(b) => *b as i64 as f64,
+                DynamicValue::Str(s) => s.trim().parse().unwrap_or_else(|_| fail(self, ty)),
+                _ => fail(self, ty),
+            }),
+            "String" => DynamicValue::Str(self.to_string()),
+            "bool" => DynamicValue::Bool(match self {
+                DynamicValue::Bool(b) => *b,
+                DynamicValue::Int(n) => *n != 0,
+                DynamicValue::Float(f) => *f != 0.0,
+                DynamicValue::Str(s) if s == "true" => true,
+                DynamicValue::Str(s) if s == "false" => false,
+                _ => fail(self, ty),
+            }),
+            "Vec<DynamicValue>" => match self {
+                DynamicValue::List(_) => self.clone(),
+                _ => fail(self, ty),
+            },
+            _ => self.clone(),
+        }
+    }
+
+    pub fn call_fn(&self, args: Vec<DynamicValue>) -> DynamicValue {
+        match self {
+            DynamicValue::Function(f) => f.call(args),
+            other => panic!("type error: expected a function, got {:?}", other),
+        }
+    }
+}
+
+pub fn print(val: DynamicValue) {
+    println!("{}", val.to_string());
+}
+
+pub fn assert_expr(cond: bool, msg: String) {
+    assert!(cond, "{}", msg);
+}
+
+pub fn range(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    DynamicValue::List((a.as_i64()..b.as_i64()).map(DynamicValue::Int).collect())
+}
+
+pub fn tuple_arity(val: DynamicValue, n: i64) -> DynamicValue {
+    match &val {
+        DynamicValue::Tuple(items) if items.len() as i64 == n => DynamicValue::None,
+        DynamicValue::Tuple(items) => panic!("type error: expected a tuple of {} element(s), got one with {}", n, items.len()),
+        other => panic!("type error: expected a tuple of {} element(s), got {:?}", n, other),
+    }
+}
+
+pub fn len(val: DynamicValue) -> DynamicValue {
+    match val {
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => DynamicValue::Int(items.len() as i64),
+        DynamicValue::Str(s) => DynamicValue::Int(s.chars().count() as i64),
+        DynamicValue::Map(entries) => DynamicValue::Int(entries.len() as i64),
+        other => panic!("type error: len() expects a List, String, or Map, got {:?}", other),
+    }
+}
+
+// WASI/CLI builtins: expose std::env::args and stdin::read_line as first-class
+// functions so oxidized programs can access them.
+/// The program's command line. Under `oxidized run` the first element is the
+/// `.ox` file that was run (passed in `OXIDIZED_PROGRAM`), not the temporary
+/// binary in the build cache; a built binary run directly reports its own path.
+pub fn __ox_args() -> DynamicValue {
+    let mut args: Vec<DynamicValue> = std::env::args()
+        .map(DynamicValue::Str)
+        .collect();
+    if let Ok(name) = std::env::var("OXIDIZED_PROGRAM") {
+        if !name.is_empty() && !args.is_empty() {
+            args[0] = DynamicValue::Str(name);
+        }
+    }
+    DynamicValue::list(args)
+}
+
+pub fn __ox_read_line() -> DynamicValue {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    match stdin.lock().read_line(&mut line) {
+        // 0 bytes read means end of input: `None`, so a program can tell it
+        // apart from an empty line (`""`) and stop looping.
+        Ok(0) => DynamicValue::None,
+        Ok(_) => DynamicValue::Str(line.trim_end_matches(['\n', '\r']).to_string()),
+        Err(e) => panic!("type error: read_line() failed: {}", e),
+    }
+}
+
+// Functional-style push: returns a new list with `val` appended, rather
+// than mutating `list` in place — fits the language's existing
+// reassign-via-`let`/`=` idiom (e.g. `xs = push(xs, 4)`) without needing
+// to thread `&mut` references through call codegen for one builtin.
+pub fn push(list: DynamicValue, val: DynamicValue) -> DynamicValue {
+    match list {
+        DynamicValue::List(mut items) => {
+            items.push(val);
+            DynamicValue::List(items)
+        }
+        other => panic!("type error: push() expects a List, got {:?}", other),
+    }
+}
+
+pub fn slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> DynamicValue {
+    let s = __ox_uidx(start.as_i64().max(0));
+    let e = __ox_uidx(end.as_i64().max(0)).max(s);
+    match val {
+        DynamicValue::Str(str_val) => {
+            if str_val.is_ascii() {
+                let e = e.min(str_val.len());
+                let s = s.min(e);
+                DynamicValue::Str(str_val[s..e].to_string())
+            } else {
+                // Take characters s..e without collecting the whole string.
+                DynamicValue::Str(str_val.chars().skip(s).take(e - s).collect())
+            }
+        }
+        DynamicValue::List(items) => {
+            let e = e.min(items.len());
+            let s = s.min(e);
+            DynamicValue::list(items[s..e].to_vec())
+        }
+        other => panic!("type error: slice() expects a List or String, got {:?}", other),
+    }
+}
+
+pub fn map_new() -> DynamicValue {
+    DynamicValue::Map(OxMap::new())
+}
+
+// Functional-style, like `push`: returns a new map with `key` bound to
+// `val` (overwriting `key`'s old binding, if any) rather than mutating `m`
+// in place.
+pub fn map_set(m: DynamicValue, key: DynamicValue, val: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(mut entries) => {
+            entries.insert(key, val);
+            DynamicValue::Map(entries)
+        }
+        other => panic!("type error: map_set() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => entries
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| panic!("map_get(): no entry for key {:?}", key)),
+        other => panic!("type error: map_get() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_has(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::Bool(entries.contains(&key)),
+        other => panic!("type error: map_has() expects a Map, got {:?}", other),
+    }
+}
+
+// Functional-style, like `push`/`map_set`: returns a new map with `key`
+// (and its value) removed, a no-op if `key` isn't present.
+pub fn map_remove(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(mut entries) => {
+            entries.remove(&key);
+            DynamicValue::Map(entries)
+        }
+        other => panic!("type error: map_remove() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_keys(m: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::List(entries.iter().map(|(k, _)| k.clone()).collect()),
+        other => panic!("type error: map_keys() expects a Map, got {:?}", other),
+    }
+}
+
+pub fn map_values(m: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => DynamicValue::List(entries.iter().map(|(_, v)| v.clone()).collect()),
+        other => panic!("type error: map_values() expects a Map, got {:?}", other),
+    }
+}
+
+fn __ox_cmp(a: &DynamicValue, b: &DynamicValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    match (a, b) {
+        (DynamicValue::Int(x), DynamicValue::Int(y)) => x.cmp(y),
+        (DynamicValue::Str(x), DynamicValue::Str(y)) => x.cmp(y),
+        (DynamicValue::Bool(x), DynamicValue::Bool(y)) => x.cmp(y),
+        (DynamicValue::Float(_), DynamicValue::Float(_) | DynamicValue::Int(_))
+        | (DynamicValue::Int(_), DynamicValue::Float(_)) => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Equal),
+        // Structs of one type order by their `__lt__` (or field by field without one).
+        (DynamicValue::Struct(x, _), DynamicValue::Struct(y, _)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
+        // Lists and tuples order element by element, and one enum's values
+        // by declaration order, as `<` does.
+        (DynamicValue::List(_), DynamicValue::List(_)) | (DynamicValue::Tuple(_), DynamicValue::Tuple(_)) => {
+            a.partial_cmp(b).unwrap_or(Equal)
+        }
+        (DynamicValue::Enum(x, ..), DynamicValue::Enum(y, ..)) if x == y => a.partial_cmp(b).unwrap_or(Equal),
+        _ => panic!("sort(): can't order {:?} against {:?}", a, b),
+    }
+}
+
+/// A new list with the elements in ascending order (Ints and Floats together,
+/// Strings, or Bools); stable. Panics on mixed or unorderable elements.
+pub fn sort(list: DynamicValue) -> DynamicValue {
+    match list {
+        DynamicValue::List(mut items) => {
+            items.sort_by(|a, b| __ox_cmp(a, b));
+            DynamicValue::List(items)
+        }
+        other => panic!("type error: sort() expects a List, got {:?}", other),
+    }
+}
+
+/// `sort_by(list, cmp)`: `cmp(a, b)` returns a negative Int when `a` comes
+/// first, zero when they tie and a positive Int when `b` comes first.
+pub fn sort_by(list: DynamicValue, cmp: DynamicValue) -> DynamicValue {
+    match list {
+        DynamicValue::List(mut items) => {
+            items.sort_by(|a, b| cmp.call_fn(vec![a.clone(), b.clone()]).as_i64().cmp(&0));
+            DynamicValue::List(items)
+        }
+        other => panic!("type error: sort_by() expects a List, got {:?}", other),
+    }
+}
+
+pub fn reverse(val: DynamicValue) -> DynamicValue {
+    match val {
+        DynamicValue::List(mut items) => {
+            items.reverse();
+            DynamicValue::List(items)
+        }
+        DynamicValue::Str(s) => DynamicValue::Str(s.chars().rev().collect()),
+        other => panic!("type error: reverse() expects a List or String, got {:?}", other),
+    }
+}
+
+/// The sum of a list of numbers; `0` for an empty list. Ints and Floats may
+/// be mixed (the total becomes a Float, as with `min`/`max`); anything else
+/// is added with `+`, so overloaded `__add__` structs work too.
+pub fn sum(list: DynamicValue) -> DynamicValue {
+    match list {
+        DynamicValue::List(items) => {
+            let mut it = items.into_vec().into_iter();
+            match it.next() {
+                None => DynamicValue::Int(0),
+                Some(first) => it.fold(first, |acc, x| match (acc, x) {
+                    (DynamicValue::Int(a), DynamicValue::Float(b)) => DynamicValue::Float(a as f64 + b),
+                    (DynamicValue::Float(a), DynamicValue::Int(b)) => DynamicValue::Float(a + b as f64),
+                    (acc, x) => acc + x,
+                }),
+            }
+        }
+        other => panic!("type error: sum() expects a List, got {:?}", other),
+    }
+}
+
+/// A String's characters, as a list of one-character Strings.
+pub fn chars(s: DynamicValue) -> DynamicValue {
+    DynamicValue::List(s.as_string().chars().map(|c| DynamicValue::Str(c.to_string())).collect())
+}
+
+/// The Unicode code point of a one-character String.
+pub fn ord(s: DynamicValue) -> DynamicValue {
+    let s = s.as_string();
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => DynamicValue::Int(c as i64),
+        _ => panic!("ord() expects a one-character String, got {:?}", s),
+    }
+}
+
+/// The one-character String for a Unicode code point.
+pub fn chr(n: DynamicValue) -> DynamicValue {
+    let n = n.as_i64();
+    match if (0..=0x10FFFF).contains(&n) { std::char::from_u32(n as u32) } else { None } {
+        Some(c) => DynamicValue::Str(c.to_string()),
+        None => panic!("chr(): {} is not a valid code point", n),
+    }
+}
+
+/// The position of the first element of a list (or substring of a String)
+/// equal to `needle`, or -1.
+pub fn index_of(hay: DynamicValue, needle: DynamicValue) -> DynamicValue {
+    match hay {
+        DynamicValue::List(items) => DynamicValue::Int(items.iter().position(|x| *x == needle).map_or(-1, |p| p as i64)),
+        DynamicValue::Str(s) => {
+            let needle = needle.as_string();
+            DynamicValue::Int(s.find(&needle).map_or(-1, |b| s[..b].chars().count() as i64))
+        }
+        other => panic!("type error: index_of() expects a List or String, got {:?}", other),
+    }
+}
+
+pub fn bit_and(a: DynamicValue, b: DynamicValue) -> DynamicValue { DynamicValue::Int(a.as_i64() & b.as_i64()) }
+pub fn bit_or(a: DynamicValue, b: DynamicValue) -> DynamicValue { DynamicValue::Int(a.as_i64() | b.as_i64()) }
+pub fn bit_xor(a: DynamicValue, b: DynamicValue) -> DynamicValue { DynamicValue::Int(a.as_i64() ^ b.as_i64()) }
+pub fn bit_not(a: DynamicValue) -> DynamicValue { DynamicValue::Int(!a.as_i64()) }
+pub fn shl(a: DynamicValue, n: DynamicValue) -> DynamicValue {
+    let n = n.as_i64();
+    if !(0..64).contains(&n) { panic!("shl(): shift amount {} is out of range 0..63", n); }
+    DynamicValue::Int(a.as_i64() << n)
+}
+pub fn shr(a: DynamicValue, n: DynamicValue) -> DynamicValue {
+    let n = n.as_i64();
+    if !(0..64).contains(&n) { panic!("shr(): shift amount {} is out of range 0..63", n); }
+    DynamicValue::Int(a.as_i64() >> n)
+}
+
+pub fn abs(x: DynamicValue) -> DynamicValue {
+    match x {
+        DynamicValue::Int(n) => DynamicValue::Int(n.abs()),
+        DynamicValue::Float(n) => DynamicValue::Float(n.abs()),
+        other => panic!("type error: abs() expects an Int or Float, got {:?}", other),
+    }
+}
+
+pub fn min(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match (&a, &b) {
+        (DynamicValue::Int(x), DynamicValue::Int(y)) => DynamicValue::Int((*x).min(*y)),
+        (DynamicValue::Float(_), _) | (_, DynamicValue::Float(_)) => {
+            DynamicValue::Float(a.as_f64().min(b.as_f64()))
+        }
+        _ => panic!("type error: min() expects two Ints/Floats, got {:?} and {:?}", a, b),
+    }
+}
+
+pub fn max(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match (&a, &b) {
+        (DynamicValue::Int(x), DynamicValue::Int(y)) => DynamicValue::Int((*x).max(*y)),
+        (DynamicValue::Float(_), _) | (_, DynamicValue::Float(_)) => {
+            DynamicValue::Float(a.as_f64().max(b.as_f64()))
+        }
+        _ => panic!("type error: max() expects two Ints/Floats, got {:?} and {:?}", a, b),
+    }
+}
+
+pub fn sqrt(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Float(x.as_f64().sqrt())
+}
+
+pub fn pow(base: DynamicValue, exp: DynamicValue) -> DynamicValue {
+    DynamicValue::Float(base.as_f64().powf(exp.as_f64()))
+}
+
+pub fn floor(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().floor() as i64)
+}
+
+pub fn ceil(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().ceil() as i64)
+}
+
+pub fn round(x: DynamicValue) -> DynamicValue {
+    DynamicValue::Int(x.as_f64().round() as i64)
+}
+
+pub fn upper(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().to_uppercase())
+}
+
+pub fn lower(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().to_lowercase())
+}
+
+pub fn trim(s: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().trim().to_string())
+}
+
+pub fn split(s: DynamicValue, sep: DynamicValue) -> DynamicValue {
+    let s = s.as_string();
+    let sep = sep.as_string();
+    if sep.is_empty() {
+        DynamicValue::List(s.chars().map(|c| DynamicValue::Str(c.to_string())).collect())
+    } else {
+        DynamicValue::List(s.split(sep.as_str()).map(|p| DynamicValue::Str(p.to_string())).collect())
+    }
+}
+
+pub fn join(list: DynamicValue, sep: DynamicValue) -> DynamicValue {
+    let sep = sep.as_string();
+    match list {
+        DynamicValue::List(items) => {
+            let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+            DynamicValue::Str(parts.join(&sep))
+        }
+        other => panic!("type error: join() expects a List, got {:?}", other),
+    }
+}
+
+pub fn contains(haystack: DynamicValue, needle: DynamicValue) -> DynamicValue {
+    match haystack {
+        DynamicValue::Str(s) => DynamicValue::Bool(s.contains(&needle.as_string())),
+        DynamicValue::List(items) => DynamicValue::Bool(items.contains(&needle)),
+        other => panic!("type error: contains() expects a List or String, got {:?}", other),
+    }
+}
+
+pub fn starts_with(s: DynamicValue, prefix: DynamicValue) -> DynamicValue {
+    DynamicValue::Bool(s.as_string().starts_with(&prefix.as_string()))
+}
+
+pub fn ends_with(s: DynamicValue, suffix: DynamicValue) -> DynamicValue {
+    DynamicValue::Bool(s.as_string().ends_with(&suffix.as_string()))
+}
+
+pub fn replace(s: DynamicValue, old: DynamicValue, new: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(s.as_string().replace(&old.as_string(), &new.as_string()))
+}
+
+fn __ox_result_ok(val: DynamicValue) -> DynamicValue {
+    DynamicValue::Enum("Result".to_string(), "Ok".to_string(), vec![val])
+}
+
+fn __ox_result_err(msg: String) -> DynamicValue {
+    DynamicValue::Enum("Result".to_string(), "Err".to_string(), vec![DynamicValue::Str(msg)])
+}
+
+pub fn parse_int(s: DynamicValue) -> DynamicValue {
+    let text = s.as_string();
+    match text.trim().parse::<i64>() {
+        Ok(n) => __ox_result_ok(DynamicValue::Int(n)),
+        Err(_) => __ox_result_err(format!("cannot parse \"{text}\" as an Int")),
+    }
+}
+
+pub fn parse_float(s: DynamicValue) -> DynamicValue {
+    let text = s.as_string();
+    match text.trim().parse::<f64>() {
+        Ok(n) => __ox_result_ok(DynamicValue::Float(n)),
+        Err(_) => __ox_result_err(format!("cannot parse \"{text}\" as a Float")),
+    }
+}
+
+/// `int(x)` — cast to Int via `as i64`. Equivalent to `x as Int`.
+pub fn __ox_int(v: DynamicValue) -> DynamicValue {
+    v.cast_to("i64")
+}
+
+/// `float(x)` — cast to Float via `as f64`. Equivalent to `x as Float`.
+pub fn __ox_float(v: DynamicValue) -> DynamicValue {
+    v.cast_to("f64")
+}
+
+/// `str(x)` — cast to String via `.to_string()`. Equivalent to `x as String`.
+pub fn __ox_str(v: DynamicValue) -> DynamicValue {
+    DynamicValue::Str(v.to_string())
+}
+
+/// `bool(x)` — cast to Bool. Int → `!= 0`, Float → `!= 0.0`, Str → `!is_empty()`.
+pub fn __ox_bool(v: DynamicValue) -> DynamicValue {
+    match v {
+        DynamicValue::Bool(b) => DynamicValue::Bool(b),
+        DynamicValue::Int(n) => DynamicValue::Bool(n != 0),
+        DynamicValue::Float(f) => DynamicValue::Bool(f != 0.0),
+        DynamicValue::Str(s) => DynamicValue::Bool(!s.is_empty()),
+        _ => panic!("type error: bool() expects Int, Float, String, or Bool, got {:?}", v),
+    }
+}
+
+
+pub fn checked_div(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    let is_zero = match &b {
+        DynamicValue::Int(0) => true,
+        DynamicValue::Float(x) => *x == 0.0,
+        _ => false,
+    };
+    if is_zero {
+        __ox_result_err("division by zero".to_string())
+    } else if matches!((&a, &b), (DynamicValue::Int(i64::MIN), DynamicValue::Int(-1))) {
+        __ox_result_err("integer overflow in /".to_string())
+    } else {
+        __ox_result_ok(a / b)
+    }
+}
+
+// Unlike `map_get`, doesn't panic when `key` is missing.
+pub fn map_try_get(m: DynamicValue, key: DynamicValue) -> DynamicValue {
+    match m {
+        DynamicValue::Map(entries) => match entries.get(&key).cloned() {
+            Some(v) => __ox_result_ok(v),
+            None => __ox_result_err(format!("no entry for key {}", key.to_string())),
+        },
+        other => panic!("type error: map_try_get() expects a Map, got {:?}", other),
+    }
+}
+
+// Fallible counterparts of the functions that panic: same arguments, but a
+// bad input gives `Result::Err(message)` instead of a panic.
+pub fn try_index(target: DynamicValue, i: DynamicValue) -> DynamicValue {
+    let i = i.as_i64();
+    let len = match &target {
+        DynamicValue::List(items) | DynamicValue::Tuple(items) => items.len(),
+        DynamicValue::Str(s) => s.chars().count(),
+        other => panic!("type error: try_index() expects a List, Tuple or String, got {:?}", other),
+    };
+    if __ox_uidx(i) >= len {
+        return __ox_result_err(format!("index {i} out of bounds (len {len})"));
+    }
+    __ox_result_ok(target.index(i))
+}
+
+pub fn try_slice(val: DynamicValue, start: DynamicValue, end: DynamicValue) -> DynamicValue {
+    let (s, e) = (start.as_i64(), end.as_i64());
+    let len = match &val {
+        DynamicValue::List(items) => items.len(),
+        DynamicValue::Str(t) => t.chars().count(),
+        other => panic!("type error: try_slice() expects a List or String, got {:?}", other),
+    } as i64;
+    if s < 0 || e < s || e > len {
+        return __ox_result_err(format!("slice {s}..{e} out of range (len {len})"));
+    }
+    __ox_result_ok(slice(val, start, end))
+}
+
+pub fn try_ord(s: DynamicValue) -> DynamicValue {
+    let s = s.as_string();
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => __ox_result_ok(DynamicValue::Int(c as i64)),
+        _ => __ox_result_err(format!("ord() expects a one-character String, got \"{s}\"")),
+    }
+}
+
+pub fn try_chr(n: DynamicValue) -> DynamicValue {
+    let n = n.as_i64();
+    match if (0..=0x10FFFF).contains(&n) { std::char::from_u32(n as u32) } else { None } {
+        Some(c) => __ox_result_ok(DynamicValue::Str(c.to_string())),
+        None => __ox_result_err(format!("{n} is not a valid code point")),
+    }
+}
+
+pub fn checked_add(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_add(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in +".to_string()),
+    }
+}
+
+pub fn checked_sub(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_sub(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in -".to_string()),
+    }
+}
+
+pub fn checked_mul(a: DynamicValue, b: DynamicValue) -> DynamicValue {
+    match a.as_i64().checked_mul(b.as_i64()) {
+        Some(n) => __ox_result_ok(DynamicValue::Int(n)),
+        None => __ox_result_err("integer overflow in *".to_string()),
+    }
+}
+
+/// Turns the exit value of `main` into a process exit code: an `Err`
+/// escaping `main` prints `error: <message>` to stderr and exits 1.
+fn __ox_main_result(v: DynamicValue) -> i32 {
+    match v {
+        DynamicValue::Enum(name, variant, payload) if name == "Result" && variant == "Err" => {
+            eprintln!("error: {}", payload[0].to_string());
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn __ox_expect_wrapped(r: &DynamicValue, caller: &str) {
+    let ok = matches!(r, DynamicValue::None)
+        || matches!(r, DynamicValue::Enum(name, ..) if name == "Result" || name == "Option");
+    if !ok {
+        panic!("type error: {caller}() expects a Result or Option, got {:?}", r);
+    }
+}
+
+/// True for `Ok(..)` / `Some(..)`; false for `Err(..)`, `Option::None()` and the `None` literal.
+fn __ox_is_present(r: &DynamicValue) -> bool {
+    matches!(r, DynamicValue::Enum(_, v, _) if v == "Ok" || v == "Some")
+}
+
+pub fn is_some(r: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "is_some");
+    DynamicValue::Bool(__ox_is_present(&r))
+}
+
+pub fn is_none(r: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "is_none");
+    DynamicValue::Bool(!__ox_is_present(&r))
+}
+
+fn __ox_expect_result(r: &DynamicValue, caller: &str) {
+    if !matches!(r, DynamicValue::Enum(name, ..) if name == "Result") {
+        panic!("type error: {caller}() expects a Result, got {:?}", r);
+    }
+}
+
+pub fn is_ok(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "is_ok");
+    match r {
+        DynamicValue::Enum(_, variant, _) => DynamicValue::Bool(variant == "Ok"),
+        _ => unreachable!(),
+    }
+}
+
+pub fn is_err(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "is_err");
+    match r {
+        DynamicValue::Enum(_, variant, _) => DynamicValue::Bool(variant == "Err"),
+        _ => unreachable!(),
+    }
+}
+
+pub fn unwrap(r: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "unwrap");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" || variant == "Some" => payload.remove(0),
+        DynamicValue::Enum(n, _, payload) if n == "Result" => {
+            panic!("called unwrap() on an Err: {}", payload[0].to_string())
+        }
+        _ => panic!("called unwrap() on a None"),
+    }
+}
+
+pub fn unwrap_or(r: DynamicValue, default: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "unwrap_or");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Ok" || variant == "Some" => payload.remove(0),
+        _ => default,
+    }
+}
+
+/// `unwrap_err(r)`: the payload of an `Err`; panics on an `Ok` (mirror of `unwrap`).
+pub fn unwrap_err(r: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "unwrap_err");
+    match r {
+        DynamicValue::Enum(_, variant, mut payload) if variant == "Err" => payload.remove(0),
+        DynamicValue::Enum(_, _, payload) => {
+            panic!("called unwrap_err() on an Ok: {}", payload[0].to_string())
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// `map_err(r, f)`: an `Err(e)` becomes `Err(f(e))`; an `Ok` is unchanged.
+pub fn map_err(r: DynamicValue, f: DynamicValue) -> DynamicValue {
+    __ox_expect_result(&r, "map_err");
+    match (r, f) {
+        (DynamicValue::Enum(n, v, payload), DynamicValue::Function(f)) if v == "Err" => {
+            let e = f.call(vec![payload[0].clone()]);
+            let e = match e { DynamicValue::Str(s) => s, other => other.to_string() };
+            DynamicValue::Enum(n, v, vec![DynamicValue::Str(e)])
+        }
+        (r, DynamicValue::Function(_)) => r,
+        (_, other) => panic!("type error: map_err() expects a function, got {:?}", other),
+    }
+}
+
+/// `ok_or(v, msg)`: `None` becomes `Err(msg)`, any other value `Ok(v)`.
+pub fn ok_or(v: DynamicValue, msg: DynamicValue) -> DynamicValue {
+    match v {
+        DynamicValue::None => __ox_result_err(msg.to_string()),
+        other => __ox_result_ok(other),
+    }
+}
+
+/// `unwrap_or_else(r, f)`: the `Ok` payload, or `f(message)` for an `Err`.
+pub fn unwrap_or_else(r: DynamicValue, f: DynamicValue) -> DynamicValue {
+    __ox_expect_wrapped(&r, "unwrap_or_else");
+    match (r, f) {
+        (DynamicValue::Enum(_, v, mut payload), _) if v == "Ok" || v == "Some" => payload.remove(0),
+        (DynamicValue::Enum(_, _, payload), DynamicValue::Function(f)) => {
+            f.call(vec![payload.first().cloned().unwrap_or(DynamicValue::None)])
+        }
+        (DynamicValue::None, DynamicValue::Function(f)) => f.call(vec![DynamicValue::None]),
+        (_, other) => panic!("type error: unwrap_or_else() expects a function, got {:?}", other),
+    }
+}

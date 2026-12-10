@@ -1,0 +1,18 @@
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    let run = || { __ox_set_stack_base(); __OX_MAIN_CALL__ };
+    match std::thread::Builder::new().stack_size(1 << 30).spawn(run) {
+        Ok(handle) => match handle.join() {
+            Ok(0) => {}
+            Ok(code) => std::process::exit(code),
+            Err(_) => std::process::exit(101),
+        },
+        Err(_) => { let code = { __OX_MAIN_CALL__ }; if code != 0 { std::process::exit(code); } }
+    }
+}
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    let code = { __OX_MAIN_CALL__ };
+    if code != 0 { std::process::exit(code); }
+}
