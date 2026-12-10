@@ -32,7 +32,7 @@ fn real_main() {
     // `--help` right after `oxidized` or after a command (before any file:
     // `oxidized run prog.ox --help` still hands `--help` to the program).
     let is_help = |a: &str| matches!(a, "-h" | "--help" | "help");
-    let commands = ["build", "run", "check", "fmt", "test", "lsp", "repl", "doc", "init"];
+    let commands = ["build", "run", "check", "lint", "fmt", "test", "lsp", "repl", "doc", "init"];
     if is_help(&args[1]) || (commands.contains(&args[1].as_str()) && args.get(2).is_some_and(|a| a == "-h" || a == "--help")) {
         print_usage();
         process::exit(0);
@@ -42,6 +42,7 @@ fn real_main() {
         "build" => cmd_build(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "check" => cmd_check(&args[2..]),
+        "lint" => cmd_lint(&args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
         "test" => cmd_test(&args[2..]),
         "lsp" => cmd_lsp(),
@@ -66,6 +67,7 @@ fn print_usage() {
     eprintln!("  oxidized build <file.ox> [-o <output.rs>]  transpile to Rust");
     eprintln!("  oxidized run <file.ox> [args...]            compile and execute (args reach `args()`)");
     eprintln!("  oxidized check <file.ox> [--json]           typecheck only (--json for JSON diagnostics)");
+    eprintln!("  oxidized lint [--json] [--deny-warnings] <file.ox>...  Verdigris lint (warnings only)");
     eprintln!("  oxidized fmt [--check|--write] <file.ox>... format source (stdout by default; `-` = stdin)");
     eprintln!("  oxidized test <file.ox|dir>... [--filter s] [--nocapture]  run every `fn test_*()`");
     eprintln!("  oxidized doc <file.ox>                     render `///` doc comments as markdown");
@@ -248,6 +250,36 @@ fn prune_stale_run_dirs(root: &std::path::Path) {
         if cfg!(target_os = "linux") && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
             let _ = fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// `oxidized lint [--json] [--deny-warnings] <file>...` — Verdigris, the fast
+/// parse-only lint pass. Exits 1 only with `--deny-warnings` and findings.
+fn cmd_lint(args: &[String]) {
+    let json = args.iter().any(|a| a == "--json");
+    let deny = args.iter().any(|a| a == "--deny-warnings");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if files.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let mut report = oxidized::diagnostics::DiagnosticReport::new();
+    for f in files {
+        let src = read_source(f);
+        report.diagnostics.extend(oxidized::verdigris::lint_source(&src, f).diagnostics);
+    }
+    if json {
+        println!("{}", report.to_json().unwrap_or_default());
+    } else {
+        for d in &report.diagnostics {
+            println!("{}:{}:{}: warning: {}", d.file, d.line, d.col, d.message);
+        }
+        if report.diagnostics.is_empty() {
+            println!(" verdigris: no findings");
+        }
+    }
+    if deny && !report.diagnostics.is_empty() {
+        process::exit(1);
     }
 }
 
