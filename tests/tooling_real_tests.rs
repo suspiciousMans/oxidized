@@ -119,7 +119,7 @@ fn lsp_session_reports_clears_and_lists_symbols() {
     };
     let uri = "file:///C:/t/a.ox";
     let bad = "fn main() {\n  let x: Int = \"hi\"\n}\n";
-    let good = "fn main() {\n  let x: Int = 1\n}\n";
+    let good = "fn main() {\n  let x: Int = 1\n  print(x)\n}\n";
 
     stdin.write_all(&frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#)).unwrap();
     let init = next("initialize");

@@ -262,10 +262,15 @@ impl LanguageServer {
             pos_json(line, character)
         };
 
-        let diags = match crate::pipeline::check_only(source) {
-            Ok(()) => Vec::new(),
-            Err(e) => {
-                let report = crate::diagnostics::diagnostics_from_error(&e, uri);
+        let mut checked = match crate::pipeline::check_only(source) {
+            Ok(()) => crate::diagnostics::DiagnosticReport::new(),
+            Err(e) => crate::diagnostics::diagnostics_from_error(&e, uri),
+        };
+        // Verdigris lint warnings ride along with the checker's errors.
+        checked.diagnostics.extend(crate::verdigris::lint_source(source, uri).diagnostics);
+        let diags: Vec<JsonValue> = {
+            {
+                let report = checked;
                 report
                     .diagnostics
                     .into_iter()
