@@ -38,6 +38,13 @@ fn real_main() {
         process::exit(0);
     }
 
+    // `-O` / `--release` right after the subcommand: optimised rustc build.
+    let mut args = args;
+    if args.len() > 2 && (args[2] == "-O" || args[2] == "--release") {
+        args.remove(2);
+        // SAFETY: single-threaded at this point, before any work starts.
+        unsafe { env::set_var("OXIDIZED_OPT", "1") };
+    }
     match args[1].as_str() {
         "build" => cmd_build(&args[2..]),
         "run" => cmd_run(&args[2..]),
@@ -73,7 +80,8 @@ fn print_usage() {
     eprintln!("  oxidized lsp                               language server on stdin/stdout");
     eprintln!("  oxidized init [--name <pkg>]               create ox.toml and src/lib.ox here");
     eprintln!();
-    eprintln!("  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
+    eprintln!("  -O, --release  (right after the subcommand) compile with rustc -C opt-level=3
+  --wasm     with `build`: emit a .wasm module (target wasm32-wasip1)");
     eprintln!("             instead of Rust source; with `run`: compile to WASM and");
     eprintln!("             execute it under Node's WASI host instead of natively.");
 }

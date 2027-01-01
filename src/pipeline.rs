@@ -593,7 +593,65 @@ pub fn rustc_compile(rs_path: &Path, bin_path: &Path) -> io::Result<ExitStatus> 
     // rustc recurses once per nesting level of an expression; a long operator
     // chain (parenthesised link by link in the generated code) overflowed its
     // default stack and crashed it. Its main thread honours RUST_MIN_STACK.
-    Command::new("rustc").env("RUST_MIN_STACK", RUSTC_STACK).arg(rs_path).arg("-o").arg(bin_path).status()
+    let opt = opt_enabled();
+    let cached = cache_path(rs_path, opt);
+    if let Some(c) = &cached {
+        if c.is_file() && std::fs::copy(c, bin_path).is_ok() {
+            return Ok(exit_ok());
+        }
+    }
+    let mut cmd = Command::new("rustc");
+    cmd.env("RUST_MIN_STACK", RUSTC_STACK).arg(rs_path).arg("-o").arg(bin_path);
+    if opt {
+        cmd.arg("-C").arg("opt-level=3");
+    }
+    let status = cmd.status()?;
+    if status.success() {
+        if let Some(c) = &cached {
+            if let Some(dir) = c.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            // Copy to a temp name then rename, so a concurrent run never sees a partial binary.
+            let tmp = c.with_extension(format!("tmp{}", std::process::id()));
+            if std::fs::copy(bin_path, &tmp).is_ok() && std::fs::rename(&tmp, c).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// True when optimised (`-C opt-level=3`) builds are requested: `-O` /
+/// `--release` on the command line, or `OXIDIZED_OPT=1`.
+pub fn opt_enabled() -> bool {
+    std::env::var("OXIDIZED_OPT").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+fn exit_ok() -> ExitStatus {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::from_raw(0)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::process::ExitStatusExt::from_raw(0)
+    }
+}
+
+/// Where the compiled binary for this generated source is cached: keyed on
+/// the source text, the opt level and the rustc version. `OXIDIZED_NO_CACHE=1`
+/// disables it.
+fn cache_path(rs_path: &Path, opt: bool) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    if std::env::var("OXIDIZED_NO_CACHE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        return None;
+    }
+    let src = std::fs::read(rs_path).ok()?;
+    let ver = Command::new("rustc").arg("-vV").output().ok()?.stdout;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&src, &ver, opt).hash(&mut h);
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    Some(std::env::temp_dir().join("oxidized_cache").join(format!("{:016x}{ext}", h.finish())))
 }
 
 /// The `rustc` target used for WASM output. WASI (rather than

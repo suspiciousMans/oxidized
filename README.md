@@ -1526,3 +1526,11 @@ fn main() {
 - The checker is deliberately lenient about untyped values: it catches type
   errors it can see (annotations, literals, declared signatures) but a wrongly
   typed *unannotated* value is still found at runtime.
+
+### Build cache and optimisation
+
+`run`, `build` and `test` cache the compiled binary under `$TMPDIR/oxidized_cache`,
+keyed on the generated Rust, the `rustc` version and the opt level, so re-running
+unchanged code skips `rustc` entirely (~0.6 s → ~0.05 s). Set `OXIDIZED_NO_CACHE=1` to disable it.
+`-O` / `--release` right after the subcommand (or `OXIDIZED_OPT=1`) compiles with `-C opt-level=3`:
+`oxidized run -O prog.ox`.
